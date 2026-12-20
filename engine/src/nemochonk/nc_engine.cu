@@ -53,15 +53,43 @@ static int nc_env_int(const char* name, int dflt) {
 }
 
 // STRATA_NC_PROF=1: host time per stage. =2: waits for the GPU after each stage, so times are per stage but nothing overlaps.
+// =3: time stamps in the GPU's own queue, so GPU time per stage (idle time included) without changing the schedule.
 struct NcProf {
+    std::deque<std::pair<const char*, cudaEvent_t>> marks;  // name = stage that ends here, nullptr = start of a chunk
+    std::vector<cudaEvent_t> spare;
+    bool need_start = false;
+    void add(const char* name, double d) {
+        for (auto& a : acc[ph]) if (a.first == name) { a.second += d; return; }
+        acc[ph].push_back({name, d});
+    }
+    void drain(bool all) {
+        while (marks.size() > 1) {
+            if (all) cudaEventSynchronize(marks[1].second);
+            else if (cudaEventQuery(marks[1].second) != cudaSuccess) return;
+            float ms = 0.0f;
+            if (marks[1].first && cudaEventElapsedTime(&ms, marks[0].second, marks[1].second) == cudaSuccess) add(marks[1].first, 1e-3 * ms);
+            spare.push_back(marks[0].second);
+            marks.pop_front();
+        }
+    }
+    void mark(const char* name, cudaStream_t s) {  // mode 3 only
+        if (mode != 3 || ph != 0) return;
+        cudaEvent_t e;
+        if (spare.empty()) cudaEventCreate(&e); else { e = spare.back(); spare.pop_back(); }
+        cudaEventRecord(e, s);
+        marks.push_back({need_start ? nullptr : name, e});
+        need_start = false;
+        if (marks.size() > 512) drain(false);
+    }
     int mode = nc_env_int("STRATA_NC_PROF", 0);
     int ph = 0;  // 0 = prompt chunks, 1 = single tokens
     std::chrono::steady_clock::time_point last;
     std::vector<std::pair<const char*, double>> acc[2];
     long toks[2] = {0, 0};
-    void begin(int T) { if (mode) { ph = T >= 32 ? 0 : 1; toks[ph] += T; last = std::chrono::steady_clock::now(); } }
+    void begin(int T) { if (mode) { ph = T >= 32 ? 0 : 1; toks[ph] += T; last = std::chrono::steady_clock::now(); need_start = mode == 3; } }
     void lap(const char* name, cudaStream_t s) {
         if (!mode) return;
+        if (mode == 3 && ph == 0) { mark(name, s); return; }
         if (mode == 2) cudaStreamSynchronize(s);
         const auto now = std::chrono::steady_clock::now();
         const double d = std::chrono::duration<double>(now - last).count();
@@ -70,6 +98,7 @@ struct NcProf {
         acc[ph].push_back({name, d});
     }
     void report() {
+        if (mode == 3 && !marks.empty()) { ph = 0; drain(true); spare.push_back(marks[0].second); marks.clear(); }
         for (int p = 0; mode && p < 2; ++p) {
             if (!toks[p]) continue;
             double tot = 0;
@@ -2436,6 +2465,7 @@ struct NcEngine::Impl {
             nc_linear(g.cublas, x_in, w.w_beta, g.d_gdp_beta, T, g.d_fp8_deq, g.stream, x_q8, g.d_act_q8, g.fp8_deq_elems);
         }
 
+        g_prof.mark("GDP: linear in", g.stream);
         const bool rec = record_gdp_hist && (T <= 6) && (st.ssm_hist != nullptr);
         nc_gdp_conv1d_silu_qkv(p_q, g.d_gdp_q_c, st.q_conv, w.q_conv1d, dq,
                                p_k, g.d_gdp_k_c, st.k_conv, w.k_conv1d, dk,
@@ -2445,6 +2475,7 @@ struct NcEngine::Impl {
                                rec ? st.k_conv_hist : nullptr,
                                rec ? st.v_conv_hist : nullptr);
 
+        g_prof.mark("GDP: convolution", g.stream);
         static const int env_wy_min_t = []() {
             const char* e = std::getenv("STRATA_NC_GDP_WY_MIN_T");
             return (e && *e) ? std::atoi(e) : -1;
@@ -2469,6 +2500,7 @@ struct NcEngine::Impl {
                               rec ? st.ssm_hist : nullptr, cfg.is_gguf, cfg.gdp_hh_outer);
         }
 
+        g_prof.mark("GDP: recurrence", g.stream);
         uint8_t* onorm_q8 = (T <= 6 && nc_qtype_is_kquant(w.wo.qtype)) ? g.d_act_q8 : nullptr;
         nc_gdp_o_norm_gated(g.d_gdp_o, p_g, w.o_norm, g.d_gdp_onorm,
                             T, cfg.gdp_n_v_heads, cfg.gdp_v_head_dim, cfg.norm_eps, g.stream, onorm_q8);
@@ -3339,6 +3371,7 @@ struct NcEngine::Impl {
                 if (!pumped) cudaEventRecord(g.ev_cold_copy[buf], cs);
 
                 cudaStreamWaitEvent(g.stream, g.ev_cold_copy[buf], 0);
+                g_prof.mark("idle: expert copy", g.stream);
                 if (m.is_kquant) {
                     const __nv_bfloat16* kq_lat_in = (base == 0 && plan.n_gpu_tasks == 0) ? g.d_latent_in : nullptr;
                     nc_kquant_experts_gpu_grouped(
@@ -3352,6 +3385,7 @@ struct NcEngine::Impl {
                                    g.d_cold_tok[buf], g.d_cold_wt[buf], L, I, cfg.clamp_scale, mxfp4_tc_shape);
                 }
                 cudaEventRecord(g.ev_cold_compute[buf], g.stream);
+                g_prof.mark("experts copied over", g.stream);
                 if (pumped) pump.release();
             }
         }
@@ -3386,6 +3420,7 @@ struct NcEngine::Impl {
                 cpu_pool->run_groups(plan.cpu_groups.data(), (int)plan.cpu_groups.size(),
                                      h_lat_sync, h_cpu, T, L, I, cfg.clamp_scale);
             }
+            g_prof.mark("idle: CPU experts", g.stream);
             if (T >= 1024) learn_cpu_cost(cpu_pool->last_run_us());
             cpu_pred_us = 0.0;
             cudaMemcpyAsync(g.d_latent_cpu_in, h_cpu, (size_t)T * L * sizeof(float),
