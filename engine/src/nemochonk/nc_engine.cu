@@ -709,6 +709,7 @@ struct ColdPump {
     bool filled[GpuCtx::COLD_STAGE_BUFS] = {};
     bool stop = false;
     int prod = 0, cons = 0;
+    std::atomic<double> s_idle{0}, s_full{0}, s_memcpy{0}, s_gib{0};  // profile: no job, ring full, RAM copy, data sent
 
     bool on() const { return g != nullptr; }
     void start(GpuCtx& gpu) { g = &gpu; stop = false; prod = cons = 0; th = std::thread([this] { loop(); }); }
@@ -738,8 +739,10 @@ struct ColdPump {
         while (true) {
             Job j;
             {
+                const auto t0 = std::chrono::steady_clock::now();
                 std::unique_lock<std::mutex> lk(mu);
                 cv.wait(lk, [&] { return stop || !q.empty(); });
+                s_idle = s_idle + std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
                 if (stop) return;
                 j = std::move(q.front());
                 q.pop_front();
@@ -748,12 +751,15 @@ struct ColdPump {
             for (size_t base = 0; base < j.ex.size(); base += (size_t)g->cold_stage_slots) {
                 const int buf = prod;
                 prod = (prod + 1) % GpuCtx::COLD_STAGE_BUFS;
+                const auto t1 = std::chrono::steady_clock::now();
                 {
                     std::unique_lock<std::mutex> lk(mu);
                     cv.wait(lk, [&] { return stop || !filled[buf]; });
                     if (stop) return;
                 }
                 cudaEventSynchronize(g->ev_cold_compute[buf]);
+                const auto t2 = std::chrono::steady_clock::now();
+                s_full = s_full + std::chrono::duration<double>(t2 - t1).count();
                 const size_t n = std::min(j.ex.size() - base, (size_t)g->cold_stage_slots);
                 size_t i = 0;
                 while (i < n) {  // neighbours in host memory go as one copy
@@ -769,6 +775,8 @@ struct ColdPump {
                     i += k;
                 }
                 cudaEventRecord(g->ev_cold_copy[buf], g->copy_stream);
+                if (!j.m->arena_pinned) s_memcpy = s_memcpy + std::chrono::duration<double>(std::chrono::steady_clock::now() - t2).count();
+                s_gib = s_gib + (double)(n * eb) / (1ULL << 30);
                 { std::lock_guard<std::mutex> lk(mu); filled[buf] = true; }
                 cv.notify_all();
             }
@@ -780,14 +788,22 @@ struct NcEngine::Impl {
     ColdPump pump;
     MoeLayerWeights* pump_next_m = nullptr;  // layer whose experts are copied ahead next, and its chunk size
     int pump_next_T = 0;
-    double cpu_exp_us = nc_env_int("STRATA_CPU_EXPERT_NS", 60000) * 1e-3;  // CPU cost model: per expert and per token
-    double cpu_tok_us = nc_env_int("STRATA_CPU_TOKEN_NS", 35000) * 1e-3;
+    // CPU cost model: each group of up to 8 tokens reads the expert once. cpu_scale follows the measured times.
+    double cpu_exp_us = nc_env_int("STRATA_CPU_EXPERT_NS", 65000) * 1e-3;
+    double cpu_tok_us = nc_env_int("STRATA_CPU_TOKEN_NS", 16000) * 1e-3;
+    double cpu_scale = 1.3;
+    double cpu_pred_us = 0.0;  // unscaled estimate for the work just handed to the CPU
+    double cpu_cost(uint32_t c) const { return c ? cpu_exp_us * ((c + 7) / 8) + cpu_tok_us * c : 0.0; }
+    void learn_cpu_cost(double measured_us) {
+        if (cpu_pred_us > 2000.0 && measured_us > 0.0) cpu_scale = std::clamp(0.8 * cpu_scale + 0.2 * measured_us / cpu_pred_us, 0.3, 6.0);
+        cpu_pred_us = 0.0;
+    }
     double trunk_us = nc_env_int("STRATA_TRUNK_NS", 13000) * 1e-3;         // GPU time per token and MoE layer outside the CPU's window
 
     // Split `cand` (expert, tokens) between the link and the CPU so both finish together. Returns the link's share.
     std::vector<int> split_cold(const GpuCtx& g, std::vector<std::pair<int, uint32_t>> cand, double head_start_us, double& cpu_budget) const {
         std::sort(cand.begin(), cand.end(), [](const auto& a, const auto& b) { return a.second != b.second ? a.second > b.second : a.first < b.first; });
-        auto cost = [&](uint32_t c) { return c ? cpu_exp_us + cpu_tok_us * c : 0.0; };
+        auto cost = [&](uint32_t c) { return cpu_scale * cpu_cost(c); };
         double cpu = 0.0;
         for (auto& c : cand) cpu += cost(c.second);
         size_t n = 0;
@@ -2779,13 +2795,15 @@ struct NcEngine::Impl {
                     std::sort(rest.begin(), rest.end(), [](const auto& a, const auto& b) { return a.second < b.second; });
                     double used = 0.0;
                     for (auto& c : rest) {
-                        used += cpu_exp_us + cpu_tok_us * c.second;
-                        if (used > m.cpu_budget_us && cpu_exp_us + cpu_tok_us * c.second > 0.5 * g.cold_copy_us) late.push_back(c.first);
+                        const double us = cpu_scale * cpu_cost(c.second);
+                        if (used + us > m.cpu_budget_us && us > 0.5 * g.cold_copy_us) late.push_back(c.first);
+                        else { used += us; cpu_pred_us += cpu_cost(c.second); }
                     }
                     std::sort(late.begin(), late.end());
                 } else {
                     double unused = 0.0;
-                    late = split_cold(g, std::move(rest), 0.0, unused);
+                    late = split_cold(g, rest, 0.0, unused);
+                    for (auto& c : rest) if (!std::binary_search(late.begin(), late.end(), c.first)) cpu_pred_us += cpu_cost(c.second);
                 }
                 for (int e : late) to_link[(size_t)e] = 1;
                 pump.post(m, late);
@@ -3320,6 +3338,8 @@ struct NcEngine::Impl {
                 cpu_pool->run_groups(plan.cpu_groups.data(), (int)plan.cpu_groups.size(),
                                      h_lat_sync, h_cpu, T, L, I, cfg.clamp_scale);
             }
+            if (T >= 1024) learn_cpu_cost(cpu_pool->last_run_us());
+            cpu_pred_us = 0.0;
             cudaMemcpyAsync(g.d_latent_cpu_in, h_cpu, (size_t)T * L * sizeof(float),
                             cudaMemcpyHostToDevice, g.stream);
             cudaEventRecord(g.cpu_ring_ev[plan.cpu_slot], g.stream);
@@ -5184,6 +5204,11 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
                 NC_CUDA_CHECK(cudaStreamSynchronize(gl.stream));
             }
         }
+    }
+    if (T >= 1024 && g_prof.mode) {
+        ColdPump& pu = impl_->pump;
+        std::fprintf(stderr, "[prof] copier: %.1f GiB sent, %.2f s with nothing to do, %.2f s ring full, %.2f s in RAM copies; CPU cost scale %.2f\n",
+                     pu.s_gib.exchange(0), pu.s_idle.exchange(0), pu.s_full.exchange(0), pu.s_memcpy.exchange(0), impl_->cpu_scale);
     }
     if (T >= 1024) g_prof.report();  // server runs never reach unload()
     return true;

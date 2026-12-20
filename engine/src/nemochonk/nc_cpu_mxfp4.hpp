@@ -80,6 +80,7 @@ public:
     CpuMxfp4Pool& operator=(const CpuMxfp4Pool&) = delete;
 
     int num_threads() const { return num_threads_; }
+    double last_run_us() const { return last_run_us_; }  // duration of the last finished run_groups
 
     // Fast grouped execution (1..8 tokens per expert read): supports MXFP4 + K-quants + S4_K + S3_K + S2_K!
     void run_groups(const CpuExpertGroup* groups, int n_groups,
@@ -101,6 +102,7 @@ private:
     void worker_loop(int tid);
     void async_loop();
     void run_single_range(int tid);
+    void reduce_token(int tk, int c0, int c1);
 
     int num_threads_ = 1;
     bool use_avx2_ = false;
@@ -131,6 +133,12 @@ private:
     std::vector<int> grp_inter_off_;
     std::vector<float> inter_buf_;
     std::vector<float> tls_out_;
+    std::vector<uint8_t> tls_touched_;   // [thread][token]: rows of tls_out_ in use, the rest are never cleared or summed
+    bool use_i16_ = false;               // 16-bit MXFP4 path for the current run (STRATA_CPU_I16=0 turns it off)
+    bool i16_enabled_ = true;
+    std::vector<int16_t> lat_i16_, inter_i16_;
+    std::vector<float> lat_scale_, inter_scale_;
+    double last_run_us_ = 0.0;
     std::atomic<int> phase_{0};
     std::atomic<int> next_work_{0};
 
@@ -165,6 +173,9 @@ void nc_mxfp4_gemv_4rows_avx2_impl(const uint8_t* packed_base, size_t packed_str
 void nc_mxfp4_row_multi_tok_avx2_impl(const uint8_t* packed_row, const uint8_t* scale_row,
                                       const float* const* x_ptrs, int cnt, int K, float* out_m) noexcept;
 
+void nc_mxfp4_quant_i16_avx2_impl(const float* x, int16_t* out, float* scale, int K) noexcept;
+void nc_mxfp4_rows_i16_avx2_impl(const uint8_t* packed, size_t pstride, const uint8_t* scale, size_t sstride, int rows,
+                                 const int16_t* const* x, const float* x_scale, int cnt, int K, float* out) noexcept;
 void nc_quant_f32_to_q8_1_avx2_impl(const float* x, NcCpuActQ8_1* out, int K) noexcept;
 void nc_q4k_row_multi_tok_avx2_impl(const uint8_t* row, const NcCpuActQ8_1* const* act_ptrs,
                                     int cnt, int K, float* out_m) noexcept;

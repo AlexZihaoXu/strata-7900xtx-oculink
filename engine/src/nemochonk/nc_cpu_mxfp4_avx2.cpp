@@ -204,6 +204,93 @@ void nc_mxfp4_row_multi_tok_avx2_impl(const uint8_t* packed_row, const uint8_t* 
 #endif
 }
 
+// 16-bit path: E2M1 weights times two are small integers, so int16 inputs (one scale per vector) give exact int32
+// block sums with about half the instructions of the float path. Inputs are stored as 16 even, then 16 odd columns
+// per block of 32, which matches the low and high nibbles of the packed weights.
+void nc_mxfp4_quant_i16_avx2_impl(const float* x, int16_t* out, float* scale, int K) noexcept {
+#if defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER))
+    const __m256 absmask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7FFFFFFF));
+    __m256 mx = _mm256_setzero_ps();
+    for (int i = 0; i < K; i += 8) mx = _mm256_max_ps(mx, _mm256_and_ps(absmask, _mm256_loadu_ps(x + i)));
+    __m128 m4 = _mm_max_ps(_mm256_castps256_ps128(mx), _mm256_extractf128_ps(mx, 1));
+    m4 = _mm_max_ps(m4, _mm_movehl_ps(m4, m4));
+    m4 = _mm_max_ss(m4, _mm_shuffle_ps(m4, m4, 1));
+    const float m = _mm_cvtss_f32(m4);
+    *scale = m / 32767.0f;
+    const __m256 inv = _mm256_set1_ps(m > 0.0f ? 32767.0f / m : 0.0f);
+    const __m256i even_odd = _mm256_setr_epi8(0, 1, 4, 5, 8, 9, 12, 13, 2, 3, 6, 7, 10, 11, 14, 15,
+                                              0, 1, 4, 5, 8, 9, 12, 13, 2, 3, 6, 7, 10, 11, 14, 15);
+    auto q16 = [&](const float* p) {  // 16 floats -> int16, as [8 even | 8 odd]
+        __m256i v = _mm256_packs_epi32(_mm256_cvtps_epi32(_mm256_mul_ps(_mm256_loadu_ps(p), inv)),
+                                       _mm256_cvtps_epi32(_mm256_mul_ps(_mm256_loadu_ps(p + 8), inv)));
+        v = _mm256_shuffle_epi8(_mm256_permute4x64_epi64(v, 0xD8), even_odd);
+        return _mm256_permute4x64_epi64(v, 0xD8);
+    };
+    for (int i = 0; i < K; i += 32) {
+        const __m256i a = q16(x + i), b = q16(x + i + 16);
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(out + i), _mm256_permute2x128_si256(a, b, 0x20));
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(out + i + 16), _mm256_permute2x128_si256(a, b, 0x31));
+    }
+#else
+    (void)x; (void)out; (void)K; *scale = 0.0f;
+#endif
+}
+
+#if defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER))
+namespace {
+struct HalfScaleLut {
+    alignas(32) float v[256];
+    HalfScaleLut() noexcept { v[0] = 0.0f; for (int e = 1; e < 256; ++e) v[e] = 0.5f * e8m0_to_f32_avx2((uint8_t)e); }
+};
+inline const float* half_scale_lut() noexcept { static const HalfScaleLut l; return l.v; }
+
+template <int N>
+inline void mxfp4_row_i16(const uint8_t* packed_row, const uint8_t* scale_row, const int16_t* const* x,
+                          const float* x_scale, int K, const float* half, float* out_m) noexcept {
+    const int n_blocks = K >> 5;
+    const __m128i lut_2x = _mm_setr_epi8(0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12);
+    const __m128i mask_lo = _mm_set1_epi8(0x0F);
+    __m256 acc[N];
+    for (int m = 0; m < N; ++m) acc[m] = _mm256_setzero_ps();
+    for (int b = 0; b < n_blocks; ++b) {
+        const __m256 vs = _mm256_broadcast_ss(half + scale_row[b]);
+        const __m128i raw = _mm_loadu_si128(reinterpret_cast<const __m128i*>(packed_row + (b << 4)));
+        const __m256i we = _mm256_cvtepi8_epi16(_mm_shuffle_epi8(lut_2x, _mm_and_si128(raw, mask_lo)));
+        const __m256i wo = _mm256_cvtepi8_epi16(_mm_shuffle_epi8(lut_2x, _mm_and_si128(_mm_srli_epi16(raw, 4), mask_lo)));
+        for (int m = 0; m < N; ++m) {
+            const __m256i* xb = reinterpret_cast<const __m256i*>(x[m] + (b << 5));
+            const __m256i p = _mm256_add_epi32(_mm256_madd_epi16(we, _mm256_loadu_si256(xb)),
+                                               _mm256_madd_epi16(wo, _mm256_loadu_si256(xb + 1)));
+            acc[m] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p), vs, acc[m]);
+        }
+    }
+    for (int m = 0; m < N; ++m) out_m[m] = hsum256_ps_avx2(acc[m]) * x_scale[m];
+}
+}  // namespace
+#endif
+
+// `rows` consecutive rows for cnt (1..8) tokens; out[r * cnt + m].
+void nc_mxfp4_rows_i16_avx2_impl(const uint8_t* packed, size_t pstride, const uint8_t* scale, size_t sstride, int rows,
+                                 const int16_t* const* x, const float* x_scale, int cnt, int K, float* out) noexcept {
+#if defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER))
+    const float* half = half_scale_lut();
+    for (int r = 0; r < rows; ++r, packed += pstride, scale += sstride, out += cnt) {
+        switch (cnt) {
+            case 1: mxfp4_row_i16<1>(packed, scale, x, x_scale, K, half, out); break;
+            case 2: mxfp4_row_i16<2>(packed, scale, x, x_scale, K, half, out); break;
+            case 3: mxfp4_row_i16<3>(packed, scale, x, x_scale, K, half, out); break;
+            case 4: mxfp4_row_i16<4>(packed, scale, x, x_scale, K, half, out); break;
+            case 5: mxfp4_row_i16<5>(packed, scale, x, x_scale, K, half, out); break;
+            case 6: mxfp4_row_i16<6>(packed, scale, x, x_scale, K, half, out); break;
+            case 7: mxfp4_row_i16<7>(packed, scale, x, x_scale, K, half, out); break;
+            default: mxfp4_row_i16<8>(packed, scale, x, x_scale, K, half, out); break;
+        }
+    }
+#else
+    (void)packed; (void)pstride; (void)scale; (void)sstride; (void)rows; (void)x; (void)x_scale; (void)cnt; (void)K; (void)out;
+#endif
+}
+
 // ============================================================================
 // Fast AVX2+FMA+F16C K-Quant CPU Activation Quantizer & Multi-Token Row Dots
 // ============================================================================
