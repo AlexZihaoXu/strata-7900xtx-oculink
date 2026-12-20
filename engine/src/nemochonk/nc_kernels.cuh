@@ -295,6 +295,7 @@ void nc_mxfp4_experts_gpu_batched(
     int n_tasks, int latent_dim, int inter_dim, float clamp_scale,
     cudaStream_t stream);
 
+int nc_expert_group_size();  // most tokens per group for the matrix-hardware expert kernels
 struct GpuExpertGroup {
     const uint8_t* w1_packed;
     const uint8_t* w1_scale;

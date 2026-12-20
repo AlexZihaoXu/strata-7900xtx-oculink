@@ -2939,7 +2939,7 @@ struct NcEngine::Impl {
             const bool mxfp4_tc_shape = (!m.slices.empty() && m.slices[0].fmt == ExpertFmt::MXFP4 &&
                                          (cfg.expert_latent_dim & 31) == 0 && (cfg.expert_hidden_dim & 31) == 0);
             const size_t base_gpu_g = (cfg.expert_latent_dim > 1024) ? 4 : 8;
-            const size_t max_gpu_g  = (T >= 32 && nc_expert_tc_ok(g.sm_version) && mxfp4_tc_shape) ? 64 : base_gpu_g;
+            const size_t max_gpu_g  = (T >= 32 && nc_expert_tc_ok(g.sm_version) && mxfp4_tc_shape) ? (size_t)nc_expert_group_size() : base_gpu_g;
             const size_t max_peer_g = (T >= 32 && peer.active() && nc_tc_ok(peer.sm_version) && mxfp4_tc_shape) ? 64 : base_gpu_g;
 
             GpuGroupPacket* hgp = nullptr;
@@ -3425,7 +3425,7 @@ struct NcEngine::Impl {
         // Stream cold host-RAM experts over PCIe into ping-pong GPU staging and run on WMMA TC (overlaps with Peer GPU!)
         if (!plan.cold_pcie.empty()) {
             const bool mxfp4_tc_shape = (!m.is_kquant && (L & 31) == 0 && (I & 31) == 0);
-            const size_t max_cg = m.is_kquant ? ((L > 1024) ? 4u : 8u) : (mxfp4_tc_shape ? 64u : 8u);
+            const size_t max_cg = m.is_kquant ? (size_t)((L > 1024) ? 4 : 8) : (mxfp4_tc_shape ? (size_t)nc_expert_group_size() : (size_t)8);
             const int n_total = (int)plan.cold_pcie.size();
             for (int base = 0, n_exp = 0; base < n_total; base += n_exp) {
                 const bool pumped = base < plan.n_pre;  // copied ahead; the rest is copied here, on a stream of its own if the pump runs

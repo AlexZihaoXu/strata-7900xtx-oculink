@@ -3378,11 +3378,47 @@ static bool test_decode_serve_path() {
     return ok;
 }
 
+namespace strata::nemochonk { extern int nc_hip_expert_group; extern int nc_hip_expert_step; }
+static bool test_expert_groups() {  // 128 tokens per group against 64: same values bit for bit, and time
+    using strata::nemochonk::nc_hip_expert_group; using strata::nemochonk::nc_hip_expert_step;
+    const int L = 768, I = 4096, X = 64; bool ok = true; const int keep = nc_hip_expert_group, keeps = nc_hip_expert_step;
+    const size_t pb = (size_t)L * I / 2, sb = (size_t)L * I / 32, eb = 2 * (pb + sb);
+    std::mt19937 rng(7); std::uniform_real_distribution<float> dist(-8.f, 8.f);
+    std::vector<uint8_t> hw(eb * X); for (size_t i = 0; i + 4 <= hw.size(); i += 4) { const uint32_t r = rng(); std::memcpy(&hw[i], &r, 4); }
+    for (int x = 0; x < X; ++x) for (int k = 0; k < 2; ++k) for (size_t i = 0; i < sb; ++i) hw[x * eb + k * (pb + sb) + pb + i] = (uint8_t)(114 + rng() % 8);
+    for (int each : {240, 128, 100, 20, 0}) {  // tokens per expert; 0 = mixed sizes from 1 to 400
+        std::vector<int> cnt(X); int T = 0; for (auto& c : cnt) { c = each ? each : 1 + (int)(rng() % 400); T += c; }
+        std::vector<uint16_t> hl((size_t)T * L); for (auto& v : hl) v = f32_to_bf16(dist(rng));
+        std::vector<int32_t> ht(T); for (int t = 0; t < T; ++t) ht[t] = t; std::shuffle(ht.begin(), ht.end(), rng);
+        std::vector<float> hwt(T); for (auto& v : hwt) v = 0.1f + 0.01f * (rng() % 50);
+        uint8_t* dw; __nv_bfloat16 *dl, *di; float *da, *dwt; int32_t* dt; GpuExpertGroup* dg;
+        cudaMalloc(&dw, hw.size()); cudaMalloc(&dl, hl.size() * 2); cudaMalloc(&di, (size_t)T * I * 2); cudaMalloc(&da, (size_t)T * L * 4); cudaMalloc(&dt, T * 4); cudaMalloc(&dwt, T * 4); cudaMalloc(&dg, (size_t)T * sizeof(GpuExpertGroup));
+        cudaMemcpy(dw, hw.data(), hw.size(), cudaMemcpyHostToDevice); cudaMemcpy(dl, hl.data(), hl.size() * 2, cudaMemcpyHostToDevice); cudaMemcpy(dt, ht.data(), T * 4, cudaMemcpyHostToDevice); cudaMemcpy(dwt, hwt.data(), T * 4, cudaMemcpyHostToDevice);
+        std::vector<float> out[3]; float ms[3]; cudaEvent_t e0, e1; cudaEventCreate(&e0); cudaEventCreate(&e1);
+        for (int v = 0; v < 3; ++v) {
+            const int g = v ? 128 : 64; nc_hip_expert_group = g; nc_hip_expert_step = v == 2 ? 64 : 128;
+            std::vector<GpuExpertGroup> hg; int off = 0;
+            for (int x = 0; x < X; ++x) { const uint8_t* p = dw + x * eb; for (int i = 0; i < cnt[x]; i += g) { const int c = std::min(g, cnt[x] - i); hg.push_back({p, p + pb, p + pb + sb, p + 2 * pb + sb, off, c}); off += c; } }
+            cudaMemcpy(dg, hg.data(), hg.size() * sizeof(GpuExpertGroup), cudaMemcpyHostToDevice);
+            std::vector<float> each_ms;
+            for (int it = 0; it < 41; ++it) { cudaMemset(da, 0, (size_t)T * L * 4); cudaEventRecord(e0); nc_mxfp4_experts_gpu_grouped(dl, dg, (int)hg.size(), dt, dwt, di, da, L, I, 16.0f, nullptr, true); cudaEventRecord(e1); cudaEventSynchronize(e1); float one = 0; cudaEventElapsedTime(&one, e0, e1); each_ms.push_back(one); }
+            std::sort(each_ms.begin(), each_ms.end()); ms[v] = each_ms[20];
+            out[v].resize((size_t)T * L); cudaMemcpy(out[v].data(), da, (size_t)T * L * 4, cudaMemcpyDeviceToHost);
+        }
+        size_t d1 = 0, d2 = 0, nz = 0; for (size_t i = 0; i < out[0].size(); ++i) { d1 += std::memcmp(&out[0][i], &out[1][i], 4) != 0; d2 += std::memcmp(&out[0][i], &out[2][i], 4) != 0; nz += out[0][i] != 0.f; }
+        const bool good = d1 == 0 && d2 == 0 && nz > out[0].size() / 2; ok &= good; const double tf = 4.0 * L * I * T * 1e-9;
+        std::printf("[%s] Expert groups, %d tokens per expert (%d in all): 64 %.3f ms (%.1f TFLOPS), 128 %.3f ms (%.1f), 128 in short steps %.3f ms (%.1f) | values that differ: %zu, %zu of %zu\n", good ? "PASS/CHECK" : "FAIL", each, T, ms[0], tf / ms[0], ms[1], tf / ms[1], ms[2], tf / ms[2], d1, d2, out[0].size());
+        cudaEventDestroy(e0); cudaEventDestroy(e1); cudaFree(dw); cudaFree(dl); cudaFree(di); cudaFree(da); cudaFree(dt); cudaFree(dwt); cudaFree(dg);
+    }
+    nc_hip_expert_group = keep; nc_hip_expert_step = keeps; return ok;
+}
+
 int main() {
     if (const char* only = std::getenv("NC_TEST_ONLY"); only && !std::strcmp(only, "gemmbench")) return bench_gemm_shapes() ? 0 : 1;
     if (const char* only = std::getenv("NC_TEST_ONLY"); only && !std::strcmp(only, "peak")) return bench_wmma_peak() ? 0 : 1;
     if (const char* only = std::getenv("NC_TEST_ONLY"); only && !std::strcmp(only, "conv")) return test_gdp_conv_rows() ? 0 : 1;
     if (const char* only = std::getenv("NC_TEST_ONLY"); only && !std::strcmp(only, "gemm")) return test_big_gemm() ? 0 : 1;
+    if (const char* only = std::getenv("NC_TEST_ONLY"); only && !std::strcmp(only, "xgroup")) return test_expert_groups() ? 0 : 1;
     if (const char* only = std::getenv("NC_TEST_ONLY"); only && !std::strcmp(only, "cpu")) return test_cpu_merge() ? 0 : 1;
     if (const char* only = std::getenv("NC_TEST_ONLY"); only && !std::strcmp(only, "wy")) return (test_gdp_wy_large(0, 8192, true) & test_gdp_wy_large(1, 8192, true) & test_gdp_wy_large(1, 8192, false) & test_gdp_wy_large(1, 4097, true) & test_gdp_wy_large(1, 555, false)) ? 0 : 1;
     std::setvbuf(stdout, nullptr, _IONBF, 0);
@@ -3396,6 +3432,7 @@ int main() {
     ok &= test_gdp_wy_prefill_parity();
     ok &= test_gdp_conv_rows();
     ok &= test_big_gemm();
+    ok &= test_expert_groups();
     ok &= test_cpu_merge();
     ok &= test_gdp_wy_large(0, 8192, true) & test_gdp_wy_large(1, 8192, true) & test_gdp_wy_large(1, 8192, false) & test_gdp_wy_large(1, 4097, true) & test_gdp_wy_large(1, 555, false);
 #if defined(STRATA_USE_HIP)

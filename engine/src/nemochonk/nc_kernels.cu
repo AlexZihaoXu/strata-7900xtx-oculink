@@ -4672,6 +4672,9 @@ __global__ void __launch_bounds__(64, 8) k_mxfp4_w2_tc_grouped(
 }
 
 #include "nc_hip_tc.inc"
+#if !defined(STRATA_USE_HIP)
+int nc_expert_group_size() { return 64; }
+#endif
 
 void nc_mxfp4_experts_gpu_grouped(
     const __nv_bfloat16* latent_in,
