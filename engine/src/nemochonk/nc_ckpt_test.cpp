@@ -422,6 +422,94 @@ static void test_real_sizes(const std::string& root) {
     s.close();
 }
 
+// A fake slot: host arrays per (DSA layer, part), as the engine's KV arrays hold them on the GPU. Saved as a chain of
+// three nodes through kv_payload_from_rows, loaded back from the start and from the middle of a node.
+static void test_rows(const std::string& root) {
+    const Geometry g;   // real sizes: rows of 272, 272 and 256 B do not divide the 4 MiB hash blocks
+    const Identity id = ident("all:6", g);
+    StoreOptions so;
+    so.min_free_bytes = 0;
+    so.durable = false;
+    std::string err;
+    Store s;
+    CHECK(s.open(root, id, g, so, err));
+    const int64_t N = 5000;
+    const int P = (int)g.kv_parts.size();
+    auto seed_of = [&](int l, int p) { return (uint64_t)(l * 10 + p + 100); };
+    std::vector<std::vector<uint8_t>> slot((size_t)(g.dsa_layers * P));
+    for (int l = 0; l < g.dsa_layers; ++l)
+        for (int p = 0; p < P; ++p) {
+            auto& a = slot[(size_t)(l * P + p)];
+            a.resize((size_t)N * g.kv_parts[(size_t)p]);
+            for (size_t i = 0; i < a.size(); ++i) a[i] = pattern(seed_of(l, p), i);
+        }
+    int64_t calls = 0;
+    RowSource src = [&](int l, int p, int64_t r0, int64_t n, void* dst, std::string& e) {
+        if (r0 < 0 || n <= 0 || r0 + n > N) { e = "row range"; return false; }
+        const uint64_t row = g.kv_parts[(size_t)p];
+        std::memcpy(dst, slot[(size_t)(l * P + p)].data() + (uint64_t)r0 * row, (size_t)((uint64_t)n * row));
+        ++calls;
+        return true;
+    };
+    const auto t = toks((int)N, 3);
+    const PayloadFn st = fill_with(55);
+    Id128 a, b, c;
+    CHECK(s.add_node(Id128{}, 0, t.data(), 1500, NodeKind::turn, kv_payload_from_rows(g, 0, 1500, src), nullptr, a, err));
+    CHECK(s.add_node(a, 1500, t.data(), 3700, NodeKind::turn, kv_payload_from_rows(g, 1500, 3700, src), nullptr, b, err));
+    CHECK(s.add_node(b, 3700, t.data(), N, NodeKind::turn, kv_payload_from_rows(g, 3700, N, src), &st, c, err));
+    CHECK(calls > 0);
+
+    for (int64_t from : {(int64_t)0, (int64_t)2100, (int64_t)3700, (int64_t)4999}) {
+        std::vector<std::vector<uint8_t>> back(slot.size());
+        for (int l = 0; l < g.dsa_layers; ++l)
+            for (int p = 0; p < P; ++p) back[(size_t)(l * P + p)].assign((size_t)N * g.kv_parts[(size_t)p], 0);
+        RowSink sink = [&](int l, int p, int64_t r0, int64_t n, const void* s2, std::string& e) {
+            if (r0 < from || r0 + n > N) { e = "row range"; return false; }
+            const uint64_t row = g.kv_parts[(size_t)p];
+            std::memcpy(back[(size_t)(l * P + p)].data() + (uint64_t)r0 * row, s2, (size_t)((uint64_t)n * row));
+            return true;
+        };
+        uint64_t bytes = 0;
+        CHECK(load_kv_rows(s, g, c, from, sink, err, &bytes));
+        CHECK(bytes == (uint64_t)(N - from) * g.kv_token_bytes());
+        bool same = true, untouched = true;
+        for (int l = 0; l < g.dsa_layers; ++l)
+            for (int p = 0; p < P; ++p) {
+                const uint64_t row = g.kv_parts[(size_t)p], cut = (uint64_t)from * row;
+                const auto& x = slot[(size_t)(l * P + p)];
+                const auto& y = back[(size_t)(l * P + p)];
+                same = same && std::equal(x.begin() + (std::ptrdiff_t)cut, x.end(), y.begin() + (std::ptrdiff_t)cut);
+                for (uint64_t i = 0; i < cut && untouched; ++i) untouched = y[(size_t)i] == 0;
+            }
+        CHECK(same);
+        CHECK(untouched);
+    }
+    // the state comes back in order
+    uint64_t next = 0;
+    bool ok_state = true;
+    CHECK(load_state(s, c, [&](uint64_t off, const void* p, size_t n, std::string&) {
+        const auto* b2 = static_cast<const uint8_t*>(p);
+        ok_state = ok_state && off == next;
+        for (size_t i = 0; i < n && ok_state; ++i) ok_state = b2[i] == pattern(55, off + i);
+        next += n;
+        return true;
+    }, err));
+    CHECK(ok_state && next == g.state_bytes());
+    CHECK(!load_state(s, b, [](uint64_t, const void*, size_t, std::string&) { return true; }, err));   // b has none
+    // a damaged middle node stops the load with an error naming it
+    uint64_t b_payload = 0;
+    {
+        Reader rb;
+        CHECK(s.open_kv(b, rb, err));
+        b_payload = rb.info().payload_off;   // its metadata (2,200 ids) pushes the payload past 4 KiB
+    }
+    flip(s.dir() + "/n-" + b.hex() + ".kv", b_payload + 5000);
+    RowSink any = [](int, int, int64_t, int64_t, const void*, std::string&) { return true; };
+    CHECK(!load_kv_rows(s, g, c, 0, any, err) && err.find(b.hex()) != std::string::npos);
+    CHECK(load_kv_rows(s, g, c, 3700, any, err));   // rows only from c: b is not read
+    s.close();
+}
+
 int main(int argc, char** argv) {
     std::string base = argc > 1 ? argv[1] : (std::getenv("TMPDIR") ? std::getenv("TMPDIR") : "/tmp");
     std::string tmpl = base + "/nc_ckpt_test.XXXXXX";
@@ -431,6 +519,7 @@ int main(int argc, char** argv) {
     test_file(dir);
     test_store(dir + "/store");
     test_real_sizes(dir + "/real");
+    test_rows(dir + "/rows");
     std::error_code ec;
     fs::remove_all(dir, ec);
     std::printf("nc_ckpt_test: %d passed, %d failed\n", g_pass, g_fail);

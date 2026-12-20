@@ -1051,4 +1051,80 @@ std::vector<std::string> Store::invalid_files() const {
     return invalid_;
 }
 
+// ---- KV rows to and from node files
+
+PayloadFn kv_payload_from_rows(const Geometry& g, int64_t pos0, int64_t pos1, RowSource src) {
+    const int64_t n = pos1 - pos0;
+    // the payload's arrays in order: (layer, part) -> [start, end) bytes
+    struct Arr { int layer, part; uint64_t start, row; };
+    std::vector<Arr> arrs;
+    for (int l = 0; l < g.dsa_layers; ++l)
+        for (int p = 0; p < (int)g.kv_parts.size(); ++p) arrs.push_back({l, p, g.kv_array_offset(n, l, p), g.kv_parts[(size_t)p]});
+    return [arrs, n, pos0, src = std::move(src), rows = std::vector<uint8_t>()](uint64_t off, void* dst, size_t len,
+                                                                                std::string& err) mutable {
+        uint8_t* d = static_cast<uint8_t*>(dst);
+        size_t ai = 0;
+        while (len) {
+            while (ai + 1 < arrs.size() && arrs[ai + 1].start <= off) ++ai;
+            while (ai > 0 && arrs[ai].start > off) --ai;
+            const Arr& a = arrs[ai];
+            const uint64_t end = a.start + (uint64_t)n * a.row;
+            if (off < a.start || off >= end) { err = "payload offset outside the KV arrays"; return false; }
+            const uint64_t take = std::min<uint64_t>(len, end - off);
+            const int64_t r0 = (int64_t)((off - a.start) / a.row);
+            const int64_t r1 = (int64_t)((off - a.start + take + a.row - 1) / a.row);   // whole rows covering the slice
+            rows.resize((size_t)((r1 - r0) * (int64_t)a.row));
+            if (!src(a.layer, a.part, pos0 + r0, r1 - r0, rows.data(), err)) return false;
+            std::memcpy(d, rows.data() + (off - a.start - (uint64_t)r0 * a.row), (size_t)take);
+            d += take; off += take; len -= (size_t)take;
+        }
+        return true;
+    };
+}
+
+bool load_kv_rows(const Store& s, const Geometry& g, const Id128& node, int64_t from, const RowSink& sink,
+                  std::string& err, uint64_t* bytes) {
+    if (bytes) *bytes = 0;
+    const std::vector<Id128> chain = s.chain(node);
+    if (chain.empty()) { err = "checkpoint: unknown node"; return false; }
+    std::vector<uint8_t> buf;
+    for (const Id128& c : chain) {
+        NodeInfo ni;
+        if (!s.get(c, ni)) { err = "checkpoint: node removed while loading"; return false; }
+        if (ni.meta.pos1 <= from) continue;
+        Reader r;
+        if (!s.open_kv(c, r, err)) return false;
+        const int64_t n = ni.meta.pos1 - ni.meta.pos0, first = std::max(from, ni.meta.pos0);
+        for (int l = 0; l < g.dsa_layers; ++l) {
+            for (int p = 0; p < (int)g.kv_parts.size(); ++p) {
+                const uint64_t row = g.kv_parts[(size_t)p];
+                const int64_t per = std::max<int64_t>(1, (int64_t)(kBlockBytes / row));   // rows per piece
+                for (int64_t r0 = first; r0 < ni.meta.pos1; r0 += per) {
+                    const int64_t cnt = std::min(per, ni.meta.pos1 - r0);
+                    buf.resize((size_t)(cnt * (int64_t)row));
+                    const uint64_t off = g.kv_array_offset(n, l, p) + (uint64_t)(r0 - ni.meta.pos0) * row;
+                    if (!r.read_payload(off, buf.data(), buf.size(), err)) { err = "n-" + c.hex() + ".kv: " + err; return false; }
+                    if (!sink(l, p, r0, cnt, buf.data(), err)) return false;
+                    if (bytes) *bytes += buf.size();
+                }
+            }
+        }
+    }
+    return true;
+}
+
+bool load_state(const Store& s, const Id128& node,
+                const std::function<bool(uint64_t off, const void* src, size_t n, std::string& err)>& sink,
+                std::string& err) {
+    Reader r;
+    if (!s.open_state(node, r, err)) return false;
+    std::vector<uint8_t> buf(kBlockBytes);
+    const uint64_t total = r.info().payload_bytes;
+    for (uint64_t off = 0; off < total; off += kBlockBytes) {
+        const size_t n = (size_t)std::min<uint64_t>(kBlockBytes, total - off);
+        if (!r.read_payload(off, buf.data(), n, err) || !sink(off, buf.data(), n, err)) return false;
+    }
+    return true;
+}
+
 }  // namespace strata::nemochonk::ckpt

@@ -264,4 +264,24 @@ private:
     std::vector<std::string> invalid_;
 };
 
+// ---- KV rows to and from node files. The engine supplies the copies (GPU <-> host); these walk the layout.
+
+// Copies rows [row0, row0 + n) of DSA layer `layer`, part `part` (0 K, 1 V, 2 indexer K) into dst (n * part bytes).
+using RowSource = std::function<bool(int layer, int part, int64_t row0, int64_t n, void* dst, std::string& err)>;
+// Receives rows [row0, row0 + n) of (layer, part) from src.
+using RowSink = std::function<bool(int layer, int part, int64_t row0, int64_t n, const void* src, std::string& err)>;
+
+// The payload of a node file for rows [pos0, pos1), read from `src` (whole rows, at most about 4 MiB per call).
+PayloadFn kv_payload_from_rows(const Geometry& g, int64_t pos0, int64_t pos1, RowSource src);
+
+// Loads rows [from, pos1 of `node`) of every layer and part along the node's chain into `sink`, reading only the
+// hash blocks that cover them (each is checked). `bytes` = payload bytes delivered.
+bool load_kv_rows(const Store& s, const Geometry& g, const Id128& node, int64_t from, const RowSink& sink,
+                  std::string& err, uint64_t* bytes = nullptr);
+
+// Loads the whole state payload of `node` into `sink` in pieces of at most 4 MiB, in order.
+bool load_state(const Store& s, const Id128& node,
+                const std::function<bool(uint64_t off, const void* src, size_t n, std::string& err)>& sink,
+                std::string& err);
+
 }  // namespace strata::nemochonk::ckpt
