@@ -5,6 +5,7 @@
 #include "nc_http_server.hpp"
 #include "nc_sampling.hpp"
 
+#include <iterator>
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
@@ -742,6 +743,7 @@ int main(int argc, char** argv) {
     int top_k = 0;
     uint64_t seed = 42;
     bool do_info = false, do_bench = false, do_serve = false;
+    std::string bench_steps_file;
     NcHttpServerConfig http_cfg;
     int http_port = 0;
 
@@ -755,6 +757,7 @@ int main(int argc, char** argv) {
         else if (a == "--version") { std::printf("strata-nemochonk %s\n", NEMOCHONK_VERSION); return 0; }
         else if (a == "--info") do_info = true;
         else if (a == "--bench") do_bench = true;
+        else if (a == "--bench-steps") { do_bench = true; bench_steps_file = nx(); }
         else if (a == "--serve") do_serve = true;
         else if (a == "--port") http_port = std::atoi(nx().c_str());
         else if (a == "--host") http_cfg.host = nx();
@@ -898,6 +901,50 @@ int main(int argc, char** argv) {
         http_cfg.default_seed = seed;
         http_cfg.default_max_tokens = (gen_n > 128) ? gen_n : 2048;
         return run_openai_http_server(eng, tok, opts, http_cfg, sample_logits);
+    }
+
+    if (do_bench && !bench_steps_file.empty()) {
+        // Cost of several tokens per pass while writing: write a reference answer to a real text one token at a time,
+        // then read the same prompt again and replay that answer in steps of k tokens.
+        std::ifstream tf(bench_steps_file, std::ios::binary);
+        std::string body((std::istreambuf_iterator<char>(tf)), std::istreambuf_iterator<char>());
+        if (body.empty()) { std::fprintf(stderr, "--bench-steps: cannot read %s\n", bench_steps_file.c_str()); return 1; }
+        std::vector<TekkenTokenizer::ChatMessage> msgs(1);
+        msgs[0].role = "user";
+        msgs[0].content = body + "\n\nWrite a detailed summary of the material above, in at least 600 words.";
+        const std::vector<int> prompt = tok.encode_chat_v15_messages(msgs, "none", "");
+        std::vector<int> ref;
+        int nxt = 0;
+        auto read_prompt = [&]() {
+            eng.reset_state();
+            return eng.forward_tokens(prompt.data(), (int)prompt.size(), false, nullptr, &nxt, err);
+        };
+        if (!read_prompt()) { std::fprintf(stderr, "BENCH ERROR: %s\n", err.c_str()); return 1; }
+        while ((int)ref.size() < bench_tg && nxt != TekkenTokenizer::ID_EOS) {
+            ref.push_back(nxt);
+            if (!eng.forward_tokens(&ref.back(), 1, false, nullptr, &nxt, err)) { std::fprintf(stderr, "BENCH ERROR: %s\n", err.c_str()); return 1; }
+        }
+        std::printf("[steps] prompt %d tokens, reference answer %d tokens\n", (int)prompt.size(), (int)ref.size());
+        for (int rep = 0; rep < bench_repeats; ++rep) for (int k = 1; k <= 5; ++k) {
+            if (!read_prompt()) { std::fprintf(stderr, "BENCH ERROR: %s\n", err.c_str()); return 1; }
+            eng.reset_stats();
+            std::vector<double> ms;
+            int same = 0;
+            for (size_t i = 0; i + (size_t)k <= ref.size(); i += (size_t)k) {
+                const auto a = std::chrono::steady_clock::now();
+                if (!eng.forward_tokens(ref.data() + i, k, false, nullptr, &nxt, err)) { std::fprintf(stderr, "BENCH ERROR: %s\n", err.c_str()); return 1; }
+                ms.push_back(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - a).count());
+                if (i + (size_t)k < ref.size()) same += nxt == ref[i + (size_t)k];
+            }
+            double sum = 0; for (double m : ms) sum += m;
+            std::sort(ms.begin(), ms.end());
+            const auto& st = eng.stats();
+            std::printf("[steps] %d per pass: %.2f ms per pass (median %.2f), %.1f tok/s, %d of %d next tokens as in the reference, %.1f%% of experts in VRAM\n",
+                        k, sum / ms.size(), ms[ms.size() / 2], 1000.0 * k * ms.size() / sum, same, (int)ms.size(),
+                        100.0 * (double)st.vram_expert_hits / (double)std::max<uint64_t>(1, st.total_expert_lookups));
+            std::fflush(stdout);
+        }
+        return 0;
     }
 
     if (do_bench) {
