@@ -302,6 +302,9 @@ public:
                         int* out_greedy_id,
                         std::string& err);
 
+    // Scores over the whole vocabulary for rows [first, first + rows) of the last pass (at most 6 rows); for --score.
+    bool logits_rows(int first, int rows, float* out, std::string& err);
+
     // GPU-side sampling path (eliminates 1 MiB/token D2H logits copy when temp > 0).
     bool forward_and_sample(const int* token_ids, int T,
                             float temp, float top_p, float min_p, int top_k,

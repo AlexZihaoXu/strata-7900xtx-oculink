@@ -3,6 +3,7 @@
 // MXFP4 + Strata S4_K/S3_K/S2_K routed experts, GDP, DSA MQA, Wide Residual, MTP).
 #include "nc_engine.hpp"
 #include "nc_elastic.hpp"
+#include "nc_requant.hpp"
 #define NC_MMPROJ_STB_IMPL
 #include "nc_mmproj.hpp"
 #include "strata/spec/suffix_drafter.hpp"
@@ -1069,6 +1070,8 @@ struct NcEngine::Impl {
     std::vector<float> h_spec_logits;      // one verify row of logits for MTP speculative sampling
     int fp8_linear_count = 0;
     int kquant_linear_count = 0;
+    nc_rq::Plan layer_bits;      // STRATA_LAYER_BITS: always-used Q8_0 layers stored with 6 or 5 bits
+    int last_chunk_rows = 0;     // rows of d_final_h that belong to the last pass
     int kquant_expert_count = 0;
     int sk_expert_count = 0;
     std::string eprof_path;
@@ -2007,6 +2010,16 @@ struct NcEngine::Impl {
         return true;
     }
 
+    static nc_rq::Group layer_group(const NcGgufDir& src, const std::string& name, bool stacked) {
+        auto has = [&](const char* s) { return name.find(s) != std::string::npos; };
+        if (name == "output.weight") return nc_rq::OUT;
+        if (has(".ffn_latent_")) return nc_rq::LATENT;
+        if (has("_shexp.")) return nc_rq::SHARED;
+        if (has(".ffn_up.") || has(".ffn_down.")) return nc_rq::DENSE;
+        const bool gdp = src.has(name.substr(0, name.find('.', name.find('.') + 1)) + ".ssm_a.weight");
+        return !gdp ? nc_rq::ATTN : (!stacked && has(".attn_output.")) ? nc_rq::GDP_OUT : nc_rq::GDP_IN;
+    }
+
     bool gguf_upload_linear(const NcGgufDir& src, GpuCtx& g, const std::string& name, int N, int K, NcLinearWeight& out,
                             std::string& err, bool track_prefill_deq = true) {
         out = NcLinearWeight{};
@@ -2056,6 +2069,10 @@ struct NcEngine::Impl {
         }
         std::vector<uint8_t> buf(nb);
         if (!src.read_tensor(name, buf.data(), nb, err)) return false;
+        if (layer_bits.on) {
+            if (!layer_bits.convert(layer_group(src, name, false), buf, N, K, qt, name, err)) return false;
+            nb = buf.size();
+        }
         out.qtype = qt;
         out.raw = g.dev_alloc<uint8_t>(nb, err);
         if (!out.raw) return false;
@@ -2095,6 +2112,10 @@ struct NcEngine::Impl {
             size_t nb = (size_t)it.second * row_b;
             if (!src.read_tensor(it.first, buf.data() + off, nb, err)) return false;
             off += nb;
+        }
+        if (layer_bits.on) {
+            if (!layer_bits.convert(layer_group(src, items[0].first, true), buf, total_N, K, qt, items[0].first + " and the rest of its stack", err)) return false;
+            total_b = buf.size();
         }
 
         out = NcLinearWeight{};
@@ -4121,6 +4142,8 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
     impl_->taps_dumped = false;
     impl_->fp8_linear_count = 0;
     impl_->kquant_linear_count = 0;
+    impl_->layer_bits = nc_rq::Plan{};
+    if (!impl_->layer_bits.parse(std::getenv("STRATA_LAYER_BITS"), err)) return false;
     impl_->kquant_expert_count = 0;
     impl_->sk_expert_count = 0;
 
@@ -4636,6 +4659,7 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
             if (!impl_->gguf_upload_f32(gl, "hc_head_read.weight", (size_t)R, gl.d_readout_logit, err)) return false;
             if (!impl_->gguf_upload_bf16(gl, "output_norm.weight", (size_t)H, gl.d_final_norm_w, err)) return false;
             if (!impl_->gguf_upload_linear(gl, "output.weight", cfg_.vocab_size, H, gl.output_w, err, false)) return false;
+            impl_->layer_bits.report();
         } else {
             if (!impl_->upload_f32(gl, "wide_residual_readout.read_logit", 3, gl.d_readout_logit, err)) return false;
             if (!impl_->upload_bf16(gl, "norm.weight", H, gl.d_final_norm_w, err)) return false;
@@ -5936,6 +5960,8 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
             }
         }
 
+        impl_->last_chunk_rows = chunk;
+
         // Always save last trunk hidden state of this chunk (for next chunk MTP boundary + next decode step)
         const __nv_bfloat16* last_h = gl.d_final_h + (size_t)(chunk - 1) * H;
         cudaMemcpyAsync(gl.d_saved_last_h, last_h, (size_t)H * 2, cudaMemcpyDeviceToDevice, gl.stream);
@@ -6005,6 +6031,16 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
         std::fprintf(stderr, "\n");
     }
     if (T >= 1024) g_prof.report();  // server runs never reach unload()
+    return true;
+}
+
+bool NcEngine::logits_rows(int first, int rows, float* out, std::string& err) {
+    auto& gl = impl_->gpus.back();
+    if (rows < 1 || rows > 6 || first < 0 || first + rows > impl_->last_chunk_rows) { err = "logits_rows: not in the last pass"; return false; }
+    NC_CUDA_CHECK(cudaSetDevice(gl.dev_id));
+    nc_linear_f32(gl.cublas, gl.d_final_h + (size_t)first * cfg_.dim, gl.output_w, gl.d_logits, rows, gl.d_fp8_deq, gl.stream, nullptr, gl.d_act_q8, gl.fp8_deq_elems);
+    NC_CUDA_CHECK(cudaMemcpyAsync(out, gl.d_logits, (size_t)rows * cfg_.vocab_size * sizeof(float), cudaMemcpyDeviceToHost, gl.stream));
+    NC_CUDA_CHECK(cudaStreamSynchronize(gl.stream));
     return true;
 }
 

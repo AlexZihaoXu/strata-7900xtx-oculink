@@ -728,6 +728,123 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
 
 }  // namespace
 
+// --score FILE: how well the model predicts real text, and how far its scores are from a reference run.
+// FILE holds passages separated by byte 0x1E; the first line of each is "name tokens first", tokens = how many are used,
+// first = position of the first scored one. Modes: rN reads in pieces of N tokens (0 = one piece), wN reads up to `first`
+// and then goes on with N tokens per pass, the kernels used for writing. Without --score-ref DIR the run writes ref-r.bin / ref-w.bin
+// (the 512 most likely words per position); with it, every position is compared with those. KL is exact on the 512 words, the rest is one bucket.
+static int run_score(NcEngine& eng, const TekkenTokenizer& tok, const std::string& file, const std::string& modes, const std::string& ref_dir) {
+    constexpr int TOP = 512, ROWS = 48;
+    struct Rec { int32_t target; float lp; int32_t top; float top_lp; int32_t id[TOP]; float p[TOP]; };
+    struct Passage { std::string name; std::vector<int> ids; int first; };
+    std::vector<Passage> ps;
+    std::string err;
+    {
+        std::ifstream f(file, std::ios::binary);
+        std::string all((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>()), part;
+        std::istringstream parts(all);
+        while (std::getline(parts, part, '\x1e')) {
+            const size_t nl = part.find('\n');
+            if (nl == std::string::npos) continue;
+            Passage p; int want = 0;
+            std::istringstream(part.substr(0, nl)) >> p.name >> want >> p.first;
+            p.ids = tok.encode_plain(part.substr(nl + 1));
+            p.ids.insert(p.ids.begin(), TekkenTokenizer::ID_BOS);
+            if ((int)p.ids.size() < want || want <= p.first || p.first < 32) { std::fprintf(stderr, "--score: passage %s has %d tokens, wants %d\n", p.name.c_str(), (int)p.ids.size(), want); return 1; }
+            p.ids.resize((size_t)want);
+            ps.push_back(std::move(p));
+        }
+    }
+    if (ps.empty()) { std::fprintf(stderr, "--score: no passages in %s\n", file.c_str()); return 1; }
+    const int V = eng.config().vocab_size;
+    std::istringstream ml(modes);
+    std::string mode;
+    while (std::getline(ml, mode, ',')) {
+        const bool writing = mode[0] == 'w';
+        const int step = std::atoi(mode.c_str() + 1);
+        if ((mode[0] != 'r' && !writing) || (writing && (step < 1 || step > 5))) { std::fprintf(stderr, "--score-modes: rN or w1 to w5\n"); return 2; }
+        const std::string bin = std::string("ref-") + mode[0] + ".bin";
+        std::ifstream ref; std::ofstream out;
+        if (ref_dir.empty()) out.open(bin, std::ios::binary); else ref.open(ref_dir + "/" + bin, std::ios::binary);
+        if (ref_dir.empty() ? !out : !ref) { std::fprintf(stderr, "--score: cannot open %s\n", bin.c_str()); return 1; }
+        std::ofstream txt("score-" + mode + ".txt");
+        txt << "passage position target nll top same kl\n";
+        std::vector<float> rows((size_t)ROWS * V);
+        std::vector<Rec> rec(ROWS), rr(ROWS);
+        int n_rows = 0; size_t total = 0; double nll = 0, klsum = 0; size_t same = 0;
+        std::vector<int> pos(ROWS);
+        bool bad = false;
+        auto flush = [&](const Passage& p) {
+            if (!n_rows) return;
+            if (!ref_dir.empty() && !ref.read((char*)rr.data(), (std::streamsize)(sizeof(Rec) * (size_t)n_rows))) { bad = true; return; }
+            std::vector<double> kl((size_t)n_rows, 0);
+            std::vector<std::thread> th;
+            for (int t = 0; t < 8; ++t) th.emplace_back([&, t] {
+                std::vector<int32_t> ix((size_t)V);
+                for (int r = t; r < n_rows; r += 8) {
+                    const float* l = rows.data() + (size_t)r * V;
+                    const int best = (int)(std::max_element(l, l + V) - l);
+                    double z = 0;
+                    for (int i = 0; i < V; ++i) z += std::exp((double)(l[i] - l[best]));
+                    const double lz = std::log(z) + l[best];
+                    Rec& c = rec[(size_t)r];
+                    c.target = p.ids[(size_t)pos[(size_t)r] + 1]; c.lp = (float)(l[c.target] - lz); c.top = best; c.top_lp = (float)(l[best] - lz);
+                    if (ref_dir.empty()) {
+                        std::iota(ix.begin(), ix.end(), 0);
+                        std::nth_element(ix.begin(), ix.begin() + TOP, ix.end(), [&](int a, int b) { return l[a] > l[b]; });
+                        for (int i = 0; i < TOP; ++i) { c.id[i] = ix[(size_t)i]; c.p[i] = (float)(l[ix[(size_t)i]] - lz); }
+                    } else {
+                        const Rec& q = rr[(size_t)r];
+                        double k = 0, pa = 0, pb = 0;
+                        for (int i = 0; i < TOP; ++i) {
+                            const double a = q.p[i], b = l[q.id[i]] - lz;
+                            k += std::exp(a) * (a - b); pa += std::exp(a); pb += std::exp(b);
+                        }
+                        const double ta = std::max(1.0 - pa, 1e-9), tb = std::max(1.0 - pb, 1e-9);
+                        kl[(size_t)r] = k + ta * std::log(ta / tb);
+                    }
+                }
+            });
+            for (auto& t : th) t.join();
+            if (ref_dir.empty()) out.write((const char*)rec.data(), (std::streamsize)(sizeof(Rec) * (size_t)n_rows));
+            for (int r = 0; r < n_rows; ++r) {
+                const Rec& c = rec[(size_t)r];
+                const bool s = ref_dir.empty() || rr[(size_t)r].top == c.top;
+                if (!ref_dir.empty() && rr[(size_t)r].target != c.target) bad = true;
+                txt << p.name << ' ' << pos[(size_t)r] << ' ' << c.target << ' ' << -c.lp << ' ' << c.top << ' ' << s << ' ' << kl[(size_t)r] << '\n';
+                nll -= c.lp; klsum += kl[(size_t)r]; same += s;
+            }
+            total += (size_t)n_rows; n_rows = 0;
+        };
+        const auto t0 = std::chrono::steady_clock::now();
+        for (const Passage& p : ps) {
+            eng.reset_state();
+            const int end = (int)p.ids.size() - 1;  // the last token is only a target
+            int at = 0;
+            while (at < end) {
+                int n = at < p.first ? p.first - at : writing ? step : step > 0 ? step : eng.max_chunk();
+                if (!writing && step == 0 && at == 0 && end <= eng.max_chunk()) n = end;
+                n = std::min(n, end - at);
+                if (!eng.forward_tokens(p.ids.data() + at, n, false, nullptr, nullptr, err)) { std::fprintf(stderr, "--score: %s\n", err.c_str()); return 1; }
+                for (int r = std::max(0, p.first - at); r < n;) {
+                    const int k = std::min({6, n - r, ROWS - n_rows});
+                    if (!eng.logits_rows(r, k, rows.data() + (size_t)n_rows * V, err)) { std::fprintf(stderr, "--score: %s\n", err.c_str()); return 1; }
+                    for (int i = 0; i < k; ++i) pos[(size_t)(n_rows + i)] = at + r + i;
+                    n_rows += k; r += k;
+                    if (n_rows == ROWS) flush(p);
+                }
+                at += n;
+            }
+            flush(p);
+            if (bad) { std::fprintf(stderr, "--score: the reference does not belong to this text\n"); return 1; }
+        }
+        std::printf("[score] %s: %zu tokens in %zu passages, nll %.5f, perplexity %.4f, same top word %.3f%%, KL %.6f, %.0f s\n", mode.c_str(), total, ps.size(), nll / total,
+                    std::exp(nll / total), 100.0 * same / total, klsum / total, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+        std::fflush(stdout);
+    }
+    return 0;
+}
+
 int main(int argc, char** argv) {
     NcEngineOpts opts;
     std::string chat_msg, system_msg, prompt_txt, ids_csv, image_path;
@@ -744,6 +861,7 @@ int main(int argc, char** argv) {
     uint64_t seed = 42;
     bool do_info = false, do_bench = false, do_serve = false;
     std::string bench_steps_file;
+    std::string score_file, score_modes = "r0,w5", score_ref;
     NcHttpServerConfig http_cfg;
     int http_port = 0;
 
@@ -758,6 +876,9 @@ int main(int argc, char** argv) {
         else if (a == "--info") do_info = true;
         else if (a == "--bench") do_bench = true;
         else if (a == "--bench-steps") { do_bench = true; bench_steps_file = nx(); }
+        else if (a == "--score") score_file = nx();
+        else if (a == "--score-modes") score_modes = nx();
+        else if (a == "--score-ref") score_ref = nx();
         else if (a == "--serve") do_serve = true;
         else if (a == "--port") http_port = std::atoi(nx().c_str());
         else if (a == "--host") http_cfg.host = nx();
@@ -874,7 +995,7 @@ int main(int argc, char** argv) {
     // Load tokenizer when needed
     TekkenTokenizer tok;
     std::string err;
-    if (!do_serve && (http_port > 0 || do_bench || !chat_msg.empty() || !prompt_txt.empty() || gen_n > 0)) {
+    if (!do_serve && (http_port > 0 || do_bench || !score_file.empty() || !chat_msg.empty() || !prompt_txt.empty() || gen_n > 0)) {
         auto tt0 = std::chrono::steady_clock::now();
         if (!tok.load_auto(opts.model_dir, err)) {
             std::fprintf(stderr, "ERROR loading tokenizer: %s\n", err.c_str());
@@ -902,6 +1023,8 @@ int main(int argc, char** argv) {
         http_cfg.default_max_tokens = (gen_n > 128) ? gen_n : 2048;
         return run_openai_http_server(eng, tok, opts, http_cfg, sample_logits);
     }
+
+    if (!score_file.empty()) return run_score(eng, tok, score_file, score_modes, score_ref);
 
     if (do_bench && !bench_steps_file.empty()) {
         // Cost of several tokens per pass while writing: write a reference answer to a real text one token at a time,

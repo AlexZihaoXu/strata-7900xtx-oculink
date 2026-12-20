@@ -4,6 +4,7 @@
 #include "nc_cpu_mxfp4.hpp"
 #include "nc_engine.hpp"
 #include "nc_elastic.hpp"
+#include "nc_requant.hpp"
 #include "nc_kernels.cuh"
 #include "nc_mmproj.hpp"
 #include "nc_tekken.hpp"
@@ -2965,6 +2966,71 @@ static bool test_q8_whole() {
     std::printf("[%s] Q8 layers, one lane per block: largest relative difference from the old order %.1e, a token's bits do not depend on the others: %s\n", ok ? "PASS" : "FAIL", worst, ok ? "yes" : "see above");
     return ok;
 }
+// Always-used layers with 8, 6 and 5 bits: packing from Q8_0, the GPU result against a plain sum over the unpacked weights on the CPU, and time. NC_TEST_ONLY=layerbits.
+static bool test_layer_bits() {
+    std::mt19937 rng(1357); std::normal_distribution<float> nd(0.f, 1.f); bool ok = true;
+    {   // numbers the half-precision rounding must keep, small ones included
+        for (uint32_t h = 0; h < 0x7C00u; ++h) if (nc_rq::f32_to_fp16_rn(nc_dq::fp16_to_f32((uint16_t)h)) != h) { ok = false; std::printf("  half precision %04x not kept\n", h); break; }
+    }
+    cublasHandle_t bl; cublasCreate(&bl); cudaStream_t st; cudaStreamCreate(&st);
+    for (auto [N, K] : {std::array<int, 2>{4632, 3072}, {3072, 4096}, {3072, 1536}, {3072, 768}, {768, 3072}, {1025, 12288}, {24, 3072}}) {
+        std::vector<uint8_t> w8((size_t)N * (K / 32) * 34); std::vector<float> x((size_t)K);
+        for (int n = 0; n < N; ++n) {
+            const float sz = 0.004f * std::exp(nd(rng));  // rows of different size, a few weights far outside
+            for (int k = 0; k < K; ++k) x[k] = sz * nd(rng) * (rng() % 200 == 0 ? 5.f : 1.f);
+            for (int b = 0; b < K / 32; ++b) {
+                float m = 0; for (int i = 0; i < 32; ++i) m = std::max(m, std::fabs(x[32 * b + i]));
+                uint8_t* p = &w8[((size_t)n * (K / 32) + b) * 34]; const uint16_t h = nc_rq::f32_to_fp16_rn(m / 127.f); std::memcpy(p, &h, 2);
+                const float d = nc_dq::fp16_to_f32(h); for (int i = 0; i < 32; ++i) p[2 + i] = (uint8_t)(int8_t)std::clamp((int)std::lrintf(x[32 * b + i] / d), -127, 127);
+            }
+        }
+        std::vector<uint16_t> a((size_t)40 * K); std::vector<float> af(a.size()); for (size_t i = 0; i < a.size(); ++i) { a[i] = f32_to_bf16(nd(rng)); af[i] = bf16_to_f32(a[i]); }
+        for (int bits : {8, 6, 5}) {
+            nc_rq::Plan plan; std::string err; plan.parse(("all:" + std::to_string(bits)).c_str(), err);
+            std::vector<uint8_t> w = w8; NcQuantType qt = NcQuantType::Q8_0;
+            if (!plan.convert(nc_rq::DENSE, w, N, K, qt, "test", err)) { ok = false; std::printf("  %s\n", err.c_str()); continue; }
+            const double lost = bits == 8 ? 0 : std::sqrt(plan.err2[nc_rq::DENSE] / plan.sum2[nc_rq::DENSE]);
+            const size_t rb = nc_qtype_row_bytes(qt, K); std::vector<float> wf((size_t)N * K);
+            for (int n = 0; n < N; ++n) nc_dq::dequant_row_f32(qt, w.data() + n * rb, wf.data() + (size_t)n * K, K);
+            uint8_t *dw, *img; __nv_bfloat16 *da, *db, *dq; float* df; const size_t dqn = (size_t)N * K + (size_t)40 * (N + K);
+            cudaMalloc(&dw, w.size()); cudaMalloc(&img, 6 * nc_act_img_col_bytes(K)); cudaMalloc(&da, a.size() * 2); cudaMalloc(&db, (size_t)40 * N * 2); cudaMalloc(&df, (size_t)6 * N * 4); cudaMalloc(&dq, dqn * 2);
+            cudaMemcpy(dw, w.data(), w.size(), cudaMemcpyHostToDevice); cudaMemcpy(da, a.data(), a.size() * 2, cudaMemcpyHostToDevice);
+            NcLinearWeight lw{}; lw.N = N; lw.K = K; lw.qtype = qt; lw.raw = (decltype(lw.raw))dw;
+            std::printf("  %5d x %5d, %d bits: weights changed %.3f%%; GPU against CPU", N, K, bits, 100 * lost);
+            for (int M : {1, 4, 6, 40}) {
+                // the writing kernels round the inputs to 8 bits per 32: do the same here, so only the weights' arithmetic is compared
+                std::vector<float> ar(af.begin(), af.begin() + (size_t)M * K);
+                if (M <= 6) for (size_t b = 0; b < ar.size(); b += 32) { float m = 0; for (int i = 0; i < 32; ++i) m = std::max(m, std::fabs(ar[b + i])); for (int i = 0; i < 32; ++i) ar[b + i] = std::nearbyint(ar[b + i] * (127.f / m)) * (m / 127.f); }
+                std::vector<float> got((size_t)M * N);
+                if (M <= 6) { nc_kquant_linear_f32(bl, da, nullptr, lw, df, M, nullptr, img, st, 0); cudaStreamSynchronize(st); cudaMemcpy(got.data(), df, got.size() * 4, cudaMemcpyDeviceToHost); }
+                else { nc_kquant_linear(bl, da, nullptr, lw, db, M, dq, img, st, dqn); cudaStreamSynchronize(st); std::vector<uint16_t> g(got.size()); cudaMemcpy(g.data(), db, g.size() * 2, cudaMemcpyDeviceToHost); for (size_t i = 0; i < g.size(); ++i) got[i] = bf16_to_f32(g[i]); }
+                std::vector<double> e2(16, 0), s2(16, 0); std::vector<std::thread> th;
+                for (int t = 0; t < 16; ++t) th.emplace_back([&, t] { for (int n = t; n < N; n += 16) for (int m = 0; m < M; ++m) {
+                    double r = 0; for (int k = 0; k < K; ++k) r += (double)ar[(size_t)m * K + k] * wf[(size_t)n * K + k];
+                    const double d = got[(size_t)m * N + n] - r; e2[t] += d * d; s2[t] += r * r; } });
+                for (auto& t : th) t.join();
+                double e = 0, s = 0; for (int t = 0; t < 16; ++t) { e += e2[t]; s += s2[t]; }
+                const double rel = std::sqrt(e / s); const bool good = rel < (M <= 6 ? 2e-5 : 6e-3); ok &= good;  // 40 tokens: weights and results are bf16 there
+                std::printf(" %d:%.1e%s", M, rel, good ? "" : "(!)");
+            }
+            std::printf("\n"); cudaFree(dw); cudaFree(img); cudaFree(da); cudaFree(db); cudaFree(df); cudaFree(dq);
+        }
+    }
+    // time on the largest layer, card kept busy so its clocks are up
+    { const int N = 18528, K = 3072; std::vector<uint8_t> w8((size_t)N * 96 * 34); for (size_t i = 0; i < w8.size(); i += 34) { const uint16_t h = (uint16_t)(0x0400 + rng() % 0x400); std::memcpy(&w8[i], &h, 2); for (int k = 0; k < 32; ++k) w8[i + 2 + k] = (uint8_t)(int8_t)std::clamp((int)(40 * nd(rng)), -127, 127); }
+      struct L { NcLinearWeight lw; int bits; }; std::vector<L> ls; uint8_t* img; cudaMalloc(&img, 6 * nc_act_img_col_bytes(K)); __nv_bfloat16 *da, *db; cudaMalloc(&da, (size_t)6 * K * 2); cudaMalloc(&db, (size_t)6 * N * 2);
+      std::vector<uint16_t> a((size_t)6 * K); for (auto& v : a) v = f32_to_bf16(nd(rng)); cudaMemcpy(da, a.data(), a.size() * 2, cudaMemcpyHostToDevice);
+      for (int bits : {8, 6, 5}) { nc_rq::Plan plan; std::string err; plan.parse(("all:" + std::to_string(bits)).c_str(), err); std::vector<uint8_t> w = w8; NcQuantType qt = NcQuantType::Q8_0; plan.convert(nc_rq::GDP_IN, w, N, K, qt, "t", err);
+        // several copies, so nothing stays in the caches
+        NcLinearWeight lw{}; lw.N = N; lw.K = K; lw.qtype = qt; for (int c = 0; c < 8; ++c) { uint8_t* dw; cudaMalloc(&dw, w.size()); cudaMemcpy(dw, w.data(), w.size(), cudaMemcpyHostToDevice); lw.raw = (decltype(lw.raw))dw; ls.push_back({lw, bits}); } }
+      for (int M : {1, 2, 5}) for (int round = 0; round < 2; ++round) for (int f = 0; f < 3; ++f) {
+          auto go = [&](int n) { for (int i = 0; i < n; ++i) nc_kquant_linear(bl, da, nullptr, ls[f * 8 + i % 8].lw, db, M, nullptr, img, st, 0); cudaStreamSynchronize(st); };
+          go(2000); const auto t = std::chrono::steady_clock::now(); go(2000); const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t).count() / 2000;
+          if (round) std::printf("  18528 x 3072, %d tokens, %d bits: %.1f us, %.0f GB/s\n", M, ls[f * 8].bits, us, N * (double)nc_qtype_row_bytes(ls[f * 8].lw.qtype, K) / us / 1e3);
+      } }
+    cudaStreamDestroy(st); cublasDestroy(bl);
+    std::printf("[%s] layers with 6 and 5 bits\n", ok ? "PASS" : "FAIL"); return ok;
+}
 // Experts in VRAM with w2 by column against the row version: result and time, with 87% zero middle values. NC_TEST_ONLY=gcols.
 static bool test_gpu_cols() {
     const int L = 768, I = 4096, EX = 280, TM = 6; const size_t wp = (size_t)I * L / 2, ws = (size_t)I * L / 32, w = wp + ws, total = 2 * w;
@@ -3697,6 +3763,7 @@ int main() {
     if (const char* only = std::getenv("NC_TEST_ONLY"); only && !std::strcmp(only, "xgroup")) return test_expert_groups() ? 0 : 1;
     if (const char* only = std::getenv("NC_TEST_ONLY"); only && !std::strcmp(only, "cols")) return test_w2_cols() ? 0 : 1;
     if (const char* only = std::getenv("NC_TEST_ONLY"); only && !std::strcmp(only, "gcols")) return test_gpu_cols() ? 0 : 1;
+    if (const char* only = std::getenv("NC_TEST_ONLY"); only && !std::strcmp(only, "layerbits")) return test_layer_bits() ? 0 : 1;
     if (const char* only = std::getenv("NC_TEST_ONLY"); only && !std::strcmp(only, "q8")) return test_q8_whole() ? 0 : 1;
     if (const char* only = std::getenv("NC_TEST_ONLY"); only && !std::strcmp(only, "merge")) return test_merged_steps() ? 0 : 1;
     if (const char* only = std::getenv("NC_TEST_ONLY"); only && !std::strcmp(only, "cpu")) return test_cpu_merge() ? 0 : 1;
