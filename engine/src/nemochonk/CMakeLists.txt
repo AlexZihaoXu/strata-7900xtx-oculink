@@ -206,6 +206,15 @@ if(_nc_standalone OR STRATA_BUILD_TESTS)
   add_test(NAME nc_unit_test COMMAND nc_unit_test)
 endif()
 
+# On-disk conversation checkpoints (nc_ckpt.cpp): host code only, POSIX only for now, with a CPU test.
+if(NOT WIN32)
+  add_executable(nc_ckpt_test nc_ckpt_test.cpp nc_ckpt.cpp ${_engine_root}/src/core/conversation_file.cpp)
+  target_include_directories(nc_ckpt_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${_engine_root}/include)
+  if(_nc_standalone OR STRATA_BUILD_TESTS)
+    add_test(NAME nc_ckpt_test COMMAND nc_ckpt_test)
+  endif()
+endif()
+
 # ---- ncx: .strata v3.1 pack runtime (nc-cuda lane): PR kernels + codec-aware routed experts ----
 enable_language(C)
 set(_ncx_zd "${_engine_root}/third_party/zstd-dec")
