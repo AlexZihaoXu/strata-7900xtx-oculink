@@ -233,7 +233,9 @@ struct MoeLayerWeights {
     std::vector<uint64_t> slot_last_use;
     std::vector<uint32_t> expert_hits;
     std::vector<uint64_t> profile_hits;
-    std::vector<uint32_t> cold_prev;   // tokens per host expert in the last prompt chunk, and that chunk's size
+    std::vector<float> heat;           // recent use per expert, and the number of tokens it covers (adaptive placement)
+    double heat_T = 0.0;
+    std::vector<uint32_t> cold_prev;   // tokens per expert in the last prompt chunk, and that chunk's size
     int cold_prev_T = 0;
     std::vector<int> posted;           // experts already being copied ahead for this layer's next chunk
     bool posted_valid = false;
@@ -2582,6 +2584,7 @@ struct NcEngine::Impl {
                 stats.total_expert_lookups++;
                 m.expert_hits[(size_t)e]++;
                 if ((size_t)e < m.profile_hits.size()) m.profile_hits[(size_t)e]++;
+                if ((size_t)e < m.heat.size()) m.heat[(size_t)e] += heat_w;
                 int slot = m.expert_to_slot[(size_t)e];
                 int pslot = (slot < 0 && peer.active() && !m.peer_expert_to_slot.empty())
                             ? m.peer_expert_to_slot[(size_t)e] : -1;
@@ -2684,6 +2687,7 @@ struct NcEngine::Impl {
                     float wt = h_twts[t * K + k];
                     stats.total_expert_lookups++;
                     if ((size_t)e < m.profile_hits.size()) m.profile_hits[(size_t)e]++;
+                    if ((size_t)e < m.heat.size()) m.heat[(size_t)e] += heat_w;
                     int slot = m.expert_to_slot[(size_t)e];
                     int pslot = (slot < 0 && peer.active() && !m.peer_expert_to_slot.empty())
                                 ? m.peer_expert_to_slot[(size_t)e] : -1;
@@ -2787,7 +2791,7 @@ struct NcEngine::Impl {
                 pump.post(m, late);
                 if (pump_next_m) prefetch_cold(g, *pump_next_m, pump_next_T);
                 m.cold_prev.assign((size_t)E, 0);
-                for (int e = 0; e < E; ++e) m.cold_prev[(size_t)e] = (uint32_t)cpu_buckets[(size_t)e].size();
+                for (int e = 0; e < E; ++e) m.cold_prev[(size_t)e] = (uint32_t)(cpu_buckets[(size_t)e].size() + gpu_buckets[(size_t)e].size());
                 m.cold_prev_T = T;
             }
             for (int e = 0; e < E; ++e) {
@@ -3016,6 +3020,127 @@ struct NcEngine::Impl {
     }
 
     // Phase 3: run GPU routed experts, merge CPU cold experts, latent RMSNorm -> up_proj, async LRU promotion
+    // ---- Adaptive placement: trade rarely used GPU experts for host experts the current text uses more ----
+    const bool   adapt_on = nc_env_int("STRATA_ADAPT", 0) != 0;
+    const double adapt_gain = nc_env_int("STRATA_ADAPT_GAIN_PPM", 10000) * 1e-6;  // least extra uses per token that justify a swap
+    const int    adapt_every = nc_env_int("STRATA_ADAPT_EVERY", 128);             // also while writing, every N tokens (0 = never)
+    const float  adapt_decode_w = (float)nc_env_int("STRATA_ADAPT_DECODE_W", 16); // weight of a written token against a read one
+    float heat_w = 1.0f;
+    int   adapt_since = 0;
+
+    void heat_begin(int T) {  // before each chunk or written token
+        if (!adapt_on) return;
+        heat_w = T >= 32 ? 1.0f : adapt_decode_w;
+        const float keep = T >= 32 ? (float)std::exp(-(double)T / 16384.0) : 1.0f;
+        for (auto& bw : blocks) {
+            if (bw.spec.ffn != FfnKind::MOE) continue;
+            MoeLayerWeights& m = bw.moe;
+            if (m.heat.empty()) m.heat.assign(m.expert_to_slot.size(), 0.0f);
+            if (keep < 1.0f) { for (float& h : m.heat) h *= keep; m.heat_T *= keep; }
+            m.heat_T += (double)T * heat_w;
+        }
+    }
+
+    // Needs an idle pump. The victim's bytes go to the host place the promoted expert leaves, so RAM use stays the same.
+    void adapt_placement(GpuCtx& g, const NcConfig& cfg, const char* why) {
+        if (!adapt_on || g.cold_stage_slots <= 0) return;
+        struct Batch { MoeLayerWeights* m; std::vector<std::pair<int, int>> sw; };  // {promoted, victim}
+        std::vector<Batch> batches;
+        double uses = 0.0, hit0 = 0.0, hit1 = 0.0;
+        int n_swaps = 0;
+        for (auto& bw : blocks) {
+            MoeLayerWeights& m = bw.moe;
+            if (bw.spec.ffn != FfnKind::MOE || m.heat.empty() || m.heat_T <= 0.0 || m.is_kquant || m.vram_slots <= 0) continue;
+            if (m.posted_valid) return;
+            std::vector<int> in, out;
+            for (int e = 0; e < (int)m.heat.size(); ++e) {
+                uses += m.heat[(size_t)e];
+                if (m.slices[(size_t)e].fmt != ExpertFmt::MXFP4) continue;
+                if (m.expert_to_slot[(size_t)e] >= 0) { out.push_back(e); hit0 += m.heat[(size_t)e]; hit1 += m.heat[(size_t)e]; }
+                else in.push_back(e);
+            }
+            std::sort(in.begin(), in.end(), [&](int a, int b) { return m.heat[(size_t)a] > m.heat[(size_t)b]; });
+            std::sort(out.begin(), out.end(), [&](int a, int b) { return m.heat[(size_t)a] < m.heat[(size_t)b]; });
+            for (size_t i = 0; i < std::min(in.size(), out.size()); ++i) {
+                const double gain = (double)m.heat[(size_t)in[i]] - (double)m.heat[(size_t)out[i]];
+                if (gain <= adapt_gain * m.heat_T) break;
+                if (batches.empty() || batches.back().m != &m || (int)batches.back().sw.size() >= g.cold_stage_slots) batches.push_back({&m, {}});
+                batches.back().sw.push_back({in[i], out[i]});
+                hit1 += gain;
+                ++n_swaps;
+            }
+        }
+        if (n_swaps == 0) return;
+        const auto t0 = std::chrono::steady_clock::now();
+        cudaStreamSynchronize(g.stream);
+        constexpr int LANES = GpuCtx::COLD_STAGE_BUFS / 2;
+        const Batch* busy[LANES] = {};
+        auto finish = [&](int l) {
+            const Batch* b = busy[l];
+            if (!b) return;
+            busy[l] = nullptr;
+            MoeLayerWeights& m = *b->m;
+            const size_t eb = m.eb.total();
+            cudaEventSynchronize(g.ev_cold_compute[2 * l + 1]);
+            std::vector<std::array<size_t, 3>> jobs;
+            for (size_t i = 0; i < b->sw.size(); ++i) jobs.push_back({(size_t)m.host_w1_p(b->sw[i].first), (size_t)(g.h_cold_stage[2 * l] + i * eb), eb});
+            nc_par_memcpy(jobs);
+            for (auto& p : b->sw) {
+                const int slot = m.expert_to_slot[(size_t)p.second];
+                std::swap(m.slices[(size_t)p.first], m.slices[(size_t)p.second]);
+                m.expert_to_slot[(size_t)p.second] = -1;
+                m.expert_to_slot[(size_t)p.first] = slot;
+                m.slot_to_expert[(size_t)slot] = p.first;
+                m.slot_last_use[(size_t)slot] = ++m.lru_clock;
+            }
+        };
+        for (size_t k = 0; k < batches.size(); ++k) {
+            const int l = (int)(k % LANES), in = 2 * l + 1;
+            finish(l);
+            const Batch& b = batches[k];
+            MoeLayerWeights& m = *b.m;
+            const size_t eb = m.eb.total();
+            for (size_t i = 0; i < b.sw.size(); ++i)
+                cudaMemcpyAsync(g.h_cold_stage[2 * l] + i * eb, m.gpu_slot_base(m.expert_to_slot[(size_t)b.sw[i].second], m.eb), eb, cudaMemcpyDeviceToHost, g.stream);
+            if (m.arena_pinned) {
+                for (size_t i = 0; i < b.sw.size(); ++i)
+                    cudaMemcpyAsync(g.d_cold_stage[in] + i * eb, m.host_w1_p(b.sw[i].first), eb, cudaMemcpyHostToDevice, g.copy_stream);
+            } else {
+                std::vector<std::array<size_t, 3>> jobs;
+                for (size_t i = 0; i < b.sw.size(); ++i) jobs.push_back({(size_t)(g.h_cold_stage[in] + i * eb), (size_t)m.host_w1_p(b.sw[i].first), eb});
+                nc_par_memcpy(jobs);
+                cudaMemcpyAsync(g.d_cold_stage[in], g.h_cold_stage[in], b.sw.size() * eb, cudaMemcpyHostToDevice, g.copy_stream);
+            }
+            cudaEventRecord(g.ev_cold_copy[in], g.copy_stream);
+            cudaStreamWaitEvent(g.stream, g.ev_cold_copy[in], 0);
+            for (size_t i = 0; i < b.sw.size(); ++i)
+                cudaMemcpyAsync(m.gpu_slot_base(m.expert_to_slot[(size_t)b.sw[i].second], m.eb), g.d_cold_stage[in] + i * eb, eb, cudaMemcpyDeviceToDevice, g.stream);
+            cudaEventRecord(g.ev_cold_compute[in], g.stream);
+            busy[l] = &b;
+        }
+        for (int l = 0; l < LANES; ++l) finish(l);
+        std::fprintf(stderr, "[adapt] %s: %d swaps in %.0f ms, GPU share of recent expert use %.1f%% -> %.1f%%\n", why, n_swaps,
+                     1e3 * std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(), 100.0 * hit0 / uses, 100.0 * hit1 / uses);
+        if (nc_env_int("STRATA_ADAPT_VERIFY", 0)) {  // every swapped expert must match the model file, on the GPU and in RAM
+            int ok = 0, bad = 0;
+            for (const Batch& b : batches) {
+                const MoeLayerWeights& m = *b.m;
+                std::vector<uint8_t> ref(m.eb.total()), got(m.eb.total());
+                for (auto& p : b.sw) for (int e : {p.first, p.second}) {
+                    std::string lerr;
+                    const int slot = m.expert_to_slot[(size_t)e];
+                    const bool want_gpu = e == p.first;
+                    if (slot >= 0) cudaMemcpy(got.data(), m.gpu_slot_base(slot, m.eb), m.eb.total(), cudaMemcpyDeviceToHost);
+                    else std::memcpy(got.data(), m.host_w1_p(e), m.eb.total());
+                    const bool good = (slot >= 0) == want_gpu && (slot < 0 || m.slot_to_expert[(size_t)slot] == e) &&
+                                      gguf_read_one_expert(m, e, cfg, ref.data(), lerr) && ref == got;
+                    good ? ++ok : ++bad;
+                }
+            }
+            std::fprintf(stderr, "[adapt] verify: %d match the model file, %d differ\n", ok, bad);
+        }
+    }
+
     void launch_grouped(GpuCtx& g, const GpuExpertGroup* hg, const GpuExpertGroup* dg, int ng, int n_tasks,
                         const int32_t* toks, const float* wts, int L, int I, float clamp, bool tc) {
         if (ng <= 0) return;
@@ -4830,7 +4955,10 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
         auto& g0 = impl_->gpus[0];
         g_prof.begin(chunk);
         // Copy-ahead targets: each MoE block names the next one, the last names the first block of the next chunk.
-        const int next_chunk = is_last_chunk || impl_->mtp.loaded ? 0 : std::min(T - done - chunk, opts_.max_chunk);
+        // Placement changes need an idle pump, so nothing is copied ahead across them.
+        const bool adapt_here = impl_->adapt_on && n_gpus == 1 && (is_last_chunk ? T >= 256 : done == 0);
+        impl_->heat_begin(chunk);
+        const int next_chunk = is_last_chunk || adapt_here || impl_->mtp.loaded ? 0 : std::min(T - done - chunk, opts_.max_chunk);
         auto next_moe = [&](int b) -> MoeLayerWeights* {
             for (; b < (int)impl_->blocks.size(); ++b) if (impl_->blocks[(size_t)b].spec.ffn == FfnKind::MOE) return &impl_->blocks[(size_t)b].moe;
             return nullptr;
@@ -5010,6 +5138,14 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
         cudaMemcpyAsync(gl.d_saved_last_h, last_h, (size_t)H * 2, cudaMemcpyDeviceToDevice, gl.stream);
 
         g_prof.lap("rest", gl.stream);
+        if (adapt_here) {
+            impl_->adapt_placement(g0, cfg_, is_last_chunk ? "after prompt" : "after first chunk");
+            impl_->adapt_since = 0;
+        } else if (T < 32 && n_gpus == 1 && impl_->adapt_every > 0 && (impl_->adapt_since += T) >= impl_->adapt_every) {
+            impl_->adapt_placement(g0, cfg_, "while writing");
+            impl_->adapt_since = 0;
+        }
+        g_prof.lap("swapping experts", gl.stream);
         done += chunk;
         for (int ci = 0; ci < chunk; ++ci) {
             active_tokens_.push_back(token_ids ? token_ids[done - chunk + ci] : -1);
