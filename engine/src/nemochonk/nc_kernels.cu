@@ -790,9 +790,83 @@ __global__ void k_w2_turn(uint8_t* __restrict__ dst, size_t dst_stride, const ui
     }
 }
 
+// The same by tiles of 256 rows x 256 columns turned in shared memory, so that memory sees whole lines on both sides instead of 4-byte pieces of many lines.
+// Rows there are 33 words apart, or every lane would hit the same bank.
+template <bool TO_COLS>
+__global__ void __launch_bounds__(256) k_w2_turn_lds(uint8_t* __restrict__ dst, size_t dst_stride, const uint8_t* __restrict__ src, size_t src_stride, int H, int I) {
+    __shared__ uint32_t lw[256 * 33];
+    __shared__ uint32_t ls[256 * 2];  // scales: 8 blocks of 32 columns per row
+    const int tid = threadIdx.x, across = I >> 8, tiles = across * (H >> 8), tl = blockIdx.x % tiles, e = blockIdx.x / tiles;
+    const int c0 = (tl % across) * 256, r0 = (tl / across) * 256, nw = H >> 3, rw = I >> 3, nb = I >> 5;
+    const uint8_t* s = src + (size_t)e * src_stride;
+    uint8_t* d = dst + (size_t)e * dst_stride;
+    const size_t wp = (size_t)H * I / 2;
+    const uint32_t* sw = reinterpret_cast<const uint32_t*>(s);
+    uint32_t* dw = reinterpret_cast<uint32_t*>(d);
+    const int w = tid & 31, b = tid >> 5, r = (w >> 3) * 64 + (w & 7) * 4;  // by column: one wave per block of 32 columns, one 32-bit word (8 rows) per lane
+    const int part = (tid & 7) * 4, line = tid >> 3;                        // by row: 8 lanes per line of 128 bytes
+    uint8_t* lsb = reinterpret_cast<uint8_t*>(ls);
+    if (TO_COLS) {
+        for (int j = 0; j < 8; ++j) {
+            const int row = j * 32 + line;
+            const uint4 v = *reinterpret_cast<const uint4*>(sw + (size_t)(r0 + row) * rw + (c0 >> 3) + part);
+            uint32_t* p = lw + row * 33 + part;
+            p[0] = v.x; p[1] = v.y; p[2] = v.z; p[3] = v.w;
+        }
+        const uint2 q = *reinterpret_cast<const uint2*>(s + wp + (size_t)(r0 + tid) * nb + (c0 >> 5));
+        ls[2 * tid] = q.x; ls[2 * tid + 1] = q.y;
+        __syncthreads();
+        for (int q4 = 0; q4 < 4; ++q4) {
+            uint32_t x[8];
+            for (int k = 0; k < 8; ++k) x[k] = lw[(r + (k & 3) + (k >> 2) * 32) * 33 + b * 4 + q4];
+            for (int i = 0; i < 8; ++i) {
+                uint32_t o = 0;
+                for (int k = 0; k < 4; ++k) o |= ((x[k] >> (4 * i)) & 15u) << (8 * k) | ((x[k + 4] >> (4 * i)) & 15u) << (8 * k + 4);
+                dw[(size_t)(c0 + b * 32 + q4 * 8 + i) * nw + (r0 >> 3) + w] = o;
+            }
+        }
+        for (int h = 0; h < 2; ++h) {
+            const int row = h * 128 + w * 4;
+            uint32_t o = 0;
+            for (int k = 0; k < 4; ++k) o |= (uint32_t)lsb[(row + k) * 8 + b] << (8 * k);
+            *reinterpret_cast<uint32_t*>(d + wp + (size_t)((c0 >> 5) + b) * H + r0 + row) = o;
+        }
+    } else {
+        for (int q4 = 0; q4 < 4; ++q4) {
+            uint32_t x[8];
+            for (int i = 0; i < 8; ++i) x[i] = sw[(size_t)(c0 + b * 32 + q4 * 8 + i) * nw + (r0 >> 3) + w];
+            for (int k = 0; k < 8; ++k) {
+                uint32_t o = 0;
+                const int sh = 8 * (k & 3) + 4 * (k >> 2);
+                for (int i = 0; i < 8; ++i) o |= ((x[i] >> sh) & 15u) << (4 * i);
+                lw[(r + (k & 3) + (k >> 2) * 32) * 33 + b * 4 + q4] = o;
+            }
+        }
+        for (int h = 0; h < 2; ++h) {
+            const int row = h * 128 + w * 4;
+            const uint32_t o = *reinterpret_cast<const uint32_t*>(s + wp + (size_t)((c0 >> 5) + b) * H + r0 + row);
+            for (int k = 0; k < 4; ++k) lsb[(row + k) * 8 + b] = (uint8_t)(o >> (8 * k));
+        }
+        __syncthreads();
+        for (int j = 0; j < 8; ++j) {
+            const int row = j * 32 + line;
+            const uint32_t* p = lw + row * 33 + part;
+            *reinterpret_cast<uint4*>(dw + (size_t)(r0 + row) * rw + (c0 >> 3) + part) = make_uint4(p[0], p[1], p[2], p[3]);
+        }
+        *reinterpret_cast<uint2*>(d + wp + (size_t)(r0 + tid) * nb + (c0 >> 5)) = make_uint2(ls[2 * tid], ls[2 * tid + 1]);
+    }
+}
+
 void nc_mxfp4_w2_turn(uint8_t* dst, size_t dst_stride, const uint8_t* src, size_t src_stride, int n, int H, int I, bool to_cols, cudaStream_t stream) {
     const int blocks = (n * (I >> 5) * (H >> 3) + 255) / 256;
     static const bool tiled_on = [] { const char* v = std::getenv("STRATA_TURN_TILED"); return !v || std::atoi(v) != 0; }();
+    static const bool lds_on = [] { const char* v = std::getenv("STRATA_TURN_LDS"); return !v || std::atoi(v) != 0; }();
+    if (lds_on && H % 256 == 0 && I % 256 == 0 && (((uintptr_t)dst | (uintptr_t)src | dst_stride | src_stride) & 15) == 0) {
+        const int tiles = n * (H >> 8) * (I >> 8);
+        if (to_cols) k_w2_turn_lds<true><<<tiles, 256, 0, stream>>>(dst, dst_stride, src, src_stride, H, I);
+        else k_w2_turn_lds<false><<<tiles, 256, 0, stream>>>(dst, dst_stride, src, src_stride, H, I);
+        return;
+    }
     if (tiled_on && H % 256 == 0 && I % 256 == 0) {
         if (to_cols) k_w2_turn<true, true><<<blocks, 256, 0, stream>>>(dst, dst_stride, src, src_stride, n, H, I);
         else k_w2_turn<false, true><<<blocks, 256, 0, stream>>>(dst, dst_stride, src, src_stride, n, H, I);
