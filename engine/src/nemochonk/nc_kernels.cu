@@ -628,6 +628,18 @@ __global__ void k_add_f32(float* dst, const float* src, int64_t n) {
     if (i < n) dst[i] += src[i];
 }
 
+// src is pinned host memory read by the shader itself, so it does not queue behind bulk copies. n % 4 == 0.
+__global__ void k_add_f32x4(float4* __restrict__ dst, const float4* __restrict__ src, int64_t n4) {
+    const int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n4) return;
+    const float4 a = dst[i], b = src[i];
+    dst[i] = make_float4(a.x + b.x, a.y + b.y, a.z + b.z, a.w + b.w);
+}
+
+void nc_add_f32_from_host(float* dst, const float* h_src, int64_t n, cudaStream_t stream) {
+    k_add_f32x4<<<(int)((n / 4 + 255) / 256), 256, 0, stream>>>(reinterpret_cast<float4*>(dst), reinterpret_cast<const float4*>(h_src), n / 4);
+}
+
 void nc_add_f32(float* dst, const float* src, int64_t n, cudaStream_t stream) {
     k_add_f32<<<(int)((n + 255) / 256), 256, 0, stream>>>(dst, src, n);
 }

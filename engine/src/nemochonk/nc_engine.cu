@@ -866,7 +866,10 @@ struct NcEngine::Impl {
         std::sort(out.begin(), out.end());
         return out;
     }
-    static double cpu_free_us(const MoeLayerWeights& m, int T) { return 0.9 * (m.mix_us + SHARED_US + EXPERTS_US) * T; }
+    static double cpu_free_us(const MoeLayerWeights& m, int T) {
+        static const double share = nc_env_int("STRATA_CPU_FREE_PCT", 90) * 0.01;
+        return share * (m.mix_us + SHARED_US + EXPERTS_US) * T;
+    }
 
     // Start copying for layer m's next chunk of T tokens, guided by the previous chunk (everything, if there was none).
     void prefetch_cold(GpuCtx& g, MoeLayerWeights& m, int T, double need_by_us) {
@@ -3423,11 +3426,18 @@ struct NcEngine::Impl {
             g_prof.mark("idle: CPU experts", g.stream);
             if (T >= 1024) learn_cpu_cost(cpu_pool->last_run_us());
             cpu_pred_us = 0.0;
-            cudaMemcpyAsync(g.d_latent_cpu_in, h_cpu, (size_t)T * L * sizeof(float),
-                            cudaMemcpyHostToDevice, g.stream);
-            cudaEventRecord(g.cpu_ring_ev[plan.cpu_slot], g.stream);
-            g.cpu_ring_busy[plan.cpu_slot] = true;
-            nc_add_f32(g.d_latent_accum, g.d_latent_cpu_in, (int64_t)T * L, g.stream);
+            static const bool direct = nc_env_int("STRATA_CPU_DIRECT", 1) != 0;
+            if (direct && T >= 1024 && (L & 3) == 0) {
+                nc_add_f32_from_host(g.d_latent_accum, h_cpu, (int64_t)T * L, g.stream);
+                cudaEventRecord(g.cpu_ring_ev[plan.cpu_slot], g.stream);  // after the kernel: it reads h_cpu
+                g.cpu_ring_busy[plan.cpu_slot] = true;
+            } else {
+                cudaMemcpyAsync(g.d_latent_cpu_in, h_cpu, (size_t)T * L * sizeof(float),
+                                cudaMemcpyHostToDevice, g.stream);
+                cudaEventRecord(g.cpu_ring_ev[plan.cpu_slot], g.stream);
+                g.cpu_ring_busy[plan.cpu_slot] = true;
+                nc_add_f32(g.d_latent_accum, g.d_latent_cpu_in, (int64_t)T * L, g.stream);
+            }
         }
 
         g_prof.lap("experts on CPU (wait)", g.stream);
