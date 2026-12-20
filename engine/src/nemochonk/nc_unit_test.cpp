@@ -1,3 +1,4 @@
+#include <array>
 // engine/src/nemochonk/nc_unit_test.cpp - Mathematical unit tests for all NemoChonk primitives (CPU + CUDA).
 #include "nc_config.hpp"
 #include "nc_cpu_mxfp4.hpp"
@@ -2961,6 +2962,113 @@ static bool test_gdp_conv_rows() {
     return ok;
 }
 
+// What the matrix units reach without memory traffic, next to the library's large bf16 multiply. Run with NC_TEST_ONLY=peak.
+namespace strata::nemochonk { double nc_hip_wmma_peak(int kind, int ch, bool share, int groups, int iters, float* out);
+extern int nc_hip_gemm_mode;
+extern long nc_hip_gemm_count; }
+static bool test_big_gemm() {  // own bf16 multiply: against an exact CPU reference and the library, odd sizes, nothing written past the end
+    bool ok = true; const int old = nc_hip_gemm_mode; cublasHandle_t bl; cublasCreate(&bl);
+    for (auto [M, N, K] : {std::array<int, 3>{256, 256, 32}, {257, 1000, 96}, {513, 304, 768}, {1001, 2056, 256}, {300, 768, 3072}}) {
+        std::vector<uint16_t> ha((size_t)M * K), hw((size_t)N * K); uint32_t x = 99 + M;
+        auto fill = [&](std::vector<uint16_t>& h) { for (auto& v : h) { x = x * 1664525u + 1013904223u; const float u = (float)(int)(x >> 12) * 1e-6f - 0.524f; v = f32_to_bf16(u * ((x >> 8) % 37 == 0 ? 300.f : 1.f)); } };
+        fill(ha); fill(hw);
+        __nv_bfloat16 *A, *W, *C; float* F; const size_t nc = (size_t)M * N, pad = 4096;
+        cudaMalloc(&A, ha.size() * 2); cudaMalloc(&W, hw.size() * 2); cudaMalloc(&C, (nc + pad) * 2); cudaMalloc(&F, (nc + pad) * 4);
+        cudaMemcpy(A, ha.data(), ha.size() * 2, cudaMemcpyHostToDevice); cudaMemcpy(W, hw.data(), hw.size() * 2, cudaMemcpyHostToDevice);
+        std::vector<float> fa(ha.size()), fw(hw.size()); for (size_t i = 0; i < fa.size(); ++i) fa[i] = bf16_to_f32(ha[i]); for (size_t i = 0; i < fw.size(); ++i) fw[i] = bf16_to_f32(hw[i]);
+        std::vector<double> ref(nc); double t = 0;
+        for (int m = 0; m < M; ++m) for (int n = 0; n < N; ++n) { double v = 0; for (int k = 0; k < K; ++k) v += (double)fa[(size_t)m * K + k] * fw[(size_t)n * K + k]; ref[(size_t)m * N + n] = v; t += v * v; }
+        double err[2][2]; size_t past = 0;
+        for (int mode = 0; mode < 2; ++mode) {
+            nc_hip_gemm_mode = mode; cudaMemset(C, 0x5a, (nc + pad) * 2); cudaMemset(F, 0x5a, (nc + pad) * 4);
+            nc_bf16_linear(bl, A, W, C, M, N, K, nullptr, nullptr); nc_bf16_linear_f32(bl, A, W, F, M, N, K, nullptr, nullptr); cudaDeviceSynchronize();
+            std::vector<uint16_t> c(nc + pad); std::vector<uint32_t> f(nc + pad);
+            cudaMemcpy(c.data(), C, c.size() * 2, cudaMemcpyDeviceToHost); cudaMemcpy(f.data(), F, f.size() * 4, cudaMemcpyDeviceToHost);
+            double e0 = 0, e1 = 0;
+            for (size_t i = 0; i < nc; ++i) { float g; std::memcpy(&g, &f[i], 4); const double a = bf16_to_f32(c[i]) - ref[i], b = g - ref[i]; e0 += a * a; e1 += b * b; }
+            for (size_t i = nc; i < nc + pad; ++i) past += (c[i] != 0x5a5a) + (f[i] != 0x5a5a5a5au);
+            err[mode][0] = std::sqrt(e0 / t); err[mode][1] = std::sqrt(e1 / t);
+        }
+        const bool good = past == 0 && err[1][0] <= err[0][0] * 1.02 + 1e-9 && err[1][1] <= err[0][1] * 1.1 + 1e-9 && err[1][0] < 4e-3;
+        std::printf("  gemm %dx%dx%d: bf16 error own %.3e library %.3e, f32 own %.3e library %.3e, written past the end %zu%s\n", M, N, K, err[1][0], err[0][0], err[1][1], err[0][1], past, good ? "" : "  FAIL");
+        ok = ok && good; cudaFree(A); cudaFree(W); cudaFree(C); cudaFree(F);
+    }
+    for (auto [M, N, K] : {std::array<int, 3>{1001, 2056, 768}, {2048, 18528, 3072}}) {  // stored as Q8_0, the way the model's layers arrive
+        std::vector<uint8_t> raw((size_t)N * K / 32 * 34); uint32_t x = 5; std::vector<uint16_t> ha((size_t)M * K);
+        for (size_t i = 0; i < raw.size(); ++i) { x = x * 1664525u + 1013904223u; raw[i] = i % 34 == 0 ? 0 : i % 34 == 1 ? 0x2c + (x >> 30) : (uint8_t)(x >> 24); }
+        for (auto& v : ha) { x = x * 1664525u + 1013904223u; v = f32_to_bf16((float)(int)(x >> 12) * 1e-6f - 0.524f); }
+        uint8_t* R; __nv_bfloat16 *A, *S, *C; const size_t nc = (size_t)M * N;
+        cudaMalloc(&R, raw.size()); cudaMalloc(&A, ha.size() * 2); cudaMalloc(&S, (size_t)N * K * 2); cudaMalloc(&C, nc * 2);
+        cudaMemcpy(R, raw.data(), raw.size(), cudaMemcpyHostToDevice); cudaMemcpy(A, ha.data(), ha.size() * 2, cudaMemcpyHostToDevice);
+        NcLinearWeight w; w.raw = R; w.N = N; w.K = K; w.qtype = NcQuantType::Q8_0;
+        std::vector<uint16_t> o[2]; long used[2];
+        for (int mode = 0; mode < 2; ++mode) {
+            nc_hip_gemm_mode = mode; const long before = nc_hip_gemm_count; cudaMemset(C, 0, nc * 2);
+            nc_linear(bl, A, w, C, M, S, nullptr, nullptr, nullptr, (size_t)N * K); cudaDeviceSynchronize();
+            used[mode] = nc_hip_gemm_count - before; o[mode].resize(nc); cudaMemcpy(o[mode].data(), C, nc * 2, cudaMemcpyDeviceToHost);
+        }
+        double e = 0, t = 0; size_t diff = 0;
+        for (size_t i = 0; i < nc; ++i) { const double a = bf16_to_f32(o[0][i]), b = bf16_to_f32(o[1][i]); e += (a - b) * (a - b); t += a * a; diff += o[0][i] != o[1][i]; }
+        const bool good = used[0] == 0 && used[1] == 1 && t > 0 && std::sqrt(e / t) < 5e-4;
+        std::printf("  gemm, stored as Q8_0, %dx%dx%d: own multiply ran %ld time(s), %zu of %zu values differ from the library, relative difference %.2e%s\n", M, N, K, used[1], diff, nc, std::sqrt(e / t), good ? "" : "  FAIL");
+        ok = ok && good; cudaFree(R); cudaFree(A); cudaFree(S); cudaFree(C);
+    }
+    nc_hip_gemm_mode = old; cublasDestroy(bl);
+    return ok;
+}
+static bool bench_gemm_shapes() {  // NC_TEST_ONLY=gemmbench: own multiply against the library, speed and difference
+    cublasHandle_t bl; cublasCreate(&bl); cudaEvent_t a, b; cudaEventCreate(&a); cudaEventCreate(&b);
+    auto run = [&](auto&& f) { std::vector<float> ms; for (int it = 0; it < 7; ++it) { cudaEventRecord(a); f(); cudaEventRecord(b); cudaEventSynchronize(b); float m = 0; cudaEventElapsedTime(&m, a, b); ms.push_back(m); } std::sort(ms.begin(), ms.end()); return ms[3]; };
+    for (auto [M, N, K] : {std::array<int, 3>{12288, 18528, 3072}, {12288, 4096, 3072}, {12288, 3072, 12288}, {12288, 768, 3072}, {1001, 18528, 3072}}) {
+        __nv_bfloat16 *A, *W, *C; cudaMalloc(&A, (size_t)M * K * 2); cudaMalloc(&W, (size_t)N * K * 2); cudaMalloc(&C, (size_t)M * N * 2);
+        std::vector<uint16_t> h((size_t)std::max(M, N) * K), r((size_t)M * N), o((size_t)M * N);
+        uint32_t x = 12345; for (auto& v : h) { x = x * 1664525u + 1013904223u; v = f32_to_bf16((float)(int)(x >> 12) * 1e-6f - 0.5f); }
+        cudaMemcpy(A, h.data(), (size_t)M * K * 2, cudaMemcpyHostToDevice); cudaMemcpy(W, h.data(), (size_t)N * K * 2, cudaMemcpyHostToDevice);
+        NcLinearWeight w; w.bf16 = W; w.N = N; w.K = K; w.qtype = NcQuantType::BF16;
+        const double ops = 2.0 * M * N * K;
+        nc_hip_gemm_mode = 0;
+        float m = run([&] { nc_linear(bl, A, w, C, M, nullptr, nullptr); });
+        cudaMemcpy(r.data(), C, r.size() * 2, cudaMemcpyDeviceToHost);
+        std::printf("%d tokens, %d -> %d: library %.1f TFLOPS (%.2f ms)\n", M, K, N, ops / m * 1e-9, m);
+        nc_hip_gemm_mode = 1; cudaMemset(C, 0, (size_t)M * N * 2);
+        m = run([&] { nc_linear(bl, A, w, C, M, nullptr, nullptr); });
+        cudaMemcpy(o.data(), C, o.size() * 2, cudaMemcpyDeviceToHost);
+        size_t diff = 0; for (size_t i = 0; i < o.size(); ++i) diff += o[i] != r[i];
+        std::printf("   own: %.1f TFLOPS (%.2f ms), %zu of %zu values differ\n", ops / m * 1e-9, m, diff, o.size());
+        std::fflush(stdout); cudaFree(A); cudaFree(W); cudaFree(C);
+    }
+    cublasDestroy(bl); cudaEventDestroy(a); cudaEventDestroy(b);
+    return true;
+}
+static bool bench_wmma_peak() {
+    float* out; cudaMalloc(&out, 4096 * 4);
+    cudaEvent_t a, b; cudaEventCreate(&a); cudaEventCreate(&b);
+    struct { int kind, ch; bool share; } v[] = {{0, 2, false}, {0, 4, false}, {0, 8, false}, {0, 4, true}, {0, 8, true}, {1, 4, false}, {1, 8, false}, {1, 8, true}};
+    for (auto& x : v) for (int per : {1, 2, 4}) {
+        std::vector<float> ms; double ops = 0;
+        for (int it = 0; it < 5; ++it) {
+            cudaEventRecord(a); ops = nc_hip_wmma_peak(x.kind, x.ch, x.share, 96 * per * 2, 8192 / x.ch, out); cudaEventRecord(b); cudaEventSynchronize(b);
+            float m = 0; cudaEventElapsedTime(&m, a, b); ms.push_back(m);
+        }
+        std::sort(ms.begin(), ms.end());
+        std::printf("peak %s, %d sums per wave%s, %d groups per unit: %.1f TFLOPS (%.2f ms)\n", x.kind ? "f16 " : "bf16", x.ch, x.share ? ", shared input" : "", 2 * per, ops / ms[2] * 1e-9, ms[2]);
+    }
+    cublasHandle_t bl; cublasCreate(&bl);
+    for (auto [M, N, K] : {std::array<int, 3>{12288, 18528, 3072}, {12288, 4096, 3072}, {12288, 3072, 4096}, {12288, 12288, 3072}}) {
+        __nv_bfloat16 *A, *W, *C; cudaMalloc(&A, (size_t)M * K * 2); cudaMalloc(&W, (size_t)N * K * 2); cudaMalloc(&C, (size_t)M * N * 2);
+        std::vector<uint16_t> h((size_t)std::max(M, N) * K); for (size_t i = 0; i < h.size(); ++i) h[i] = f32_to_bf16((float)((i * 7919) % 1000) * 1e-3f - 0.5f);
+        cudaMemcpy(A, h.data(), (size_t)M * K * 2, cudaMemcpyHostToDevice); cudaMemcpy(W, h.data(), (size_t)N * K * 2, cudaMemcpyHostToDevice);
+        NcLinearWeight w; w.bf16 = W; w.N = N; w.K = K; w.qtype = NcQuantType::BF16;
+        std::vector<float> ms;
+        for (int it = 0; it < 7; ++it) { cudaEventRecord(a); nc_linear(bl, A, w, C, M, nullptr, nullptr); cudaEventRecord(b); cudaEventSynchronize(b); float m = 0; cudaEventElapsedTime(&m, a, b); ms.push_back(m); }
+        std::sort(ms.begin(), ms.end());
+        std::printf("library bf16, %d tokens, %d -> %d: %.1f TFLOPS (%.2f ms)\n", M, K, N, 2.0 * M * N * K / ms[3] * 1e-9, ms[3]);
+        cudaFree(A); cudaFree(W); cudaFree(C);
+    }
+    cublasDestroy(bl); cudaEventDestroy(a); cudaEventDestroy(b); cudaFree(out);
+    return true;
+}
+
 #if defined(STRATA_USE_HIP)
 namespace strata::nemochonk { extern int nc_hip_expert_decode; void nc_hip_expert_decode_table(uint32_t*, uint32_t*); }
 // The model's expert shape (768 -> 4096 -> 768), many experts per launch: both weight decoders must agree, and how long each takes.
@@ -3271,7 +3379,10 @@ static bool test_decode_serve_path() {
 }
 
 int main() {
+    if (const char* only = std::getenv("NC_TEST_ONLY"); only && !std::strcmp(only, "gemmbench")) return bench_gemm_shapes() ? 0 : 1;
+    if (const char* only = std::getenv("NC_TEST_ONLY"); only && !std::strcmp(only, "peak")) return bench_wmma_peak() ? 0 : 1;
     if (const char* only = std::getenv("NC_TEST_ONLY"); only && !std::strcmp(only, "conv")) return test_gdp_conv_rows() ? 0 : 1;
+    if (const char* only = std::getenv("NC_TEST_ONLY"); only && !std::strcmp(only, "gemm")) return test_big_gemm() ? 0 : 1;
     if (const char* only = std::getenv("NC_TEST_ONLY"); only && !std::strcmp(only, "cpu")) return test_cpu_merge() ? 0 : 1;
     if (const char* only = std::getenv("NC_TEST_ONLY"); only && !std::strcmp(only, "wy")) return (test_gdp_wy_large(0, 8192, true) & test_gdp_wy_large(1, 8192, true) & test_gdp_wy_large(1, 8192, false) & test_gdp_wy_large(1, 4097, true) & test_gdp_wy_large(1, 555, false)) ? 0 : 1;
     std::setvbuf(stdout, nullptr, _IONBF, 0);
@@ -3284,6 +3395,7 @@ int main() {
     ok &= test_gdp_warp_fast_paths();
     ok &= test_gdp_wy_prefill_parity();
     ok &= test_gdp_conv_rows();
+    ok &= test_big_gemm();
     ok &= test_cpu_merge();
     ok &= test_gdp_wy_large(0, 8192, true) & test_gdp_wy_large(1, 8192, true) & test_gdp_wy_large(1, 8192, false) & test_gdp_wy_large(1, 4097, true) & test_gdp_wy_large(1, 555, false);
 #if defined(STRATA_USE_HIP)

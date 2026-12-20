@@ -9,6 +9,10 @@
 
 namespace strata::nemochonk {
 
+#if defined(STRATA_USE_HIP)
+bool nc_hip_gemm_bf16(const __nv_bfloat16* A, const __nv_bfloat16* W, __nv_bfloat16* C, int M, int N, int K, cudaStream_t stream);  // nc_hip_gemm.inc
+#endif
+
 namespace {
 
 __device__ __forceinline__ float kq_bf16_to_f32(__nv_bfloat16 x) {
@@ -1546,6 +1550,9 @@ void nc_kquant_linear(cublasHandle_t handle,
     cublasSetStream(handle, stream);
     if (has_bf16_tc) {
         nc_dequant_to_bf16(W.qtype, W.raw, deq_scratch, (int64_t)N * K, stream);
+#if defined(STRATA_USE_HIP)
+        if (nc_hip_gemm_bf16(A, deq_scratch, C, M, N, K, stream)) return;
+#endif
         cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, N, M, K, &alpha,
                      deq_scratch, CUDA_R_16BF, K, A, CUDA_R_16BF, K, &beta,
                      C, CUDA_R_16BF, N, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);

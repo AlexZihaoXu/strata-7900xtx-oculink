@@ -147,3 +147,45 @@ static void nc_mxfp4_experts_wmma_hip(const __nv_bfloat16* latent_in, const GpuE
     k_mxfp4_wmma_hip<false, false><<<g2, 256, 0, stream>>>(inter, d_groups, toks, wts, inter, accum, L, I, clamp_scale, 1.0f / clamp_scale);
 }
 #endif
+
+// Test helper: matrix units alone, no memory traffic. CH independent sums per wave; KIND 0 = bf16, 1 = f16; SHARE = all sums use the same a.
+#if defined(STRATA_USE_HIP)
+template <int KIND, int CH, bool SHARE>
+__global__ void k_wmma_peak(float* out, int iters) {
+#if defined(NCH_HAVE_WMMA)
+    nch_f8 c[CH];
+    nch_h16 a[CH], b[CH];
+    #pragma unroll
+    for (int i = 0; i < CH; ++i) {
+        c[i] = nch_f8{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+        #pragma unroll
+        for (int j = 0; j < 16; ++j) { a[i][j] = (_Float16)(0.01f * (threadIdx.x + i + j)); b[i][j] = (_Float16)(0.02f * (blockIdx.x % 7 + i * j)); }
+    }
+    #pragma unroll 1
+    for (int n = 0; n < iters; ++n) {
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            #pragma unroll
+            for (int i = 0; i < CH; ++i) {
+                const nch_h16 &x = a[SHARE ? r % CH : i], &y = b[(i + r) % CH];
+                if constexpr (KIND == 0) c[i] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(__builtin_bit_cast(nch_b16, x), __builtin_bit_cast(nch_b16, y), c[i]);
+                else c[i] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(x, y, c[i]);
+            }
+        }
+    }
+    float s = 0.f;
+    #pragma unroll
+    for (int i = 0; i < CH; ++i) {
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) s += c[i][j];
+    }
+    out[(blockIdx.x * blockDim.x + threadIdx.x) & 4095] = s;
+#endif
+}
+double nc_hip_wmma_peak(int kind, int ch, bool share, int groups, int iters, float* out) {  // floating point operations launched
+#define NCP(K, C, S) if (kind == K && ch == C && share == S) k_wmma_peak<K, C, S><<<groups, 256, 0, nullptr>>>(out, iters);
+    NCP(0, 2, false) NCP(0, 4, false) NCP(0, 8, false) NCP(0, 4, true) NCP(0, 8, true) NCP(1, 4, false) NCP(1, 8, false) NCP(1, 8, true)
+#undef NCP
+    return 2.0 * 4096 * 8 * 4 * ch * (double)groups * iters;
+}
+#endif

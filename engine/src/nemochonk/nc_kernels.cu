@@ -1038,6 +1038,8 @@ static void launch_bf16_gemm_wmma(const __nv_bfloat16* A, const __nv_bfloat16* W
 }
 #endif
 
+#include "nc_hip_gemm.inc"
+
 void nc_bf16_linear(cublasHandle_t handle,
                     const __nv_bfloat16* A, const __nv_bfloat16* W,
                     __nv_bfloat16* C, int M, int N, int K, cudaStream_t stream,
@@ -1049,6 +1051,9 @@ void nc_bf16_linear(cublasHandle_t handle,
     cublasSetStream(handle, stream);
     const float alpha = 1.0f, beta = 0.0f;
     const int sm = current_device_sm();
+#if defined(STRATA_USE_HIP)
+    if (nc_hip_gemm(A, W, C, M, N, K, sm, stream)) return;
+#endif
     if (sm >= 80) {
         cublasGemmEx(handle,
                      CUBLAS_OP_T, CUBLAS_OP_N,
