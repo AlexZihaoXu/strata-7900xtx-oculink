@@ -983,8 +983,11 @@ int main(int argc, char** argv) {
                         NcSamplingParams sp[2];
                         sp[0].temp = sp[1].temp = 0.0f;
                         const uint64_t sd[2] = {0, 0};
+                        const bool dr[2] = {false, false};
+                        std::vector<int> o[2];
                         eng.select_slot(0);
-                        good = eng.forward_pair(1, t2, sp, sd, nx, err);
+                        good = eng.step_pair(1, t2, sp, sd, dr, o, err);
+                        for (int s = 0; s < 2 && good; ++s) nx[s] = o[s].back();
                     }
                     for (int s = 0; s < 2 && i + 1 < n; ++s) same[s] += nx[s] == rf[s][i + 1];
                 }

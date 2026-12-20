@@ -307,9 +307,11 @@ public:
                             float temp, float top_p, float min_p, int top_k,
                             uint64_t rng_seed, int* out_id, std::string& err);
 
-    // One token of the selected conversation and one of slot_b in a single pass: the large matrix steps and the experts
-    // are shared, each conversation keeps its own recurrent state and KV cache. out[0] / out[1] = next tokens.
-    bool forward_pair(int slot_b, const int tok[2], const NcSamplingParams sp[2], const uint64_t seed[2], int out[2], std::string& err);
+    // One writing step of the selected conversation and of slot_b in a single pass: the large matrix steps and the experts
+    // are shared, each conversation keeps its own recurrent state and KV cache. With --lookup and draft[i], guesses from
+    // the conversation's own earlier text are checked in the same pass. out[i] = the next tokens (at least one).
+    bool step_pair(int slot_b, const int last[2], const NcSamplingParams sp[2], const uint64_t seed[2], const bool draft[2],
+                   std::vector<int> out[2], std::string& err);
 
     // Process a batch of pre-projected BF16 embeddings (T * config().dim uint16_t elements, e.g. from
     // an external vision projector) without touching the token embedding table.

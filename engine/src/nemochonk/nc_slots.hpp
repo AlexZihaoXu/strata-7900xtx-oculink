@@ -47,14 +47,16 @@ public:
         for (int i = 0; i < (int)slots_.size(); ++i) {
             if (slots_[(size_t)i].busy) continue;
             if (oldest < 0 || slots_[(size_t)i].used < slots_[(size_t)oldest].used) oldest = i;
-            int held = 0;
-            const int match = eng.slot_match(i, ids, n, &held);
-            if (match > best_match && match >= held / 2) { best = i; best_match = match; }
+            // Compared with the slot's last prompt, not with all it holds: the answer is sent back without its
+            // thinking, so after a short prompt and a long answer only a small part of the slot can ever match.
+            const int match = eng.slot_match(i, ids, n, nullptr);
+            if (match > best_match && match >= slots_[(size_t)i].prompt / 2) { best = i; best_match = match; }
         }
         const int s = best >= 0 ? best : oldest;
         slots_[(size_t)s].busy = true;
         slots_[(size_t)s].phase = READING;   // visible to a long prompt while this one waits for its turn
         slots_[(size_t)s].left = n - best_match;
+        slots_[(size_t)s].prompt = n;
         return s;
     }
     void close(int s) {
@@ -74,7 +76,9 @@ public:
         NcSamplingParams sp;
         uint64_t seed = 0;
         bool reset = false;   // clear the slot's stats first
-        int out = 0, pos = 0;
+        bool draft = false;   // may guess from earlier text
+        int depth = 0, pos = 0;
+        std::vector<int> out;
         bool ok = false, taken = false, done = false;
         std::string err;
         NcStats st;
@@ -110,13 +114,18 @@ public:
             const int tok[2] = {r.tok, other->tok};
             const NcSamplingParams sp[2] = {r.sp, other->sp};
             const uint64_t seed[2] = {r.seed, other->seed};
-            int out[2] = {0, 0};
-            r.ok = other->ok = eng.forward_pair(other->slot, tok, sp, seed, out, r.err);
+            const bool draft[2] = {r.draft, other->draft};
+            std::vector<int> out[2];
+            r.ok = other->ok = eng.step_pair(other->slot, tok, sp, seed, draft, out, r.err);
             other->err = r.err;
-            r.out = out[0];
-            other->out = out[1];
+            r.out = std::move(out[0]);
+            other->out = std::move(out[1]);
+        } else if (r.draft) {
+            std::mt19937_64 rng(r.seed);
+            r.ok = r.sp.temp <= 0.0f ? eng.step_mtp_greedy(r.tok, r.depth, r.out, r.err) : eng.step_mtp_sample(r.tok, r.depth, r.sp, rng, r.out, r.err);
         } else {
-            r.ok = eng.forward_and_sample(&r.tok, 1, r.sp.temp, r.sp.top_p, r.sp.min_p, r.sp.top_k, r.seed, &r.out, r.err);
+            r.out.assign(1, 0);
+            r.ok = eng.forward_and_sample(&r.tok, 1, r.sp.temp, r.sp.top_p, r.sp.min_p, r.sp.top_k, r.seed, r.out.data(), r.err);
         }
         l.lock();
         r.st = eng.stats();
@@ -139,7 +148,7 @@ public:
     NcEngine& eng;
 
 private:
-    struct Slot { bool busy = false; Phase phase = IDLE; int left = 0, skip = 0; uint64_t used = 0; };
+    struct Slot { bool busy = false; Phase phase = IDLE; int left = 0, skip = 0, prompt = 0; uint64_t used = 0; };
 
     void take_locked(std::unique_lock<std::mutex>& l, int s) {
         const uint64_t mine = next_++;
@@ -224,12 +233,10 @@ public:
     bool forward_and_sample(const int* ids, int T, float temp, float top_p, float min_p, int top_k, uint64_t seed,
                             int* out, std::string& err) {
         if (T == 1) {
-            NcTurns::Step r;
-            r.slot = slot_; r.tok = ids[0]; r.sp = NcSamplingParams{temp, top_p, min_p, top_k}; r.seed = seed; r.reset = want_reset_;
-            want_reset_ = false;
-            t_.write(r);
-            st_ = r.st; pos_ = r.pos; *out = r.out; err = r.err;
-            return r.ok;
+            std::vector<int> o;
+            const bool ok = step(ids[0], 0, false, NcSamplingParams{temp, top_p, min_p, top_k}, seed, o, err);
+            if (ok) *out = o.back();
+            return ok;
         }
         Turn r(*this, T);
         return t_.eng.forward_and_sample(ids, T, temp, top_p, min_p, top_k, seed, out, err);
@@ -239,12 +246,12 @@ public:
         return t_.eng.forward_embeddings_bf16(e, T, full, lg, greedy, err);
     }
     bool step_mtp_greedy(int last, int depth, std::vector<int>& out, std::string& err) {
-        Turn r(*this, 1);
-        return t_.eng.step_mtp_greedy(last, depth, out, err);
+        NcSamplingParams sp;
+        sp.temp = 0.0f;
+        return step(last, depth, true, sp, 0, out, err);
     }
     bool step_mtp_sample(int last, int depth, const NcSamplingParams& sp, std::mt19937_64& rng, std::vector<int>& out, std::string& err) {
-        Turn r(*this, 1);
-        return t_.eng.step_mtp_sample(last, depth, sp, rng, out, err);
+        return step(last, depth, true, sp, rng(), out, err);
     }
     bool save_prefix_checkpoint() { Turn r(*this, 0); return t_.eng.save_prefix_checkpoint(); }
     bool has_mmproj() const { return t_.eng.has_mmproj(); }
@@ -257,6 +264,14 @@ public:
     int cur_pos() const { return pos_; }
 
 private:
+    bool step(int tok, int depth, bool draft, const NcSamplingParams& sp, uint64_t seed, std::vector<int>& out, std::string& err) {
+        NcTurns::Step r;
+        r.slot = slot_; r.tok = tok; r.sp = sp; r.seed = seed; r.reset = want_reset_; r.draft = draft; r.depth = depth;
+        want_reset_ = false;
+        t_.write(r);
+        st_ = r.st; pos_ = r.pos; err = r.err; out = std::move(r.out);
+        return r.ok;
+    }
     struct Turn {
         NcSlotView& v;
         Turn(NcSlotView& view, int T) : v(view) {
