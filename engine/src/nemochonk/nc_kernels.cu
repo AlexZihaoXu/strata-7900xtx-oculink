@@ -530,6 +530,43 @@ void nc_rmsnorm_f32_to_bf16(const float* in, const __nv_bfloat16* w,
         fuse_q8 ? nc_act_img_col_bytes(H) : 0, fuse_q8 ? nc_act_img_dsz(H) : 0);
 }
 
+// k_rmsnorm_tmpl<float> of a + h_b, where h_b is pinned host memory read once by the shader: one launch instead of copy, add and norm. H <= 1024.
+__global__ void k_rmsnorm_sum(const float* __restrict__ a, const float* __restrict__ h_b, const __nv_bfloat16* __restrict__ w,
+                              __nv_bfloat16* __restrict__ out, int H, float eps, uint8_t* __restrict__ out_act_q8, size_t cs, size_t dsz) {
+    const int t = blockIdx.x, tid = threadIdx.x, lane = tid & 31, wid = tid >> 5;
+    __shared__ float s_warp[8];
+    float x[4];
+    float sumsq = 0.0f;
+    for (int j = 0, h = tid; h < H; ++j, h += 256) {
+        const int64_t i = (int64_t)t * H + h;
+        x[j] = a[i] + h_b[i];
+        sumsq = fmaf(x[j], x[j], sumsq);
+    }
+    sumsq = warp_reduce_sum(sumsq);
+    if (lane == 0) s_warp[wid] = sumsq;
+    __syncthreads();
+    float tot = (tid < 8) ? s_warp[tid] : 0.0f;
+    if (wid == 0) tot = warp_reduce_sum(tot);
+    if (tid == 0) s_warp[0] = rsqrtf(tot / (float)H + eps);
+    __syncthreads();
+    const float inv_rms = s_warp[0];
+    __nv_bfloat16* dst = out + (int64_t)t * H;
+    for (int j = 0, h = tid; h < H; ++j, h += 256) {
+        const __nv_bfloat16 ob = nc_f32_to_bf16_dev(x[j] * inv_rms * nc_bf16_to_f32_dev(w[h]));
+        dst[h] = ob;
+        if (out_act_q8 != nullptr) d_store_q8_block_32x1(nc_bf16_to_f32_dev(ob), h >> 5, h & 31, out_act_q8 + (size_t)t * cs, H, dsz);
+    }
+}
+
+bool nc_rmsnorm_sum_from_host(const float* a, const float* h_b, const __nv_bfloat16* w, __nv_bfloat16* out, int T, int H, float eps,
+                              cudaStream_t stream, uint8_t* out_act_q8) {
+    if (H > 1024) return false;
+    const bool fuse_q8 = (out_act_q8 != nullptr && T <= 6 && (H & 31) == 0);
+    k_rmsnorm_sum<<<T, 256, 0, stream>>>(a, h_b, w, out, H, eps, fuse_q8 ? out_act_q8 : nullptr,
+                                         fuse_q8 ? nc_act_img_col_bytes(H) : 0, fuse_q8 ? nc_act_img_dsz(H) : 0);
+    return true;
+}
+
 __global__ void k_layernorm_bf16(const __nv_bfloat16* __restrict__ in,
                                  const __nv_bfloat16* __restrict__ w,
                                  const __nv_bfloat16* __restrict__ b,
@@ -703,11 +740,12 @@ void nc_add_f32(float* dst, const float* src, int64_t n, cudaStream_t stream) {
 
 __global__ void k_bf16_to_f32(const __nv_bfloat16* __restrict__ in, float* __restrict__ out,
                               int64_t n, uint8_t* __restrict__ out_act_q8,
-                              int K_per_tok, size_t col_bytes, size_t dsz) {
+                              int K_per_tok, size_t col_bytes, size_t dsz, float* __restrict__ zero) {
     int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
     float v = nc_bf16_to_f32_dev(in[i]);
     out[i] = v;
+    if (zero != nullptr) zero[i] = 0.0f;
     if (out_act_q8 != nullptr) {
         int t = (int)(i / K_per_tok);
         int c = (int)(i - (int64_t)t * K_per_tok);
@@ -716,12 +754,12 @@ __global__ void k_bf16_to_f32(const __nv_bfloat16* __restrict__ in, float* __res
 }
 
 void nc_bf16_to_f32(const __nv_bfloat16* in, float* out, int64_t n, cudaStream_t stream,
-                    uint8_t* out_act_q8, int K_per_tok) {
+                    uint8_t* out_act_q8, int K_per_tok, float* zero) {
     const int K = (K_per_tok > 0) ? K_per_tok : (int)n;
     const bool fuse_q8 = (out_act_q8 != nullptr && K > 0 && (K & 31) == 0 && (n % K) == 0 && (n / K) <= 6);
     k_bf16_to_f32<<<(int)((n + 255) / 256), 256, 0, stream>>>(
         in, out, n, fuse_q8 ? out_act_q8 : nullptr, K,
-        fuse_q8 ? nc_act_img_col_bytes(K) : 0, fuse_q8 ? nc_act_img_dsz(K) : 0);
+        fuse_q8 ? nc_act_img_col_bytes(K) : 0, fuse_q8 ? nc_act_img_dsz(K) : 0, zero);
 }
 
 __global__ void k_concat_bf16(const __nv_bfloat16* a, const __nv_bfloat16* b,

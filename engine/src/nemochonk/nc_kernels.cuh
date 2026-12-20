@@ -76,7 +76,10 @@ void nc_add_f32_from_host(float* dst, const float* h_src, int64_t n, cudaStream_
 void nc_add_f32(float* dst, const float* src, int64_t n, cudaStream_t stream);
 
 void nc_bf16_to_f32(const __nv_bfloat16* in, float* out, int64_t n, cudaStream_t stream,
-                    uint8_t* out_act_q8 = nullptr, int K_per_tok = 0);
+                    uint8_t* out_act_q8 = nullptr, int K_per_tok = 0, float* zero = nullptr);  // zero: n floats cleared by the same launch
+// RMS norm of a + h_b (pinned host memory) in one launch; false if H is too large for it
+bool nc_rmsnorm_sum_from_host(const float* a, const float* h_b, const __nv_bfloat16* w, __nv_bfloat16* out, int T, int H, float eps,
+                              cudaStream_t stream, uint8_t* out_act_q8);
 
 void nc_concat_bf16(const __nv_bfloat16* a, const __nv_bfloat16* b,
                     __nv_bfloat16* out, int T, int H, cudaStream_t stream);

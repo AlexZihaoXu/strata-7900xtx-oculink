@@ -2920,6 +2920,72 @@ static bool test_cpu_merge() {
 }
 
 // w2 by column for experts in RAM: CPU and GPU must write the same bytes, turning back must restore them, and both layouts must give the same result.
+// The merged steps for writing give the same bits as the separate ones, also when the result goes straight to host memory. NC_TEST_ONLY=merge.
+static bool test_merged_steps() {
+    const int H = 768, E = 512, K = 10, TM = 6;
+    std::mt19937 rng(4321); std::normal_distribution<float> nd(0.f, 1.f);
+    auto pinned = [](size_t n) {
+        void* p = nullptr;
+#if defined(STRATA_USE_HIP)
+        hipHostMalloc(&p, n, hipHostMallocCoherent);
+#else
+        cudaMallocHost(&p, n);
+#endif
+        return p;
+    };
+    const size_t n = (size_t)TM * H, qb = 4 * n;
+    float *ha = (float*)pinned(n * 4), *hb = (float*)pinned(n * 4), *hl = (float*)pinned((size_t)TM * E * 4), *hbi = (float*)pinned(E * 4);
+    uint8_t* hr = (uint8_t*)pinned(n * 4 + TM * K * 8);
+    std::vector<uint16_t> w(H), in(n);
+    for (auto& v : w) v = f32_to_bf16(1.f + 0.2f * nd(rng));
+    for (auto& v : in) v = f32_to_bf16(nd(rng));
+    float *da, *db, *dl, *dbi, *df, *dz; __nv_bfloat16 *dw, *din, *o[2]; uint8_t* q[2]; uint8_t* dr;
+    cudaMalloc(&da, n * 4); cudaMalloc(&db, n * 4); cudaMalloc(&dl, TM * E * 4); cudaMalloc(&dbi, E * 4); cudaMalloc(&df, n * 4); cudaMalloc(&dz, n * 4 + 64);
+    cudaMalloc(&dw, H * 2); cudaMalloc(&din, n * 2); cudaMalloc(&dr, TM * K * 8);
+    for (int i = 0; i < 2; ++i) { cudaMalloc(&o[i], n * 2); cudaMalloc(&q[i], qb); }
+    cudaMemcpy(dw, w.data(), H * 2, cudaMemcpyHostToDevice); cudaMemcpy(din, in.data(), n * 2, cudaMemcpyHostToDevice);
+    cudaStream_t st; cudaStreamCreate(&st);
+    bool ok = true;
+    for (int it = 0; it < 60; ++it) {
+        const int T = 1 + it % TM; const size_t m = (size_t)T * H;
+        const float sc = std::pow(10.f, (float)(it % 7) - 3.f);
+        for (size_t i = 0; i < n; ++i) { ha[i] = it % 10 == 9 ? 0.f : sc * nd(rng); hb[i] = sc * nd(rng); }
+        for (int i = 0; i < TM * E; ++i) hl[i] = 3.f * nd(rng);
+        for (int i = 0; i < E; ++i) hbi[i] = 0.1f * nd(rng);
+        cudaMemcpy(da, ha, n * 4, cudaMemcpyHostToDevice); cudaMemcpy(db, hb, n * 4, cudaMemcpyHostToDevice);
+        cudaMemcpy(dl, hl, TM * E * 4, cudaMemcpyHostToDevice); cudaMemcpy(dbi, hbi, E * 4, cudaMemcpyHostToDevice);
+        for (int i = 0; i < 2; ++i) { cudaMemset(o[i], 0, n * 2); cudaMemset(q[i], 0, qb); }
+        ok &= nc_rmsnorm_sum_from_host(da, hb, dw, o[1], T, H, 1e-6f, st, q[1]);
+        nc_add_f32(da, db, (int64_t)m, st);
+        nc_rmsnorm_f32_to_bf16(da, dw, o[0], T, H, 1e-6f, st, q[0]);
+        cudaStreamSynchronize(st);
+        std::vector<uint8_t> a0(n * 2), a1(n * 2), q0(qb), q1(qb);
+        cudaMemcpy(a0.data(), o[0], n * 2, cudaMemcpyDeviceToHost); cudaMemcpy(a1.data(), o[1], n * 2, cudaMemcpyDeviceToHost);
+        cudaMemcpy(q0.data(), q[0], qb, cudaMemcpyDeviceToHost); cudaMemcpy(q1.data(), q[1], qb, cudaMemcpyDeviceToHost);
+        ok &= a0 == a1 && q0 == q1 && std::any_of(a0.begin(), a0.end(), [](uint8_t x) { return x != 0; });
+        // router results and the converted input: device memory, then straight to the host
+        std::memset(hr, 0x55, n * 4 + TM * K * 8); cudaMemset(dz, 0x55, n * 4 + 64);
+        const size_t kb = (size_t)T * K * 4;
+        nc_moe_router_topk(dl, dbi, (int32_t*)dr, (float*)(dr + kb), T, E, K, 1.f, it & 1, st);
+        nc_bf16_to_f32(din, df, (int64_t)m, st, q[0], H);
+        nc_moe_router_topk(dl, dbi, (int32_t*)hr, (float*)(hr + kb), T, E, K, 1.f, it & 1, st);
+        nc_bf16_to_f32(din, (float*)(hr + 2 * kb), (int64_t)m, st, q[1], H, dz);
+        cudaEvent_t ev; cudaEventCreateWithFlags(&ev, cudaEventDisableTiming); cudaEventRecord(ev, st); cudaEventSynchronize(ev);
+        std::vector<uint8_t> seen(hr, hr + 2 * kb + m * 4);  // read right after the event, as the engine does
+        cudaEventDestroy(ev);
+        std::vector<uint8_t> r(2 * kb), f(m * 4), z(n * 4 + 64);
+        cudaMemcpy(r.data(), dr, 2 * kb, cudaMemcpyDeviceToHost); cudaMemcpy(f.data(), df, m * 4, cudaMemcpyDeviceToHost); cudaMemcpy(z.data(), dz, z.size(), cudaMemcpyDeviceToHost);
+        cudaMemcpy(q0.data(), q[0], qb, cudaMemcpyDeviceToHost); cudaMemcpy(q1.data(), q[1], qb, cudaMemcpyDeviceToHost);
+        ok &= !std::memcmp(seen.data(), r.data(), 2 * kb) && !std::memcmp(seen.data() + 2 * kb, f.data(), m * 4) && q0 == q1;
+        ok &= std::all_of(z.begin(), z.begin() + m * 4, [](uint8_t x) { return x == 0; }) && std::all_of(z.begin() + m * 4, z.end(), [](uint8_t x) { return x == 0x55; });
+    }
+    cudaStreamDestroy(st);
+    for (void* p : {(void*)ha, (void*)hb, (void*)hl, (void*)hbi, (void*)hr}) cudaFreeHost(p);
+    for (void* p : {(void*)da, (void*)db, (void*)dl, (void*)dbi, (void*)df, (void*)dz, (void*)dw, (void*)din, (void*)dr, (void*)o[0], (void*)o[1], (void*)q[0], (void*)q[1]}) cudaFree(p);
+    std::printf("[%s] merged steps for writing: %s\n", ok ? "PASS" : "FAIL", ok ? "same bits as the separate steps" : "DIFFERENT");
+    return ok;
+}
+
 static bool test_w2_cols() {
     const int L = 768, I = 4096, EX = 40;
     const size_t wp = (size_t)I * L / 2, ws = (size_t)I * L / 32, w = wp + ws, total = 2 * w;
@@ -3490,6 +3556,7 @@ int main() {
     if (const char* only = std::getenv("NC_TEST_ONLY"); only && !std::strcmp(only, "gemm")) return test_big_gemm() ? 0 : 1;
     if (const char* only = std::getenv("NC_TEST_ONLY"); only && !std::strcmp(only, "xgroup")) return test_expert_groups() ? 0 : 1;
     if (const char* only = std::getenv("NC_TEST_ONLY"); only && !std::strcmp(only, "cols")) return test_w2_cols() ? 0 : 1;
+    if (const char* only = std::getenv("NC_TEST_ONLY"); only && !std::strcmp(only, "merge")) return test_merged_steps() ? 0 : 1;
     if (const char* only = std::getenv("NC_TEST_ONLY"); only && !std::strcmp(only, "cpu")) return test_cpu_merge() ? 0 : 1;
     if (const char* only = std::getenv("NC_TEST_ONLY"); only && !std::strcmp(only, "wy")) return (test_gdp_wy_large(0, 8192, true) & test_gdp_wy_large(1, 8192, true) & test_gdp_wy_large(1, 8192, false) & test_gdp_wy_large(1, 4097, true) & test_gdp_wy_large(1, 555, false)) ? 0 : 1;
     std::setvbuf(stdout, nullptr, _IONBF, 0);
@@ -3506,6 +3573,7 @@ int main() {
     ok &= test_expert_groups();
     ok &= test_cpu_merge();
     ok &= test_w2_cols();
+    ok &= test_merged_steps();
     ok &= test_gdp_wy_large(0, 8192, true) & test_gdp_wy_large(1, 8192, true) & test_gdp_wy_large(1, 8192, false) & test_gdp_wy_large(1, 4097, true) & test_gdp_wy_large(1, 555, false);
 #if defined(STRATA_USE_HIP)
     ok &= test_expert_decode_bench();

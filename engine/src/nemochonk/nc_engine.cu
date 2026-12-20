@@ -2765,6 +2765,13 @@ struct NcEngine::Impl {
         }
     }
 
+    // Fewer GPU launches per expert layer when writing (T <= SINGLE_D2H_MAX_T). Bits: 1 CPU results added inside the norm,
+    // 2 router results written straight to host memory, 4 sums cleared by the convert step, 8 task lists uploaded by the shader.
+    static int merge_steps() {
+        static const int v = nc_env_int("STRATA_MERGE_STEPS", 15);
+        return v;
+    }
+
     // Phase 1 (100% async, ZERO host sync!): queue router + latent down_proj + D2H copies + ev_router
     void queue_moe_router(GpuCtx& g, MoeLayerWeights& m, const NcConfig& cfg,
                           const __nv_bfloat16* shortcut_in, int T,
@@ -2779,18 +2786,22 @@ struct NcEngine::Impl {
         const bool single_d2h = (T <= GpuCtx::SINGLE_D2H_MAX_T && K <= GpuTaskPacket::MAX_K && g.d_router_d2h != nullptr);
         const size_t ids_b = single_d2h ? single_d2h_ids_bytes(T, K) : 0u;
         const size_t wts_b = single_d2h ? single_d2h_wts_bytes(T, K) : 0u;
-        int32_t* d_tids = single_d2h ? reinterpret_cast<int32_t*>(g.d_router_d2h) : g.d_topk_ids;
-        float*   d_twts = single_d2h ? reinterpret_cast<float*>(g.d_router_d2h + ids_b) : g.d_topk_wts;
-        float*   d_latf = single_d2h ? reinterpret_cast<float*>(g.d_router_d2h + ids_b + wts_b) : g.d_latent_in_f32;
+        const bool to_host = single_d2h && (merge_steps() & 2) != 0;  // these three are only read by the host
+        const bool clear_here = single_d2h && (merge_steps() & 4) != 0;
+        uint8_t* r_out = to_host ? g.h_router_d2h : g.d_router_d2h;
+        int32_t* d_tids = single_d2h ? reinterpret_cast<int32_t*>(r_out) : g.d_topk_ids;
+        float*   d_twts = single_d2h ? reinterpret_cast<float*>(r_out + ids_b) : g.d_topk_wts;
+        float*   d_latf = single_d2h ? reinterpret_cast<float*>(r_out + ids_b + wts_b) : g.d_latent_in_f32;
 
         nc_linear_f32(g.cublas, shortcut_in, m.gate, g.d_router_logits, T, g.d_fp8_deq, g.stream, shortcut_q8, g.d_act_q8, g.fp8_deq_elems);
         nc_moe_router_topk(g.d_router_logits, m.router_biases, d_tids, d_twts,
                            T, E, K, cfg.routed_scale, cfg.router_bias_in_score_space, g.stream);
         nc_linear(g.cublas, shortcut_in, m.down_proj, g.d_latent_in, T, g.d_fp8_deq, g.stream, shortcut_q8, g.d_act_q8, g.fp8_deq_elems);
         uint8_t* lat_q8_out = (T <= 6 && m.is_kquant) ? g.d_moe_lat_q8 : nullptr;
-        nc_bf16_to_f32(g.d_latent_in, d_latf, (int64_t)T * L, g.stream, lat_q8_out, L);
+        nc_bf16_to_f32(g.d_latent_in, d_latf, (int64_t)T * L, g.stream, lat_q8_out, L, clear_here ? g.d_latent_accum : nullptr);
 
-        if (single_d2h) {
+        if (to_host) {
+        } else if (single_d2h) {
             cudaMemcpyAsync(g.h_router_d2h, g.d_router_d2h, ids_b + wts_b + (size_t)T * (size_t)L * sizeof(float),
                             cudaMemcpyDeviceToHost, g.stream);
         } else if (g.d2h_stream && T >= 1024 && !capturing) {
@@ -2814,7 +2825,7 @@ struct NcEngine::Impl {
 #else
         cudaEventRecordWithFlags(g.ev_router, g.stream, capturing ? cudaEventRecordExternal : cudaEventRecordDefault);
 #endif
-        cudaMemsetAsync(g.d_latent_accum, 0, (size_t)T * L * sizeof(float), g.stream);
+        if (!clear_here) cudaMemsetAsync(g.d_latent_accum, 0, (size_t)T * L * sizeof(float), g.stream);
     }
 
     // Queue shared FFN (independent of router output; runs on GPU while CPU syncs ev_router!)
@@ -2963,7 +2974,8 @@ struct NcEngine::Impl {
             plan.n_peer_tasks = pcnt;
             if (gcnt > 0) {
                 if (hp) {
-                    cudaMemcpyAsync(g.d_task_pkt + pkt_slot, hp, sizeof(GpuTaskPacket),
+                    if (merge_steps() & 8) upload_small(g.d_task_pkt + pkt_slot, hp, sizeof(GpuTaskPacket), g.stream);
+                    else cudaMemcpyAsync(g.d_task_pkt + pkt_slot, hp, sizeof(GpuTaskPacket),
                                     cudaMemcpyHostToDevice, g.stream);
                 } else {
                     cudaMemcpyAsync(g.d_w1_ptrs, g.h_w1_ptrs, (size_t)gcnt * sizeof(void*), cudaMemcpyHostToDevice, g.stream);
@@ -3189,7 +3201,8 @@ struct NcEngine::Impl {
             plan.n_peer_groups = p_grp_cnt;
             if (grp_cnt > 0) {
                 if (hgp) {
-                    cudaMemcpyAsync(g.d_group_pkt + plan.grp_pkt_slot, hgp, sizeof(GpuGroupPacket),
+                    if (merge_steps() & 8) upload_small(g.d_group_pkt + plan.grp_pkt_slot, hgp, sizeof(GpuGroupPacket), g.stream);
+                    else cudaMemcpyAsync(g.d_group_pkt + plan.grp_pkt_slot, hgp, sizeof(GpuGroupPacket),
                                     cudaMemcpyHostToDevice, g.stream);
                 } else {
                     upload_small(g.d_groups, g.h_groups, (size_t)grp_cnt * sizeof(GpuExpertGroup), g.stream);
@@ -3666,6 +3679,7 @@ struct NcEngine::Impl {
             peer.out_ring_busy[oslot] = true;
         }
 
+        const float* h_add = nullptr;  // CPU results still to be added, by the norm below
         if (!plan.cpu_groups.empty()) {
             float* h_cpu = g.h_latent_cpu_ring[plan.cpu_slot];
             if (plan.cpu_async_started) {
@@ -3687,6 +3701,8 @@ struct NcEngine::Impl {
                 nc_add_f32_from_host(g.d_latent_accum, h_cpu, (int64_t)T * L, g.stream);
                 cudaEventRecord(g.cpu_ring_ev[plan.cpu_slot], g.stream);  // after the kernel: it reads h_cpu
                 g.cpu_ring_busy[plan.cpu_slot] = true;
+            } else if ((merge_steps() & 1) != 0 && T <= GpuCtx::SINGLE_D2H_MAX_T && L <= 1024) {
+                h_add = h_cpu;
             } else {
                 cudaMemcpyAsync(g.d_latent_cpu_in, h_cpu, (size_t)T * L * sizeof(float),
                                 cudaMemcpyHostToDevice, g.stream);
@@ -3698,7 +3714,12 @@ struct NcEngine::Impl {
 
         g_prof.lap("experts on CPU (wait)", g.stream);
         uint8_t* lat_q8 = (T <= 6 && nc_qtype_is_kquant(m.up_proj.qtype)) ? g.d_act_q8 : nullptr;
-        nc_rmsnorm_f32_to_bf16(g.d_latent_accum, m.latent_norm, g.d_latent_normed, T, L, cfg.norm_eps, g.stream, lat_q8);
+        if (h_add != nullptr && nc_rmsnorm_sum_from_host(g.d_latent_accum, h_add, m.latent_norm, g.d_latent_normed, T, L, cfg.norm_eps, g.stream, lat_q8)) {
+            cudaEventRecord(g.cpu_ring_ev[plan.cpu_slot], g.stream);  // after the kernel: it reads h_add
+            g.cpu_ring_busy[plan.cpu_slot] = true;
+        } else {
+            nc_rmsnorm_f32_to_bf16(g.d_latent_accum, m.latent_norm, g.d_latent_normed, T, L, cfg.norm_eps, g.stream, lat_q8);
+        }
         nc_linear(g.cublas, g.d_latent_normed, m.up_proj, routed_out, T, g.d_fp8_deq, g.stream, lat_q8, g.d_act_q8, g.fp8_deq_elems);
 
         // Async non-blocking LRU promotion batch over pinned ring + g.copy_stream (zero g.stream compute stall!)
@@ -4364,7 +4385,11 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
                               + Impl::single_d2h_wts_bytes(GpuCtx::SINGLE_D2H_MAX_T, std::max(K, GpuTaskPacket::MAX_K))
                               + (size_t)GpuCtx::SINGLE_D2H_MAX_T * (size_t)L * sizeof(float);
         if (!(g.d_router_d2h = g.dev_alloc<uint8_t>(sd2h_cap, err))) return false;
+#if defined(STRATA_USE_HIP)
+        NC_CUDA_CHECK(hipHostMalloc((void**)&g.h_router_d2h, sd2h_cap, hipHostMallocCoherent));  // the shader writes it directly
+#else
         NC_CUDA_CHECK(nc_malloc_host(&g.h_router_d2h, sd2h_cap));
+#endif
         if (!(g.d_task_pkt = g.dev_alloc<GpuTaskPacket>(GpuCtx::TASK_PKT_RING, err))) return false;
         NC_CUDA_CHECK(nc_malloc_host(&g.h_task_pkt, (size_t)GpuCtx::TASK_PKT_RING * sizeof(GpuTaskPacket)));
         if (!(g.d_group_pkt = g.dev_alloc<GpuGroupPacket>(GpuCtx::GROUP_PKT_RING, err))) return false;
