@@ -1025,6 +1025,9 @@ struct NcEngine::Impl {
     bool p2p_ok = false;
     std::vector<bool> p2p_pair; // p2p_pair[gi] = true if GPU gi-1 <-> GPU gi supports peer access
     bool taps_dumped = false;
+    // STRATA_TAPLOG (test only): DFlash2 taps, see NcEngine::set_tap_log
+    std::FILE* tap_fa = nullptr; std::FILE* tap_fb = nullptr; int tap_from = 0; bool tap_bad = false;
+    std::vector<uint16_t> tap_a, tap_b, tap_row; std::vector<float> tap_st; float tap_ro[3] = {0, 0, 0};
     bool record_gdp_hist = false;
     bool seg_graphs_on = false;     // --cuda-graph / STRATA_NC_CUDA_GRAPH
     bool capturing = false;         // a segment is being captured on the current GPU's stream
@@ -5316,6 +5319,18 @@ void NcEngine::reset_state() {
     }
 }
 
+bool NcEngine::set_tap_log(std::FILE* fa, std::FILE* fb, int from) {
+    const bool was_ok = !impl_->tap_bad;
+    impl_->tap_fa = fa; impl_->tap_fb = fb; impl_->tap_from = std::max(0, from); impl_->tap_bad = false;
+    if (fb) {   // version B needs the final readout weights (the GGUF holds them prebaked: used as they are)
+        auto& gl = impl_->gpus.back();
+        cudaSetDevice(gl.dev_id);
+        if (cfg_.num_residuals != 3 || !cfg_.is_gguf ||
+            cudaMemcpy(impl_->tap_ro, gl.d_readout_logit, 3 * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) impl_->tap_bad = true;
+    }
+    return was_ok;
+}
+
 void NcEngine::select_slot(int i) {
     if (i == active_slot_ || i < 0 || i >= (int)impl_->parked.size()) return;
     auto swap_with = [&](Impl::SlotState& s) {
@@ -5741,6 +5756,37 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
         const int H = cfg_.dim;
         const int R = cfg_.num_residuals;
         const int n_gpus = (int)impl_->gpus.size();
+        // STRATA_TAPLOG (test only): copy the DFlash2 taps of this chunk to the host; written once the last one is in.
+        const int tap_pos = cur_pos_;
+        const bool tap_on = (impl_->tap_fa || impl_->tap_fb) && !pr && n_gpus == 1 && !impl_->tap_bad;
+        auto tap = [&](int slot, const __nv_bfloat16* dn, const float* streams, cudaStream_t st) {
+            auto& I = *impl_;
+            const size_t n = (size_t)chunk * H;
+            cudaStreamSynchronize(st);
+            if (I.tap_fa) {
+                I.tap_a.resize(n * 5); I.tap_row.resize(n);
+                if (cudaMemcpy(I.tap_row.data(), dn, n * 2, cudaMemcpyDeviceToHost) != cudaSuccess) I.tap_bad = true;
+                for (int t = 0; t < chunk; ++t) std::memcpy(&I.tap_a[((size_t)t * 5 + slot) * H], &I.tap_row[(size_t)t * H], (size_t)H * 2);
+            }
+            if (I.tap_fb) {
+                I.tap_b.resize(n * 5); I.tap_st.resize(n * 3);
+                if (cudaMemcpy(I.tap_st.data(), streams, n * 3 * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) I.tap_bad = true;
+                for (int t = 0; t < chunk; ++t) {
+                    const float* s0 = &I.tap_st[(size_t)t * 3 * H];
+                    uint16_t* o = &I.tap_b[((size_t)t * 5 + slot) * H];
+                    for (int i = 0; i < H; ++i) {
+                        const float m = std::fmaf(s0[2 * H + i], I.tap_ro[2], std::fmaf(s0[H + i], I.tap_ro[1], s0[i] * I.tap_ro[0]));
+                        uint32_t u; std::memcpy(&u, &m, 4);
+                        o[i] = (uint16_t)((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);   // round to nearest even
+                    }
+                }
+            }
+            if (slot != 4) return;
+            const int skip = std::clamp(I.tap_from - tap_pos, 0, chunk);
+            const size_t rows = (size_t)(chunk - skip), row = (size_t)5 * H;
+            if (I.tap_fa && std::fwrite(&I.tap_a[(size_t)skip * row], row * 2, rows, I.tap_fa) != rows) I.tap_bad = true;
+            if (I.tap_fb && std::fwrite(&I.tap_b[(size_t)skip * row], row * 2, rows, I.tap_fb) != rows) I.tap_bad = true;
+        };
 
         // Update physical DSA KV token map and invalidate any prefix checkpoints whose KV range is overwritten
         impl_->prefix_kv.on_trunk_write(cur_pos_, token_ids ? (token_ids + done) : nullptr,
@@ -5859,6 +5905,8 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
                     nc_wide_read_rmsnorm(g.d_streams, bw.attn_conn.d_read_logit,
                                          bw.attn_norm, g.d_normed,
                                          chunk, H, R, cfg_.norm_eps, g.stream, pb, attn_q8);
+                    if (tap_on && (b == 1 || b == 11 || b == 20 || b == 30))
+                        tap(b == 1 ? 0 : b == 11 ? 1 : b == 20 ? 2 : 3, g.d_normed, g.d_streams, g.stream);
                     const bool time_mix = chunk >= 1024 && spec.ffn == FfnKind::MOE && bw.moe.mix_T == 0;
                     if (time_mix) {
                         for (auto& ev : bw.moe.mix_ev) if (!ev) cudaEventCreateWithFlags(&ev, 0);
@@ -5903,7 +5951,7 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
                 };
                 // GDP blocks do not depend on the position, so their decode / verify segment is the same work every
                 // step: with --cuda-graph it is one graph launch instead of ~20 kernel launches.
-                if (impl_->seg_graphs_on && spec.mixer == MixerKind::GDP && chunk <= 6 && !do_dump && !pr) {
+                if (impl_->seg_graphs_on && spec.mixer == MixerKind::GDP && chunk <= 6 && !do_dump && !pr && !tap_on) {
                     const uint64_t key = (uint64_t)b | ((uint64_t)chunk << 16) |
                                          ((uint64_t)(impl_->record_gdp_hist ? 1 : 0) << 24) | ((uint64_t)(dec_q8 ? 1 : 0) << 25);
                     if (spec.ffn == FfnKind::MOE) impl_->commit_moe_promotions(bw.moe);
@@ -5943,6 +5991,7 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
         nc_wide_read_rmsnorm(gl.d_streams, gl.d_readout_logit,
                              gl.d_final_norm_w, gl.d_final_h,
                              chunk, H, R, cfg_.norm_eps, gl.stream, cfg_.is_gguf, head_q8);
+        if (tap_on) tap(4, gl.d_final_h, gl.d_streams, gl.stream);
 
         // If MTP is loaded, populate MTP KV cache for (token[done], prev_last_h) whenever continuing
         // an existing sequence (had_prev || done > 0), then batch-populate the remaining chunk - 1 pairs.

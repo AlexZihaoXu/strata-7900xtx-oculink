@@ -363,6 +363,11 @@ public:
     int cur_pos() const { return cur_pos_; }
     int max_ctx() const { return opts_.max_ctx; }
     int max_chunk() const { return opts_.max_chunk; }
+    // Test only (STRATA_TAPLOG): from position `from` on, writes the DFlash2 taps of every token the selected slot reads.
+    // fa: version A, BF16 [5][dim] per token (normed input of blocks 1, 11, 20, 30, then the final normed output).
+    // fb: version B, BF16 [5][dim] per token (streams after blocks 0, 10, 19, 29, 39 mixed with the final readout weights, no norm).
+    // nullptr turns it off. Graph replays are skipped while it is on. Returns false if the log that ends here had a failed copy or write.
+    bool set_tap_log(std::FILE* fa, std::FILE* fb, int from);
 
 private:
     bool step_mtp_impl(int last_token, int depth, const NcSamplingParams* sp, std::mt19937_64* rng,

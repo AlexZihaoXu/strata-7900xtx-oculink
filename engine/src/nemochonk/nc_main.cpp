@@ -1026,6 +1026,71 @@ int main(int argc, char** argv) {
 
     if (!score_file.empty()) return run_score(eng, tok, score_file, score_modes, score_ref);
 
+    if (do_bench && !bench_steps_file.empty() && std::getenv("STRATA_TAPLOG")) {
+        // Test only, for DFlash2: the --bench-steps file lists "name<TAB>request file" per line. Each request is written one
+        // token at a time at temperature 0, without drafts; DIR/name gets tokens.bin (int32, prompt then answer), meta.txt
+        // ("from prompt total"), taps.bin (version A) and taps_b.bin (version B), BF16 [5][dim] per position from `from`.
+        const std::string dir = std::getenv("STRATA_TAPLOG");
+        const char* re = std::getenv("STRATA_TAPLOG_REASONING");
+        const std::string effort = re ? re : "low";   // the server's default
+        std::ifstream lf(bench_steps_file);
+        std::string line;
+        while (std::getline(lf, line)) {
+            const size_t tab = line.find('\t');
+            if (line.empty() || tab == std::string::npos) continue;
+            const std::string name = line.substr(0, tab), out = dir + "/" + name;
+            std::ifstream tf(line.substr(tab + 1), std::ios::binary);
+            std::string body((std::istreambuf_iterator<char>(tf)), std::istreambuf_iterator<char>());
+            if (body.empty()) { std::fprintf(stderr, "[taplog] cannot read %s\n", line.c_str()); return 1; }
+            std::vector<TekkenTokenizer::ChatMessage> msgs(1);
+            msgs[0].role = "user";
+            msgs[0].content = body;
+            const std::vector<int> prompt = tok.encode_chat_v15_messages(msgs, effort, "");
+            const int from = std::max(0, (int)prompt.size() - 20000);
+            std::FILE* fa = std::fopen((out + "/taps.bin").c_str(), "wb");
+            std::FILE* fb = std::fopen((out + "/taps_b.bin").c_str(), "wb");
+            if (!fa || !fb) { std::fprintf(stderr, "[taplog] cannot write in %s (make the folder first)\n", out.c_str()); return 1; }
+            eng.reset_state();
+            if (!std::getenv("STRATA_TAPLOG_DRY")) eng.set_tap_log(fa, fb, from);   // DRY: same steps without the log, for the check
+            std::vector<int> ref;
+            int nxt = 0;
+            const auto t0 = std::chrono::steady_clock::now();
+            bool ok = eng.forward_tokens(prompt.data(), (int)prompt.size(), false, nullptr, &nxt, err);
+            while (ok && (int)ref.size() < bench_tg && nxt != TekkenTokenizer::ID_EOS) {
+                ref.push_back(nxt);
+                ok = eng.forward_tokens(&ref.back(), 1, false, nullptr, &nxt, err);
+            }
+            const bool taps_ok = eng.set_tap_log(nullptr, nullptr, 0);
+            const bool wrote = std::fclose(fa) == 0 && std::fclose(fb) == 0 && taps_ok;
+            if (!ok) { std::fprintf(stderr, "BENCH ERROR: %s\n", err.c_str()); return 1; }
+            ref.push_back(nxt);   // known, never read: no taps for its position
+            const char* ck = std::getenv("STRATA_TAPLOG_CHECK");   // name of a text: replay its answer without the log
+            if (ck && name == ck) {
+                // Writing is not bit-exact from run to run (round 55: 470 to 474 of 480 next tokens as in the reference), so
+                // the answer is fed in token by token and each next token is compared, as --bench-steps does.
+                eng.reset_state();
+                ok = eng.forward_tokens(prompt.data(), (int)prompt.size(), false, nullptr, &nxt, err);
+                size_t same = ok && nxt == ref[0], n = 1;
+                for (size_t i = 0; ok && i + 1 < ref.size(); ++i, ++n) {
+                    ok = eng.forward_tokens(&ref[i], 1, false, nullptr, &nxt, err);
+                    same += ok && nxt == ref[i + 1];
+                }
+                std::printf("[taplog] %s replayed without the log: %zu of %zu next tokens as with the log\n", name.c_str(), same, n);
+            }
+            std::vector<int> all(prompt);
+            all.insert(all.end(), ref.begin(), ref.end());
+            std::FILE* ft = std::fopen((out + "/tokens.bin").c_str(), "wb");
+            const bool tok_ok = ft && std::fwrite(all.data(), 4, all.size(), ft) == all.size() && std::fclose(ft) == 0;
+            std::ofstream(out + "/meta.txt") << from << " " << prompt.size() << " " << all.size() << "\n";
+            std::ofstream(out + "/answer.txt") << tok.decode(ref);
+            std::printf("[taplog] %s: prompt %d tokens, answer %d tokens, from %d, %.1f s, files %s\n", name.c_str(), (int)prompt.size(),
+                        (int)ref.size(), from, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(),
+                        wrote && tok_ok ? "ok" : "NOT OK");
+            std::fflush(stdout);
+        }
+        return 0;
+    }
+
     if (do_bench && !bench_steps_file.empty()) {
         // Cost of several tokens per pass while writing: write a reference answer to a real text one token at a time,
         // then read the same prompt again and replay that answer in steps of k tokens.
