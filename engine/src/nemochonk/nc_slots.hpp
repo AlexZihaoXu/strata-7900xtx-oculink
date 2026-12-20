@@ -1,6 +1,6 @@
 // Several conversations on one engine (--slots N). One HTTP worker thread runs the engine at a time: each call takes a
-// turn (first come, first served) and puts its own conversation in place first. A long prompt gives up its turn between
-// chunks while another conversation is active, and then leaves the others some time before it continues.
+// turn (first come, first served) and puts its own conversation in place first. Between chunks, a long prompt lets a
+// prompt with less left to read go first, and leaves a conversation that writes some time before it continues.
 #pragma once
 #include "nc_engine.hpp"
 #include <algorithm>
@@ -22,25 +22,26 @@ public:
 
     explicit NcTurns(NcEngine& e) : eng(e), slots_((size_t)e.slots()), free_(e.slots()) {
         if (const char* s = std::getenv("STRATA_GAP_SHARE")) share_ = std::max(0.0, std::atof(s));
-        if (e.slots() > 1) e.set_turn_hooks([this] { return other_work(); }, [this] { gap(); });
+        if (e.slots() > 1) e.set_turn_hooks([this](int left) { return other_work(left); }, [this] { gap(); });
     }
     ~NcTurns() { eng.set_turn_hooks(nullptr, nullptr); }
     NcTurns(const NcTurns&) = delete;
     NcTurns& operator=(const NcTurns&) = delete;
 
-    void take() { std::unique_lock<std::mutex> l(m_); take_locked(l); }
+    // Takes the turn and puts conversation s in place. Slots are only swapped under the lock, so the state of a slot that
+    // is not busy can be read under the lock at any time.
+    void take(int s) { std::unique_lock<std::mutex> l(m_); take_locked(l, s); }
     void give() {
         { std::lock_guard<std::mutex> l(m_); ++serving_; }
         cv_.notify_all();
     }
 
-    // Waits for a free slot and returns it with the turn taken. A prompt that continues most of what a slot holds goes
+    // Waits for a free slot and returns it. A prompt that continues most of what a slot holds goes
     // back to that slot; anything else replaces the slot that was used longest ago.
     int open(const int* ids, int n) {
         std::unique_lock<std::mutex> l(m_);
         cv_.wait(l, [&] { return free_ > 0; });
         --free_;
-        take_locked(l);   // nobody else runs the engine now, so every slot's tokens can be read
         int best = -1, best_match = 0, oldest = -1;
         for (int i = 0; i < (int)slots_.size(); ++i) {
             if (slots_[(size_t)i].busy) continue;
@@ -51,7 +52,8 @@ public:
         }
         const int s = best >= 0 ? best : oldest;
         slots_[(size_t)s].busy = true;
-        slots_[(size_t)s].phase = READING;
+        slots_[(size_t)s].phase = READING;   // visible to a long prompt while this one waits for its turn
+        slots_[(size_t)s].left = n - best_match;
         return s;
     }
     void close(int s) {
@@ -71,19 +73,31 @@ public:
     NcEngine& eng;
 
 private:
-    struct Slot { bool busy = false; Phase phase = IDLE; uint64_t used = 0; };
+    struct Slot { bool busy = false; Phase phase = IDLE; int left = 0; uint64_t used = 0; };
 
-    void take_locked(std::unique_lock<std::mutex>& l) {
+    void take_locked(std::unique_lock<std::mutex>& l, int s) {
         const uint64_t mine = next_++;
         cv_.wait(l, [&] { return serving_ == mine; });
+        eng.select_slot(s);
         turn_start_ = Clock::now();
     }
+    // 2 = another conversation writes, 1 = another one has less left to read, 0 = go on.
     int other_locked(int me) const {
-        int p = IDLE;
-        for (int i = 0; i < (int)slots_.size(); ++i) if (i != me) p = std::max(p, (int)slots_[(size_t)i].phase);
-        return p;
+        int r = 0;
+        for (int i = 0; i < (int)slots_.size(); ++i) {
+            if (i == me) continue;
+            const auto& x = slots_[(size_t)i];
+            if (x.phase == WRITING) return 2;
+            if (x.phase == READING && x.left < slots_[(size_t)me].left) r = 1;
+        }
+        return r;
     }
-    int other_work() { std::lock_guard<std::mutex> l(m_); return other_locked(eng.active_slot()); }
+    int other_work(int left) {
+        std::lock_guard<std::mutex> l(m_);
+        const int me = eng.active_slot();
+        slots_[(size_t)me].left = left;
+        return other_locked(me);
+    }
 
     void gap() {
         using ms = std::chrono::duration<double, std::milli>;
@@ -96,12 +110,11 @@ private:
         for (;;) {
             const auto now = Clock::now();
             if (next_ != serving_) last_busy = now;   // someone is running or waiting
-            if (other_locked(me) == IDLE || ms(now - t0).count() >= share_ms || ms(now - last_busy).count() > 5.0) break;
+            const int w = other_locked(me);
+            if (w == 0 || ms(now - last_busy).count() > 5.0 || (w == 2 && ms(now - t0).count() >= share_ms)) break;
             cv_.wait_for(l, std::chrono::milliseconds(1));
         }
-        take_locked(l);
-        l.unlock();
-        eng.select_slot(me);
+        take_locked(l, me);
     }
 
     std::mutex m_;
@@ -129,7 +142,7 @@ public:
 
     int reuse_prefix(const int* ids, int n, std::string& err) {
         slot_ = t_.open(ids, n);
-        t_.eng.select_slot(slot_);
+        t_.take(slot_);
         const int r = t_.eng.reuse_prefix(ids, n, err);
         pos_ = t_.eng.cur_pos();
         t_.give();
@@ -171,8 +184,7 @@ private:
         NcSlotView& v;
         Turn(NcSlotView& view, int T) : v(view) {
             if (T > 0) v.t_.set_phase(v.slot_, T > 32 ? NcTurns::READING : NcTurns::WRITING);
-            v.t_.take();
-            v.t_.eng.select_slot(v.slot_);
+            v.t_.take(v.slot_);
             if (v.want_reset_) { v.t_.eng.reset_stats(); v.want_reset_ = false; }
         }
         ~Turn() {

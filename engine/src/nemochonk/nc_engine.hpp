@@ -340,9 +340,9 @@ public:
     void select_slot(int i);
     // Tokens of this prompt that slot i could reuse; *held = tokens its KV cache holds.
     int  slot_match(int i, const int* token_ids, int prompt_len, int* held) const;
-    // other_work: 0 = no other conversation is active, 1 = one is reading, 2 = one is writing. chunk_gap runs between
-    // two chunks of a prompt while others are active; it may run other slots but must select this one again.
-    void set_turn_hooks(std::function<int()> other_work, std::function<void()> chunk_gap) {
+    // other_work(tokens this prompt still has to read): 0 = keep going, 1 = a conversation with less left to read waits,
+    // 2 = one is writing. chunk_gap runs between two chunks of a prompt when that is not 0; it may run other slots but must select this one again.
+    void set_turn_hooks(std::function<int(int)> other_work, std::function<void()> chunk_gap) {
         other_work_ = std::move(other_work);
         chunk_gap_ = std::move(chunk_gap);
     }
@@ -373,7 +373,7 @@ private:
     int cur_pos_ = 0;
     std::vector<int> active_tokens_;
     int active_slot_ = 0;
-    std::function<int()> other_work_;
+    std::function<int(int)> other_work_;
     std::function<void()> chunk_gap_;
 };
 

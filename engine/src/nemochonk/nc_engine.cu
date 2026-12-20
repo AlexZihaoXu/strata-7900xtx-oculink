@@ -5328,7 +5328,7 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
     static const int shared_chunk = std::max(256, nc_env_int("STRATA_SHARED_CHUNK", 4096));
     int planned = 0;   // the next chunk's size, when its experts are already being copied
     while (done < T) {
-        const int others = other_work_ ? other_work_() : 0;
+        const int others = other_work_ ? other_work_(T - done) : 0;
         const int max_chunk = others == 2 ? std::min(opts_.max_chunk, shared_chunk) : opts_.max_chunk;
         int chunk = planned > 0 ? planned : nc_next_chunk(T - done, max_chunk);
         if (!impl_->ensure_kv_mapped(cur_pos_ + chunk, cfg_, opts_, stats_, err)) return false;
@@ -5351,14 +5351,22 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
         // Placement changes need an idle pump, so nothing is copied ahead across them.
         const bool adapt_here = impl_->adapt_on && n_gpus == 1 && (is_last_chunk ? T >= 256 : done == 0);
         impl_->heat_begin(chunk);
-        // Another conversation runs after this chunk, so nothing may be copied ahead across the gap either.
-        const bool yield_after = others != 0 && !is_last_chunk && chunk_gap_;
-        const int next_chunk = is_last_chunk || adapt_here || yield_after || impl_->mtp.loaded ? 0 : nc_next_chunk(T - done - chunk, opts_.max_chunk);
+        // Nothing may be copied ahead when another conversation runs after this chunk.
+        int next_chunk = is_last_chunk || adapt_here || others != 0 || impl_->mtp.loaded ? 0 : nc_next_chunk(T - done - chunk, opts_.max_chunk);
         planned = next_chunk;
+        bool copies_reach_next = false;
         // Copy-ahead targets: the next MoE blocks, continuing into the next chunk.
         auto coming_moes = [&](int b0) {
             auto& v = impl_->pump_next;
             v.clear();
+            if (next_chunk > 0 && !copies_reach_next) {
+                int rest = 0;
+                for (int b = b0; b < (int)impl_->blocks.size(); ++b) rest += impl_->blocks[(size_t)b].spec.ffn == FfnKind::MOE;
+                if (rest < Impl::LOOKAHEAD) {   // last moment to let a conversation that arrived meanwhile go first
+                    if (other_work_ && other_work_(T - done) != 0) next_chunk = planned = 0;
+                    else copies_reach_next = true;
+                }
+            }
             for (int pass = 0; pass < (next_chunk > 0 ? 2 : 1); ++pass)
                 for (int b = pass ? 0 : b0; b < (pass ? b0 : (int)impl_->blocks.size()) && (int)v.size() < Impl::LOOKAHEAD; ++b)
                     if (impl_->blocks[(size_t)b].spec.ffn == FfnKind::MOE) v.push_back({&impl_->blocks[(size_t)b].moe, pass ? next_chunk : chunk});
@@ -5560,7 +5568,7 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
         for (int ci = 0; ci < chunk; ++ci) {
             active_tokens_.push_back(token_ids ? token_ids[done - chunk + ci] : -1);
         }
-        if (yield_after) {
+        if (!is_last_chunk && planned == 0 && chunk_gap_ && other_work_ && other_work_(T - done) != 0) {
             NC_CUDA_CHECK(cudaStreamSynchronize(gl.stream));
             const bool defer = impl_->defer_final_sync;   // belongs to this call, not to the ones that run in the gap
             impl_->defer_final_sync = false;
