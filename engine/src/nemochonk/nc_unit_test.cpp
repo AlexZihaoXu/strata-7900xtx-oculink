@@ -2919,6 +2919,76 @@ static bool test_cpu_merge() {
     return ok;
 }
 
+// w2 by column for experts in RAM: CPU and GPU must write the same bytes, turning back must restore them, and both layouts must give the same result.
+static bool test_w2_cols() {
+    const int L = 768, I = 4096, EX = 40;
+    const size_t wp = (size_t)I * L / 2, ws = (size_t)I * L / 32, w = wp + ws, total = 2 * w;
+    if (!CpuMxfp4Pool::can_use_cols(L, I)) { std::printf("[SKIP] w2 by column: no AVX2\n"); return true; }
+    std::mt19937_64 rng(99);
+    std::vector<uint8_t> A(total * EX), B;
+    for (size_t i = 0; i + 8 <= A.size(); i += 8) { const uint64_t r = rng(); std::memcpy(&A[i], &r, 8); }
+    for (int e = 0; e < EX; ++e) for (int h = 0; h < 2; ++h) {
+        uint8_t* p = A.data() + e * total + h * w;
+        for (size_t i = 0; i < ws; ++i) { const uint32_t r = (uint32_t)rng(); p[wp + i] = (r & 127) == 0 ? (uint8_t)(r >> 8) % 114 : (uint8_t)(117 + (r >> 8) % 7); }
+        if (h == 0) for (int r = 0; r < I; ++r) { const uint8_t sg = rng() % 100 < 87 ? 0x88 : 0; for (int k = 0; k < L / 2; k += 4) { uint8_t& x = p[(size_t)r * L / 2 + k]; x = (uint8_t)((x & 0x77) | sg); } }
+    }
+    B = A;
+    for (int e = 0; e < EX; ++e) CpuMxfp4Pool::to_cols(&A[e * total + w], &A[e * total + w + wp], &B[e * total + w], &B[e * total + w + wp], L, I);
+    bool ok = true;
+    for (int it = 0; it < 200000 && ok; ++it) {
+        const int e = (int)(rng() % EX), r = (int)(rng() % L), c = (int)(rng() % I);
+        const uint8_t *p = &A[e * total + w], *q = &B[e * total + w];
+        ok = ((p[(size_t)r * I / 2 + c / 2] >> (4 * (c & 1))) & 15) == ((q[(size_t)c * L / 2 + r / 64 * 32 + r % 32] >> (4 * ((r % 64) / 32))) & 15) &&
+             p[wp + (size_t)r * I / 32 + c / 32] == q[wp + (size_t)(c / 32) * L + r];
+    }
+    const int N = 19;
+    uint8_t *d0, *d1, *d2;
+    cudaMalloc(&d0, N * total); cudaMalloc(&d1, N * w); cudaMalloc(&d2, N * total);
+    cudaMemcpy(d0, A.data(), N * total, cudaMemcpyHostToDevice);
+    cudaMemset(d2, 0, N * total);
+    cudaStream_t st; cudaStreamCreate(&st);
+    nc_mxfp4_w2_turn(d1, w, d0 + w, total, N, L, I, true, st);
+    nc_mxfp4_w2_turn(d2 + w, total, d1, w, N, L, I, false, st);
+    cudaStreamSynchronize(st);
+    cudaEvent_t e0, e1; cudaEventCreate(&e0); cudaEventCreate(&e1);
+    cudaEventRecord(e0, st);
+    for (int i = 0; i < 20; ++i) nc_mxfp4_w2_turn(d2 + w, total, d1, w, N, L, I, false, st);
+    cudaEventRecord(e1, st); cudaStreamSynchronize(st);
+    float ms = 0; cudaEventElapsedTime(&ms, e0, e1);
+    std::vector<uint8_t> c1(N * w), c2(N * total);
+    cudaMemcpy(c1.data(), d1, N * w, cudaMemcpyDeviceToHost); cudaMemcpy(c2.data(), d2, N * total, cudaMemcpyDeviceToHost);
+    bool gpu = true, back = true;
+    for (int e = 0; e < N; ++e) { gpu &= !std::memcmp(&c1[e * w], &B[e * total + w], w); back &= !std::memcmp(&c2[e * total + w], &A[e * total + w], w); }
+    cudaEventDestroy(e0); cudaEventDestroy(e1); cudaStreamDestroy(st); cudaFree(d0); cudaFree(d1); cudaFree(d2);
+    std::printf("[%s] w2 by column: CPU layout %s, GPU %s the CPU's bytes, turning back %s the original, %.1f us per expert on the GPU\n", ok && gpu && back ? "PASS/CHECK" : "FAIL",
+                ok ? "right" : "WRONG", gpu ? "matches" : "DIFFERS FROM", back ? "restores" : "DOES NOT RESTORE", 1e3 * ms / (20 * N));
+    ok &= gpu && back;
+    CpuMxfp4Pool pool(8);
+    std::normal_distribution<float> nd(1.f, 1.f);
+    for (auto [ex, per, T] : {std::array<int, 3>{1, 1, 1}, {3, 1, 1}, {5, 2, 2}, {7, 6, 6}, {12, 8, 64}, {40, 8, 256}}) {
+        std::vector<float> lat((size_t)T * L), o[2];
+        for (auto& v : lat) v = nd(rng);
+        for (int m = 0; m < 2; ++m) {
+            std::vector<CpuExpertGroup> g;
+            for (int e = 0; e < ex; ++e) {
+                CpuExpertGroup c; const uint8_t* p = (m ? B : A).data() + e * total;
+                c.w1_packed = p; c.w1_scale = p + wp; c.w2_packed = p + w; c.w2_scale = p + w + wp; c.count = per; c.w2_cols = m == 1;
+                for (int i = 0; i < per; ++i) { c.token_idx[i] = (e * 61 + i) % T; c.weight[i] = 0.05f + 0.01f * (float)((e + i) % 10); }
+                g.push_back(c);
+            }
+            o[m].assign((size_t)T * L, 0.f);
+            pool.run_groups(g.data(), ex, lat.data(), o[m].data(), T, L, I, 16.f);
+        }
+        double d = 0, n = 0;
+        for (size_t i = 0; i < o[0].size(); ++i) { d += ((double)o[0][i] - o[1][i]) * ((double)o[0][i] - o[1][i]); n += (double)o[0][i] * o[0][i]; }
+        const double rel = std::sqrt(d / n);
+        const bool same = n > 0 && rel < 1e-3;
+        ok &= same;
+        std::printf("[%s]   %d experts x %d of %d tokens: relative difference by row / by column %.2g\n", same ? "PASS/CHECK" : "FAIL", ex, per, T, rel);
+    }
+    return ok;
+}
+
 // GDP input convolution for long chunks: straight from the fused rows against split plus convolution, bit for bit, two chunks in a row.
 static bool test_gdp_conv_rows() {
     const int dq = 3072, dk = 9216, dv = 4608, dg = 1536, dd = 24, db = 72, F = dq + dk + dv + dg + dd + db;
@@ -3419,6 +3489,7 @@ int main() {
     if (const char* only = std::getenv("NC_TEST_ONLY"); only && !std::strcmp(only, "conv")) return test_gdp_conv_rows() ? 0 : 1;
     if (const char* only = std::getenv("NC_TEST_ONLY"); only && !std::strcmp(only, "gemm")) return test_big_gemm() ? 0 : 1;
     if (const char* only = std::getenv("NC_TEST_ONLY"); only && !std::strcmp(only, "xgroup")) return test_expert_groups() ? 0 : 1;
+    if (const char* only = std::getenv("NC_TEST_ONLY"); only && !std::strcmp(only, "cols")) return test_w2_cols() ? 0 : 1;
     if (const char* only = std::getenv("NC_TEST_ONLY"); only && !std::strcmp(only, "cpu")) return test_cpu_merge() ? 0 : 1;
     if (const char* only = std::getenv("NC_TEST_ONLY"); only && !std::strcmp(only, "wy")) return (test_gdp_wy_large(0, 8192, true) & test_gdp_wy_large(1, 8192, true) & test_gdp_wy_large(1, 8192, false) & test_gdp_wy_large(1, 4097, true) & test_gdp_wy_large(1, 555, false)) ? 0 : 1;
     std::setvbuf(stdout, nullptr, _IONBF, 0);
@@ -3434,6 +3505,7 @@ int main() {
     ok &= test_big_gemm();
     ok &= test_expert_groups();
     ok &= test_cpu_merge();
+    ok &= test_w2_cols();
     ok &= test_gdp_wy_large(0, 8192, true) & test_gdp_wy_large(1, 8192, true) & test_gdp_wy_large(1, 8192, false) & test_gdp_wy_large(1, 4097, true) & test_gdp_wy_large(1, 555, false);
 #if defined(STRATA_USE_HIP)
     ok &= test_expert_decode_bench();

@@ -444,6 +444,45 @@ inline __m256 bf16_round8(__m256 x) noexcept {
     const __m256i r = _mm256_add_epi32(_mm256_add_epi32(u, _mm256_set1_epi32(0x7FFF)), _mm256_and_si256(_mm256_srli_epi32(u, 16), _mm256_set1_epi32(1)));
     return _mm256_castsi256_ps(_mm256_and_si256(r, _mm256_set1_epi32(static_cast<int>(0xFFFF0000u))));
 }
+
+inline void relu2_tanh(float* y, int n, float clamp) noexcept {  // n a multiple of 8
+    const __m256 vc = _mm256_set1_ps(clamp), vi = _mm256_set1_ps(1.0f / clamp), zero = _mm256_setzero_ps();
+    for (int i = 0; i < n; i += 8) {
+        const __m256 v = _mm256_max_ps(_mm256_loadu_ps(y + i), zero);
+        const __m256 c = bf16_round8(_mm256_mul_ps(vc, tanh_pos(_mm256_mul_ps(v, vi))));
+        _mm256_storeu_ps(y + i, bf16_round8(_mm256_mul_ps(c, c)));
+    }
+}
+
+// sums += NP pairs of columns times their values, H rows
+template <int NP>
+inline void cols_pairs(const uint8_t* const* col, const int32_t* vv, int H, int32_t* sums) noexcept {
+    const __m256i lut = _mm256_broadcastsi128_si256(_mm_setr_epi8(0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12));
+    const __m256i lo4 = _mm256_set1_epi8(0x0F);
+    __m256i v[NP];
+    for (int k = 0; k < NP; ++k) v[k] = _mm256_set1_epi32(vv[k]);
+    for (int r = 0; r < H; r += 64) {
+        __m256i a[NP], b[NP];
+        for (int k = 0; k < NP; ++k) {
+            a[k] = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(col[2 * k] + (r >> 1)));
+            b[k] = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(col[2 * k + 1] + (r >> 1)));
+        }
+        for (int h = 0; h < 2; ++h) {
+            __m256i* d = reinterpret_cast<__m256i*>(sums + r + h * 32);
+            __m256i s0 = _mm256_load_si256(d), s1 = _mm256_load_si256(d + 1), s2 = _mm256_load_si256(d + 2), s3 = _mm256_load_si256(d + 3);
+            for (int k = 0; k < NP; ++k) {
+                const __m256i x = _mm256_shuffle_epi8(lut, _mm256_and_si256(h ? _mm256_srli_epi16(a[k], 4) : a[k], lo4));
+                const __m256i y = _mm256_shuffle_epi8(lut, _mm256_and_si256(h ? _mm256_srli_epi16(b[k], 4) : b[k], lo4));
+                const __m256i l = _mm256_unpacklo_epi8(x, y), u = _mm256_unpackhi_epi8(x, y);  // rows 0-7 | 16-23 and 8-15 | 24-31
+                s0 = _mm256_add_epi32(s0, _mm256_madd_epi16(_mm256_cvtepi8_epi16(_mm256_castsi256_si128(l)), v[k]));
+                s1 = _mm256_add_epi32(s1, _mm256_madd_epi16(_mm256_cvtepi8_epi16(_mm256_castsi256_si128(u)), v[k]));
+                s2 = _mm256_add_epi32(s2, _mm256_madd_epi16(_mm256_cvtepi8_epi16(_mm256_extracti128_si256(l, 1)), v[k]));
+                s3 = _mm256_add_epi32(s3, _mm256_madd_epi16(_mm256_cvtepi8_epi16(_mm256_extracti128_si256(u, 1)), v[k]));
+            }
+            _mm256_store_si256(d, s0); _mm256_store_si256(d + 1, s1); _mm256_store_si256(d + 2, s2); _mm256_store_si256(d + 3, s3);
+        }
+    }
+}
 }  // namespace
 #endif
 
@@ -451,7 +490,7 @@ inline __m256 bf16_round8(__m256 x) noexcept {
 // stats, when given, gains {middle values, zero values, blocks of 32, all-zero blocks}.
 void nc_mxfp4_expert_avx2_impl(const uint8_t* w1p, const uint8_t* w1s, const uint8_t* w2p, const uint8_t* w2s,
                                const int16_t* const* x, const float* x_scale, int M, int H, int I, float clamp,
-                               float* inter, int16_t* inter_q, float* out, uint64_t* stats) noexcept {
+                               float* inter, int16_t* inter_q, float* out, uint64_t* stats, bool w2_cols) noexcept {
 #if defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER))
     Rows4 q;
     const size_t p1 = static_cast<size_t>(H >> 1), s1 = static_cast<size_t>(H >> 5), p2 = static_cast<size_t>(I >> 1), s2 = static_cast<size_t>(I >> 5);
@@ -464,15 +503,18 @@ void nc_mxfp4_expert_avx2_impl(const uint8_t* w1p, const uint8_t* w1s, const uin
             for (int t = 0; t < nt; ++t) _mm_storeu_ps(inter + static_cast<size_t>(m + t) * I + r, _mm_mul_ps(_mm_loadu_ps(o + t * 4), _mm_set1_ps(x_scale[m + t])));
         }
     }
+    if (w2_cols) {
+        std::memset(out, 0, static_cast<size_t>(M) * H * sizeof(float));
+        for (int m = 0; m < M; ++m) relu2_tanh(inter + static_cast<size_t>(m) * I, I, clamp);
+        for (int c = 0; c < I; c += 128)
+            for (int m = 0; m < M; ++m)
+                nc_mxfp4_cols_avx2_impl(w2p, w2s, inter + static_cast<size_t>(m) * I + c, c, 128, H, 1.0f, out + static_cast<size_t>(m) * H);
+        return;
+    }
     float is[32];
-    const __m256 vc = _mm256_set1_ps(clamp), vi = _mm256_set1_ps(1.0f / clamp), zero = _mm256_setzero_ps();
     for (int m = 0; m < M; ++m) {
         float* y = inter + static_cast<size_t>(m) * I;
-        for (int i = 0; i < I; i += 8) {
-            const __m256 v = _mm256_max_ps(_mm256_loadu_ps(y + i), zero);
-            const __m256 c = bf16_round8(_mm256_mul_ps(vc, tanh_pos(_mm256_mul_ps(v, vi))));
-            _mm256_storeu_ps(y + i, bf16_round8(_mm256_mul_ps(c, c)));
-        }
+        relu2_tanh(y, I, clamp);
         nc_mxfp4_quant_i16_avx2_impl(y, inter_q + static_cast<size_t>(m) * I, &is[m], I);
         if (stats) {
             stats[0] += static_cast<uint64_t>(I);
@@ -498,7 +540,108 @@ void nc_mxfp4_expert_avx2_impl(const uint8_t* w1p, const uint8_t* w1s, const uin
         for (int m = 0; m < M; ++m) _mm_storeu_ps(out + static_cast<size_t>(m) * H + r, _mm_mul_ps(_mm_loadu_ps(acc + m * 4), _mm_set1_ps(is[m])));
     }
 #else
-    (void)w1p; (void)w1s; (void)w2p; (void)w2s; (void)x; (void)x_scale; (void)M; (void)H; (void)I; (void)clamp; (void)inter; (void)inter_q; (void)out; (void)stats;
+    (void)w1p; (void)w1s; (void)w2p; (void)w2s; (void)x; (void)x_scale; (void)M; (void)H; (void)I; (void)clamp; (void)inter; (void)inter_q; (void)out; (void)stats; (void)w2_cols;
+#endif
+}
+
+// ---- w2 stored by column, so the columns of zero middle values (about 87% of them) are never read ----
+// Column c takes H / 2 bytes; every 32 bytes hold 64 rows (first 32 in the low nibbles). Scales: [block of 32 columns][row]. Same total size.
+void nc_mxfp4_to_cols_avx2_impl(const uint8_t* p, const uint8_t* s, uint8_t* cp, uint8_t* cs, int H, int I) noexcept {
+#if defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER))
+    const size_t ps = static_cast<size_t>(I >> 1), ss = static_cast<size_t>(I >> 5), col = static_cast<size_t>(H >> 1);
+    for (int r = 0; r < H; ++r) for (size_t b = 0; b < ss; ++b) cs[b * H + r] = s[r * ss + b];
+    const __m256i lo4 = _mm256_set1_epi8(0x0F), hi4 = _mm256_set1_epi8(static_cast<char>(0xF0));
+    for (int r0 = 0; r0 < H; r0 += 64)
+        for (size_t b = 0; b < ss; ++b) {
+            __m128i t[4][16];
+            for (int q = 0; q < 4; ++q) {
+                __m128i x[16], y[16];
+                for (int k = 0; k < 16; ++k) x[k] = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + (r0 + q * 16 + k) * ps + b * 16));
+                for (int pass = 0; pass < 4; ++pass) {  // 16 x 16 byte transpose
+                    for (int k = 0; k < 8; ++k) { y[2 * k] = _mm_unpacklo_epi8(x[k], x[k + 8]); y[2 * k + 1] = _mm_unpackhi_epi8(x[k], x[k + 8]); }
+                    std::memcpy(x, y, sizeof x);
+                }
+                std::memcpy(t[q], x, sizeof x);
+            }
+            for (int c = 0; c < 16; ++c) {
+                const __m256i l = _mm256_set_m128i(t[1][c], t[0][c]), h = _mm256_set_m128i(t[3][c], t[2][c]);
+                uint8_t* d = cp + (b * 32 + 2 * c) * col + (r0 >> 1);
+                _mm256_storeu_si256(reinterpret_cast<__m256i*>(d), _mm256_or_si256(_mm256_and_si256(l, lo4), _mm256_slli_epi16(_mm256_and_si256(h, lo4), 4)));
+                _mm256_storeu_si256(reinterpret_cast<__m256i*>(d + col), _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(l, 4), lo4), _mm256_and_si256(h, hi4)));
+            }
+        }
+#else
+    (void)p; (void)s; (void)cp; (void)cs; (void)H; (void)I;
+#endif
+}
+
+// acc[r] += wt * (sum over columns c of w2[r][c] * v[c - c0]). v >= 0, c0 and nc multiples of 32, nc <= 128, H a multiple of 64 up to 1024.
+void nc_mxfp4_cols_avx2_impl(const uint8_t* cp, const uint8_t* cs, const float* v, int c0, int nc, int H, float wt, float* acc) noexcept {
+#if defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER))
+    __m256 mx = _mm256_setzero_ps();
+    for (int i = 0; i < nc; i += 8) mx = _mm256_max_ps(mx, _mm256_loadu_ps(v + i));
+    alignas(32) float mf[8];
+    _mm256_store_ps(mf, mx);
+    float m = 0.0f;
+    for (float f : mf) m = f > m ? f : m;
+    if (!(m > 0.0f)) return;
+    const __m256 inv = _mm256_set1_ps(32767.0f / m), k = _mm256_set1_ps(m / 32767.0f * wt);
+    const size_t col = static_cast<size_t>(H >> 1);
+    alignas(32) int32_t q[128];
+    const uint8_t* at[128 + 8];
+    int32_t val[128 + 8];
+    int end[4], n = 0;  // columns in use, block by block
+    for (int b = 0; b < (nc >> 5); ++b) {
+        uint32_t nz = 0;
+        for (int i = 0; i < 4; ++i) {
+            const __m256i x = _mm256_cvtps_epi32(_mm256_mul_ps(_mm256_loadu_ps(v + b * 32 + i * 8), inv));
+            _mm256_store_si256(reinterpret_cast<__m256i*>(q + b * 32 + i * 8), x);
+            nz |= static_cast<uint32_t>(_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpgt_epi32(x, _mm256_setzero_si256())))) << (i * 8);
+        }
+        for (; nz; nz &= nz - 1) {
+            const int j = b * 32 + static_cast<int>(__builtin_ctz(nz));
+            at[n] = cp + static_cast<size_t>(c0 + j) * col;
+            val[n++] = q[j];
+        }
+        end[b] = n;
+    }
+    auto ahead = [&](int i0, int i1) {
+        for (int i = i0; i < (i1 < n ? i1 : n); ++i)
+            for (size_t o = 0; o < col + 63; o += 64) _mm_prefetch(reinterpret_cast<const char*>(at[i] + (o < col ? o : col - 1)), _MM_HINT_T0);
+    };
+    ahead(0, 4);
+    alignas(32) int32_t sums[1024];
+    for (int b = 0, i = 0; b < (nc >> 5); ++b) {
+        if (i == end[b]) continue;
+        const uint8_t* e = cs + static_cast<size_t>((c0 >> 5) + b) * H;
+        for (int o = 0; o < H; o += 64) _mm_prefetch(reinterpret_cast<const char*>(e + o), _MM_HINT_T0);
+        std::memset(sums, 0, static_cast<size_t>(H) * 4);
+        while (i < end[b]) {
+            const int left = end[b] - i, np = left > 2 ? 2 : 1, take = left < np * 2 ? left : np * 2;
+            const uint8_t* c[4];
+            int32_t vv[2];
+            for (int j = 0; j < np * 2; ++j) c[j] = at[i + (j < take ? j : 0)];
+            for (int j = 0; j < np; ++j) vv[j] = static_cast<int32_t>(static_cast<uint32_t>(val[i + 2 * j]) | (2 * j + 1 < take ? static_cast<uint32_t>(val[i + 2 * j + 1]) << 16 : 0u));
+            ahead(i + 4, i + 4 + take);
+            if (np == 2) cols_pairs<2>(c, vv, H, sums); else cols_pairs<1>(c, vv, H, sums);
+            i += take;
+        }
+        for (int r = 0; r < H; r += 8) {  // scales are powers of two: exponent bits, halved because the weights are doubled
+            const __m256i x = _mm256_cvtepu8_epi32(_mm_subs_epu8(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(e + r)), _mm_set1_epi8(1)));
+            const __m256 sc = _mm256_mul_ps(_mm256_castsi256_ps(_mm256_slli_epi32(x, 23)), k);
+            _mm256_storeu_ps(acc + r, _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_load_si256(reinterpret_cast<const __m256i*>(sums + r))), sc, _mm256_loadu_ps(acc + r)));
+        }
+    }
+#else
+    (void)cp; (void)cs; (void)v; (void)c0; (void)nc; (void)H; (void)wt; (void)acc;
+#endif
+}
+
+void nc_relu2_tanh_avx2_impl(float* y, int n, float clamp) noexcept {
+#if defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER))
+    relu2_tanh(y, n, clamp);
+#else
+    (void)y; (void)n; (void)clamp;
 #endif
 }
 

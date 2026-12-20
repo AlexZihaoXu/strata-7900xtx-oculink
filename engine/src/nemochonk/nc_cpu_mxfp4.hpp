@@ -42,6 +42,7 @@ struct CpuExpertGroup {
     int count = 0;                       // 1..8 tokens hitting this expert
     int token_idx[8] = {};
     float weight[8]  = {};
+    bool w2_cols = false;                // MXFP4 w2 stored by column (CpuMxfp4Pool::to_cols); the same for every group of a run
 };
 
 // Backwards-compatible single-token task helper (used by unit tests)
@@ -95,6 +96,9 @@ public:
     CpuMxfp4Pool& operator=(const CpuMxfp4Pool&) = delete;
 
     int num_threads() const { return num_threads_; }
+    // w2 by column needs the AVX2 16-bit path and these shapes; then to_cols turns one expert's w2 around (same size)
+    static bool can_use_cols(int latent_dim, int inter_dim);
+    static void to_cols(const uint8_t* w2_packed, const uint8_t* w2_scale, uint8_t* cols, uint8_t* col_scale, int latent_dim, int inter_dim);
     double last_run_us() const { return last_run_us_; }  // duration of the last finished run_groups
 
     // Fast grouped execution (1..8 tokens per expert read): supports MXFP4 + K-quants + S4_K + S3_K + S2_K!
@@ -201,7 +205,10 @@ void nc_mxfp4_rows_i16_avx2_impl(const uint8_t* packed, size_t pstride, const ui
                                  const int16_t* const* x, const float* x_scale, int cnt, int K, float* out) noexcept;
 void nc_mxfp4_expert_avx2_impl(const uint8_t* w1p, const uint8_t* w1s, const uint8_t* w2p, const uint8_t* w2s,
                                const int16_t* const* x, const float* x_scale, int M, int H, int I, float clamp,
-                               float* inter, int16_t* inter_q, float* out, uint64_t* stats) noexcept;
+                               float* inter, int16_t* inter_q, float* out, uint64_t* stats, bool w2_cols) noexcept;
+void nc_mxfp4_to_cols_avx2_impl(const uint8_t* p, const uint8_t* s, uint8_t* cp, uint8_t* cs, int H, int I) noexcept;
+void nc_mxfp4_cols_avx2_impl(const uint8_t* cp, const uint8_t* cs, const float* v, int c0, int nc, int H, float wt, float* acc) noexcept;
+void nc_relu2_tanh_avx2_impl(float* y, int n, float clamp) noexcept;
 void nc_quant_f32_to_q8_1_avx2_impl(const float* x, NcCpuActQ8_1* out, int K) noexcept;
 void nc_q4k_row_multi_tok_avx2_impl(const uint8_t* row, const NcCpuActQ8_1* const* act_ptrs,
                                     int cnt, int K, float* out_m) noexcept;

@@ -313,6 +313,7 @@ struct MoeLayerWeights {
     // Variable-size contiguous host RAM arena holding experts (MXFP4, K-quant, or S4_K/S3_K/S2_K)
     std::unique_ptr<uint8_t[], NcHostFree> host_arena;
     size_t host_arena_bytes = 0;
+    bool w2_cols = false;       // experts in RAM keep w2 by column (the CPU skips zero columns); in VRAM always by row
     bool arena_pinned = false;  // registered with the driver: the GPU copies straight from it
     std::string ckpt_prefix;
     std::vector<HostExpertSlice> slices; // size 512
@@ -491,6 +492,7 @@ struct GpuCtx {
     size_t          cold_min_tok = 1;   // experts with fewer tokens in the chunk stay on the CPU
     uint8_t*        h_cold_stage[COLD_STAGE_BUFS] = {};
     uint8_t*        d_cold_stage[COLD_STAGE_BUFS] = {};
+    uint8_t*        d_w2_rows = nullptr;        // w2 of one batch of copied experts, back in row order
     GpuExpertGroup* h_cold_groups[COLD_STAGE_BUFS] = {};
     GpuExpertGroup* d_cold_groups[COLD_STAGE_BUFS] = {};
     int32_t*        h_cold_tok[COLD_STAGE_BUFS] = {};
@@ -653,6 +655,7 @@ struct GpuCtx {
             d_cold_tok[i] = nullptr; d_cold_wt[i] = nullptr;
         }
         cold_stage_slots = 0;
+        d_w2_rows = nullptr;
         for (void* p : allocs) cudaFree(p);
         allocs.clear();
         elastic_exp_vmm.release();
@@ -2938,7 +2941,7 @@ struct NcEngine::Impl {
                     cg.w1_packed = m.host_w1_p(e);
                     cg.w1_scale  = m.host_w1_s(e);
                     cg.w2_packed = m.host_w2_p(e);
-                    cg.w2_scale  = m.host_w2_s(e);
+                    cg.w2_scale  = m.host_w2_s(e); cg.w2_cols = m.w2_cols;
                     cg.count     = 1;
                     cg.token_idx[0] = 0;
                     cg.weight[0]    = wt;
@@ -3156,7 +3159,7 @@ struct NcEngine::Impl {
                             cg.w1_packed = m.host_w1_p(e);
                             cg.w1_scale  = m.host_w1_s(e);
                             cg.w2_packed = m.host_w2_p(e);
-                            cg.w2_scale  = m.host_w2_s(e);
+                            cg.w2_scale  = m.host_w2_s(e); cg.w2_cols = m.w2_cols;
                             cg.count     = c;
                             for (int j = 0; j < c; ++j) {
                                 cg.token_idx[j] = cb[i + j].first;
@@ -3354,6 +3357,15 @@ struct NcEngine::Impl {
         }
     }
 
+    // One expert as in the model file -> as kept in RAM
+    static bool turn_host_w2(const MoeLayerWeights& m, const NcConfig& cfg, uint8_t* expert, std::vector<uint8_t>& tmp) {
+        if (!m.w2_cols) return true;
+        uint8_t* w2 = expert + m.eb.w1_packed + m.eb.w1_scale;
+        tmp.assign(w2, w2 + m.eb.w2_packed + m.eb.w2_scale);
+        CpuMxfp4Pool::to_cols(tmp.data(), tmp.data() + m.eb.w2_packed, w2, w2 + m.eb.w2_packed, cfg.expert_latent_dim, cfg.expert_hidden_dim);
+        return true;
+    }
+
     // Needs an idle pump. The victim's bytes go to the host place the promoted expert leaves, so RAM use stays the same.
     void adapt_placement(GpuCtx& g, const NcConfig& cfg, const char* why) {
         if (!adapt_on || g.cold_stage_slots <= 0) return;
@@ -3413,8 +3425,16 @@ struct NcEngine::Impl {
             const Batch& b = batches[k];
             MoeLayerWeights& m = *b.m;
             const size_t eb = m.eb.total();
-            for (size_t i = 0; i < b.sw.size(); ++i)
-                cudaMemcpyAsync(g.h_cold_stage[2 * l] + i * eb, m.gpu_slot_base(m.expert_to_slot[(size_t)b.sw[i].second], m.eb), eb, cudaMemcpyDeviceToHost, g.stream);
+            const size_t w1b = m.eb.w1_packed + m.eb.w1_scale, w2b = m.eb.w2_packed + m.eb.w2_scale;
+            const int L = cfg.expert_latent_dim, I = cfg.expert_hidden_dim;
+            for (size_t i = 0; i < b.sw.size(); ++i) {
+                const uint8_t* slot = m.gpu_slot_base(m.expert_to_slot[(size_t)b.sw[i].second], m.eb);
+                if (!m.w2_cols) { cudaMemcpyAsync(g.h_cold_stage[2 * l] + i * eb, slot, eb, cudaMemcpyDeviceToHost, g.stream); continue; }
+                uint8_t* turned = g.d_cold_stage[2 * l] + i * eb + w1b;
+                nc_mxfp4_w2_turn(turned, 0, slot + w1b, 0, 1, L, I, true, g.stream);
+                cudaMemcpyAsync(g.h_cold_stage[2 * l] + i * eb, slot, w1b, cudaMemcpyDeviceToHost, g.stream);
+                cudaMemcpyAsync(g.h_cold_stage[2 * l] + i * eb + w1b, turned, w2b, cudaMemcpyDeviceToHost, g.stream);
+            }
             if (m.arena_pinned) {
                 for (size_t i = 0; i < b.sw.size(); ++i)
                     cudaMemcpyAsync(g.d_cold_stage[in] + i * eb, m.host_w1_p(b.sw[i].first), eb, cudaMemcpyHostToDevice, g.copy_stream);
@@ -3426,8 +3446,12 @@ struct NcEngine::Impl {
             }
             cudaEventRecord(g.ev_cold_copy[in], g.copy_stream);
             cudaStreamWaitEvent(g.stream, g.ev_cold_copy[in], 0);
-            for (size_t i = 0; i < b.sw.size(); ++i)
-                cudaMemcpyAsync(m.gpu_slot_base(m.expert_to_slot[(size_t)b.sw[i].second], m.eb), g.d_cold_stage[in] + i * eb, eb, cudaMemcpyDeviceToDevice, g.stream);
+            for (size_t i = 0; i < b.sw.size(); ++i) {
+                uint8_t* slot = m.gpu_slot_base(m.expert_to_slot[(size_t)b.sw[i].second], m.eb);
+                const uint8_t* from = g.d_cold_stage[in] + i * eb;
+                cudaMemcpyAsync(slot, from, m.w2_cols ? w1b : eb, cudaMemcpyDeviceToDevice, g.stream);
+                if (m.w2_cols) nc_mxfp4_w2_turn(slot + w1b, 0, from + w1b, 0, 1, L, I, false, g.stream);
+            }
             cudaEventRecord(g.ev_cold_compute[in], g.stream);
             busy[l] = &b;
         }
@@ -3438,7 +3462,7 @@ struct NcEngine::Impl {
             int ok = 0, bad = 0;
             for (const Batch& b : batches) {
                 const MoeLayerWeights& m = *b.m;
-                std::vector<uint8_t> ref(m.eb.total()), got(m.eb.total());
+                std::vector<uint8_t> ref(m.eb.total()), got(m.eb.total()), tmp;
                 for (auto& p : b.sw) for (int e : {p.first, p.second}) {
                     std::string lerr;
                     const int slot = m.expert_to_slot[(size_t)e];
@@ -3446,7 +3470,7 @@ struct NcEngine::Impl {
                     if (slot >= 0) cudaMemcpy(got.data(), m.gpu_slot_base(slot, m.eb), m.eb.total(), cudaMemcpyDeviceToHost);
                     else std::memcpy(got.data(), m.host_w1_p(e), m.eb.total());
                     const bool good = (slot >= 0) == want_gpu && (slot < 0 || m.slot_to_expert[(size_t)slot] == e) &&
-                                      gguf_read_one_expert(m, e, cfg, ref.data(), lerr) && ref == got;
+                                      gguf_read_one_expert(m, e, cfg, ref.data(), lerr) && (slot >= 0 || turn_host_w2(m, cfg, ref.data(), tmp)) && ref == got;
                     good ? ++ok : ++bad;
                 }
             }
@@ -3546,6 +3570,7 @@ struct NcEngine::Impl {
                     cudaEventSynchronize(g.ev_cold_compute[buf]);
                 }
 
+                const size_t w2_bytes = m.eb.w2_packed + m.eb.w2_scale;
                 int c_grps = 0, c_toks = 0;
                 uint8_t* h_stage_base = g.h_cold_stage[buf];
                 std::vector<std::array<size_t, 3>> copies;  // direct: contiguous arena runs; staged: memcpy jobs
@@ -3568,8 +3593,8 @@ struct NcEngine::Impl {
                         GpuExpertGroup grp;
                         grp.w1_packed  = dw1_p;
                         grp.w1_scale   = dw1_s;
-                        grp.w2_packed  = dw2_p;
-                        grp.w2_scale   = dw2_s;
+                        grp.w2_packed  = m.w2_cols ? g.d_w2_rows + (size_t)si * w2_bytes : dw2_p;
+                        grp.w2_scale   = m.w2_cols ? g.d_w2_rows + (size_t)si * w2_bytes + m.eb.w2_packed : dw2_s;
                         grp.tok_offset = c_toks;
                         grp.count      = c;
                         g.h_cold_groups[buf][c_grps++] = grp;
@@ -3598,6 +3623,7 @@ struct NcEngine::Impl {
 
                 cudaStreamWaitEvent(g.stream, g.ev_cold_copy[buf], 0);
                 g_prof.mark("idle: expert copy", g.stream);
+                if (m.w2_cols) nc_mxfp4_w2_turn(g.d_w2_rows, w2_bytes, d_stage_base + m.eb.w1_packed + m.eb.w1_scale, m.eb.total(), n_exp, L, I, false, g.stream);
                 if (m.is_kquant) {
                     const __nv_bfloat16* kq_lat_in = (base == 0 && plan.n_gpu_tasks == 0) ? g.d_latent_in : nullptr;
                     nc_kquant_experts_gpu_grouped(
@@ -4686,6 +4712,7 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
             const int cslots = std::clamp((int)(((size_t)nc_env_int("STRATA_COLD_STAGE_MB", 64) << 20) / impl_->max_eb_total), 4, 128);
             const size_t max_tk = (size_t)Tmax * (size_t)cfg_.num_experts_per_tok;
             bool ok_cold = true;
+            const bool want_w2_cols = opts.gpu_ids.size() == 1 && nc_env_int("STRATA_W2_COLS", 1) != 0;
             for (int bi = 0; bi < GpuCtx::COLD_STAGE_BUFS && ok_cold; ++bi) {
                 if (nc_malloc_host(&g.h_cold_stage[bi], (size_t)cslots * impl_->max_eb_total) != cudaSuccess ||
                     nc_malloc_host(&g.h_cold_groups[bi], max_tk * sizeof(GpuExpertGroup)) != cudaSuccess ||
@@ -4702,6 +4729,10 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
                 NC_CUDA_CHECK(cudaEventCreateWithFlags(&g.ev_cold_copy[bi], cudaEventDisableTiming));
                 NC_CUDA_CHECK(cudaEventCreateWithFlags(&g.ev_cold_compute[bi], cudaEventDisableTiming));
                 NC_CUDA_CHECK(cudaEventRecord(g.ev_cold_compute[bi], g.stream));
+            }
+            if (ok_cold && want_w2_cols) {
+                g.d_w2_rows = g.dev_alloc<uint8_t>((size_t)cslots * impl_->max_eb_total / 2, err);
+                if (!g.d_w2_rows) err.clear();
             }
             if (ok_cold) {
                 g.cold_stage_slots = cslots;
@@ -4985,6 +5016,31 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
                              g.dev_id, cached_cnt, (double)cached_bytes / (1024.0 * 1024.0 * 1024.0));
             }
         }
+    }
+
+    // Experts in RAM: w2 by column, so the CPU never reads the columns of zero middle values. STRATA_W2_COLS=0 keeps rows.
+    if (n_gpus == 1 && opts.peer_device < 0 && opts.promote_thresh <= 0 && !opts.elastic && nc_env_int("STRATA_W2_COLS", 1) &&
+        (impl_->gpus[0].cold_stage_slots <= 0 || impl_->gpus[0].d_w2_rows) && CpuMxfp4Pool::can_use_cols(cfg_.expert_latent_dim, cfg_.expert_hidden_dim)) {
+        const auto t0 = std::chrono::steady_clock::now();
+        const size_t cells = (size_t)cfg_.expert_latent_dim * cfg_.expert_hidden_dim;
+        std::vector<std::pair<MoeLayerWeights*, int>> todo;
+        for (auto& bw : impl_->blocks) {
+            MoeLayerWeights& m = bw.moe;
+            if (bw.spec.ffn != FfnKind::MOE || !m.host_arena || m.is_kquant || m.eb.w2_packed != cells / 2 || m.eb.w2_scale != cells / 32) continue;
+            if (!std::all_of(m.slices.begin(), m.slices.end(), [](const HostExpertSlice& s) { return s.fmt == ExpertFmt::MXFP4; })) continue;
+            m.w2_cols = true;
+            for (int e = 0; e < (int)m.slices.size(); ++e)
+                if (!(m.pinned_mxfp4_no_host && m.expert_to_slot[(size_t)e] >= 0)) todo.push_back({&m, e});
+        }
+        std::atomic<size_t> next{0};
+        std::vector<std::thread> th;
+        for (int t = 0; t < std::min(8, nc_usable_cpu_count()); ++t) th.emplace_back([&] {
+            std::vector<uint8_t> tmp;
+            for (size_t i; (i = next.fetch_add(1)) < todo.size();) Impl::turn_host_w2(*todo[i].first, cfg_, const_cast<uint8_t*>(todo[i].first->host_w1_p(todo[i].second)), tmp);
+        });
+        for (auto& x : th) x.join();
+        std::fprintf(stderr, "[nc]   %zu experts in RAM turned to column order in %.1f s: the CPU skips zero middle values\n", todo.size(),
+                     std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
     }
 
     if (!impl_->gpus.empty() && impl_->gpus[0].cold_stage_slots > 0) {

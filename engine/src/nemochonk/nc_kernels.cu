@@ -645,6 +645,52 @@ __global__ void k_copy_u32(uint32_t* __restrict__ dst, const uint32_t* __restric
     if (i < n) dst[i] = src[i];
 }
 
+// MXFP4 w2 (H rows, I columns) between row order and the CPU's column order (CpuMxfp4Pool::to_cols). One thread moves 8 rows x 32 columns.
+// Each of the n experts is H * I / 2 bytes of weights, then H * I / 32 scales.
+template <bool TO_COLS>
+__global__ void k_w2_turn(uint8_t* __restrict__ dst, size_t dst_stride, const uint8_t* __restrict__ src, size_t src_stride, int n, int H, int I) {
+    const int id = blockIdx.x * blockDim.x + threadIdx.x;
+    const int nb = I >> 5, nw = H >> 3;  // blocks of 32 columns, 32-bit words per column
+    const int e = id / (nb * nw), at = id % (nb * nw);
+    if (e >= n) return;
+    const int b = at / nw, w = at % nw, r = (w >> 3) * 64 + (w & 7) * 4, rw = I >> 3;
+    const uint8_t* s = src + (size_t)e * src_stride;
+    uint8_t* d = dst + (size_t)e * dst_stride;
+    const size_t wp = (size_t)H * I / 2;
+    const uint32_t* sw = reinterpret_cast<const uint32_t*>(s);
+    uint32_t* dw = reinterpret_cast<uint32_t*>(d);
+    for (int q = 0; q < 4; ++q) {
+        uint32_t x[8];
+        if (TO_COLS) {
+            for (int k = 0; k < 8; ++k) x[k] = sw[(size_t)(r + (k & 3) + (k >> 2) * 32) * rw + b * 4 + q];
+            for (int i = 0; i < 8; ++i) {
+                uint32_t o = 0;
+                for (int k = 0; k < 4; ++k) o |= ((x[k] >> (4 * i)) & 15u) << (8 * k) | ((x[k + 4] >> (4 * i)) & 15u) << (8 * k + 4);
+                dw[(size_t)(b * 32 + q * 8 + i) * nw + w] = o;
+            }
+        } else {
+            for (int i = 0; i < 8; ++i) x[i] = sw[(size_t)(b * 32 + q * 8 + i) * nw + w];
+            for (int k = 0; k < 8; ++k) {
+                uint32_t o = 0;
+                const int sh = 8 * (k & 3) + 4 * (k >> 2);
+                for (int i = 0; i < 8; ++i) o |= ((x[i] >> sh) & 15u) << (4 * i);
+                dw[(size_t)(r + (k & 3) + (k >> 2) * 32) * rw + b * 4 + q] = o;
+            }
+        }
+    }
+    for (int k = 0; k < 8; ++k) {
+        const int row = r + (k & 3) + (k >> 2) * 32;
+        const size_t by_row = wp + (size_t)row * nb + b, by_col = wp + (size_t)b * H + row;
+        if (TO_COLS) d[by_col] = s[by_row]; else d[by_row] = s[by_col];
+    }
+}
+
+void nc_mxfp4_w2_turn(uint8_t* dst, size_t dst_stride, const uint8_t* src, size_t src_stride, int n, int H, int I, bool to_cols, cudaStream_t stream) {
+    const int blocks = (n * (I >> 5) * (H >> 3) + 255) / 256;
+    if (to_cols) k_w2_turn<true><<<blocks, 256, 0, stream>>>(dst, dst_stride, src, src_stride, n, H, I);
+    else k_w2_turn<false><<<blocks, 256, 0, stream>>>(dst, dst_stride, src, src_stride, n, H, I);
+}
+
 // Small uploads read by the shader, so they do not queue behind bulk copies on the copy engine. bytes % 4 == 0.
 void nc_upload_from_host(void* dst, const void* h_src, size_t bytes, cudaStream_t stream) {
     const int64_t n = (int64_t)(bytes / 4);

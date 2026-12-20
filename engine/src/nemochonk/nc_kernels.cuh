@@ -71,6 +71,7 @@ void nc_add_bf16(const __nv_bfloat16* a, const __nv_bfloat16* b,
                  __nv_bfloat16* out, int64_t n, cudaStream_t stream);
 
 void nc_upload_from_host(void* dst, const void* h_src, size_t bytes, cudaStream_t stream);
+void nc_mxfp4_w2_turn(uint8_t* dst, size_t dst_stride, const uint8_t* src, size_t src_stride, int n, int H, int I, bool to_cols, cudaStream_t stream);
 void nc_add_f32_from_host(float* dst, const float* h_src, int64_t n, cudaStream_t stream);
 void nc_add_f32(float* dst, const float* src, int64_t n, cudaStream_t stream);
 
