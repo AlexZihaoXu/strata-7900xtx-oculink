@@ -1,5 +1,5 @@
-// nc_requant.hpp - make Q6_K / Q5_K rows from Q8_0 rows while loading (always-used layers only, off by default).
-// STRATA_LAYER_BITS="all:6" or a list per group, for example "gdpin:6,shared:5,out:8"; later entries win.
+// nc_requant.hpp - make Q6_K / Q5_K rows from Q8_0 rows while loading (always-used layers only).
+// Default since round 55: all:6. STRATA_LAYER_BITS="all:8" keeps every Q8_0 layer, or a list per group, for example "gdpin:6,shared:5,out:8"; later entries win.
 // Groups: gdpin (GDP input), gdpout (GDP output), shared (shared experts), dense, latent, attn (attention), out (output table).
 // The search minimises the plain squared error of every block against the Q8_0 values, with the stored (rounded) scales.
 #pragma once
@@ -185,7 +185,7 @@ struct Plan {
     uint64_t from[N_GROUPS] = {}, to[N_GROUPS] = {};
 
     bool parse(const char* s, std::string& err) {
-        if (!s || !*s) return true;
+        if (!s || !*s) s = "all:6";  // default since round 55; "all:8" keeps the Q8_0 layers as they are
         std::string t(s);
         for (size_t p = 0; p < t.size();) {
             size_t e = t.find(',', p); if (e == std::string::npos) e = t.size();
