@@ -26,6 +26,7 @@
 #include <string>
 #include <thread>
 #include <vector>
+#include <sys/stat.h>
 
 #ifndef NEMOCHONK_VERSION
 #define NEMOCHONK_VERSION "0.1.83"
@@ -148,6 +149,11 @@ void print_usage() {
         "  --image PATH           Image file to attach to --chat (requires --mmproj)\n"
         "  --lookup N             N-gram / suffix lookup min match (0 = off, 3 = recommended)\n"
         "  --lookup-max-t N       Max suffix lookup draft tokens 1..5 (default: 5)\n"
+        "  --ckpt-dir DIR|auto    Save conversations to disk and load the deepest saved prefix of any prompt\n"
+        "                         (auto = $HOME/.cache/nemochonk-ckpt; default: off). One GPU, no MTP.\n"
+        "  --ckpt-pool-gb N       Disk used by saved conversations; oldest branches go first (default: 64)\n"
+        "  --ckpt-min-free-gb N   Never leave less than this free on the disk (default: 20)\n"
+        "  --ckpt-chunk N         A save point every N tokens of a long prompt or answer (default: 2048)\n"
         "  --dump-taps DIR        Dump FP32 layer taps & top-32 logits for parity verification\n"
         "  --bench                Run official pp/tg benchmark sweep\n"
         "  --pp CSV               Prefill lengths for --bench (default: 512,2048)\n"
@@ -936,6 +942,10 @@ int main(int argc, char** argv) {
         else if (a == "--image") image_path = nx();
         else if (a == "--lookup") opts.lookup_min_match = std::atoi(nx().c_str());
         else if (a == "--lookup-max-t") opts.lookup_max_t = std::atoi(nx().c_str());
+        else if (a == "--ckpt-dir") opts.ckpt_dir = nx();
+        else if (a == "--ckpt-pool-gb") opts.ckpt_pool_gib = std::max(1.0, std::atof(nx().c_str()));
+        else if (a == "--ckpt-min-free-gb") opts.ckpt_min_free_gib = std::max(0.0, std::atof(nx().c_str()));
+        else if (a == "--ckpt-chunk") opts.ckpt_chunk = std::max(256, std::atoi(nx().c_str()));
         else if (a == "--dump-taps") opts.dump_taps_dir = nx();
         else if (a == "--pp") pp_csv = nx();
         else if (a == "--tg") bench_tg = std::atoi(nx().c_str());
@@ -949,6 +959,17 @@ int main(int argc, char** argv) {
         return 2;
     }
     if (do_info) return run_info(opts.model_dir);
+    if (opts.ckpt_dir == "auto") {   // $HOME/.cache/nemochonk-ckpt, private to this user
+        const char* home = std::getenv("HOME");
+        if (!home || !*home) { std::fprintf(stderr, "ERROR: --ckpt-dir auto needs HOME\n"); return 2; }
+        const std::string cache = std::string(home) + "/.cache";
+        if (::mkdir(cache.c_str(), 0700) != 0 && errno != EEXIST) {
+            std::fprintf(stderr, "ERROR: cannot create %s: %s\n", cache.c_str(), std::strerror(errno));
+            return 2;
+        }
+        opts.ckpt_dir = cache + "/nemochonk-ckpt";
+    }
+    if (const char* e = std::getenv("STRATA_CKPT_ANY_BUILD")) opts.ckpt_strict_build = std::atoi(e) == 0;
 
     if (num_gpus_flag > 0 && !explicit_gpu_ids) {
         opts.gpu_ids.clear();

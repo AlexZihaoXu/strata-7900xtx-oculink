@@ -772,7 +772,8 @@ inline int run_openai_http_server(NcEngine& engine,
                 << ",\"vram_experts\":" << pl.total_vram_experts
                 << ",\"total_experts\":" << pl.total_moe_experts
                 << ",\"requests_served\":" << req_counter.load()
-                << ",\"slots\":" << engine.slots() << ",\"slots_busy\":" << turns.busy_slots() << ",\"steps_shared\":" << shared << ",\"steps_single\":" << single << "}";
+                << ",\"slots\":" << engine.slots() << ",\"slots_busy\":" << turns.busy_slots() << ",\"steps_shared\":" << shared << ",\"steps_single\":" << single
+                << ",\"ckpt\":" << engine.ckpt_stats_json() << "}";
             send_json_response(cli, 200, "OK", oss.str(), cors_hdrs);
             nc_close_sock(cli);
             continue;
@@ -934,7 +935,7 @@ inline int run_openai_http_server(NcEngine& engine,
                 nc_close_sock(cli);
                 continue;
             }
-            eng.save_prefix_checkpoint();
+            eng.save_prefix_checkpoint(0);   // a message starts here
             if (!eng.forward_and_sample(prompt_ids.data() + split_pos, (int)prompt_ids.size() - split_pos,
                                         temp, top_p, min_p, top_k, rng(), &next_id, err)) {
                 send_json_response(cli, 500, "Internal Server Error", "{\"error\":{\"message\":\"" + json_escape(err) + "\",\"type\":\"server_error\"}}", cors_hdrs);
@@ -1221,7 +1222,7 @@ inline int run_openai_http_server(NcEngine& engine,
         }
 
         auto t_tg1 = std::chrono::steady_clock::now();
-        if (gen_cnt > 0 && eng.cur_pos() >= 16) eng.save_prefix_checkpoint();
+        if (gen_cnt > 0 && eng.cur_pos() >= 16) eng.save_prefix_checkpoint(3);   // end of the answer
         double tg_ms = std::chrono::duration<double, std::milli>(t_tg1 - t_tg0).count();
         const int pp_total_n = (int)prompt_ids.size();
         const int pp_n = delta_n;

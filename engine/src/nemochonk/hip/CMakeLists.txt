@@ -35,6 +35,9 @@ set(_nc_cu ${_nc_dir}/nc_kernels.cu ${_nc_dir}/nc_kquant_kernels.cu ${_nc_dir}/n
 set_source_files_properties(${_nc_cu} PROPERTIES LANGUAGE HIP)
 
 set(_nc_cpp ${_nc_dir}/nc_cpu_mxfp4.cpp ${_engine_root}/src/spec/suffix_drafter.cpp)
+if(NOT WIN32)   # --ckpt-dir (on-disk checkpoints): POSIX only for now
+  list(APPEND _nc_cpp ${_nc_dir}/nc_ckpt.cpp ${_engine_root}/src/core/conversation_file.cpp)
+endif()
 set(_nc_is_x86 OFF)
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64|x86|i686)$")
   set(_nc_is_x86 ON)

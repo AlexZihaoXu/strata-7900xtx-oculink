@@ -6,6 +6,8 @@
 #include "nc_requant.hpp"
 #define NC_MMPROJ_STB_IMPL
 #include "nc_mmproj.hpp"
+#include "nc_ckpt.hpp"
+#include "strata/core/conversation_file.hpp"
 #include "strata/spec/suffix_drafter.hpp"
 
 #if defined(__linux__)
@@ -13,6 +15,8 @@
 #endif
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <csignal>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
@@ -931,6 +935,50 @@ static int nc_next_chunk(int rest, int max_chunk) {
     return std::min((c + 1023) / 1024 * 1024, max_chunk);
 }
 
+static ckpt::Geometry nc_ckpt_geometry(const NcConfig& cfg, NcKvType kv) {
+    ckpt::Geometry g;
+    const uint32_t row = (uint32_t)nc_kv_row_bytes(cfg.head_dim, kv);
+    g.dsa_layers = cfg.num_dsa_layers;
+    g.kv_parts = {row, row, (uint32_t)cfg.dsa_head_dim * 2u};
+    g.gdp_layers = cfg.num_gdp_layers;
+    g.gdp_parts = {(uint32_t)cfg.gdp_q_dim() * 3u * 2u, (uint32_t)cfg.gdp_k_dim() * 3u * 2u, (uint32_t)cfg.gdp_v_dim() * 3u * 2u,
+                   (uint32_t)((size_t)cfg.gdp_n_v_heads * cfg.gdp_v_head_dim * cfg.gdp_qk_head_dim * sizeof(float))};
+    g.last_h_bytes = (uint32_t)cfg.dim * 2u;
+    return g;
+}
+
+// --ckpt-dir: on-disk checkpoints (nc_ckpt.hpp). A save point copies the recurrent state into a VRAM snapshot on the
+// compute stream (0.04 ms), then to a pinned host buffer on its own stream; the writer thread reads the KV rows and
+// writes the files. Restores load the deepest saved prefix of a prompt into the selected slot.
+struct NcCkptCtx {
+    ckpt::Geometry geo;
+    ckpt::Identity id;
+    ckpt::Store store;
+    std::unique_ptr<ckpt::Saver> saver;    // declared after the store: stops first
+    int dev = 0;
+    int chunk = 2048;
+    std::vector<uint8_t*> snap;            // per slot, device, Geometry::state_bytes
+    std::vector<cudaEvent_t> mark, snap_done;   // per slot
+    std::vector<uint8_t*> host;            // pinned, state_bytes each
+    std::vector<cudaEvent_t> host_ev;
+    uint8_t* stage = nullptr;              // pinned, writer thread: KV rows on their way to the file
+    size_t stage_bytes = 0;
+    cudaStream_t snap_stream = nullptr, io_stream = nullptr;
+    std::vector<int> last_save;            // per slot: position of the last save point
+    ~NcCkptCtx() {
+        saver.reset();
+        cudaSetDevice(dev);
+        if (snap_stream) cudaStreamSynchronize(snap_stream);
+        for (auto* h : host) if (h) cudaFreeHost(h);
+        if (stage) cudaFreeHost(stage);
+        for (auto e : mark) if (e) cudaEventDestroy(e);
+        for (auto e : snap_done) if (e) cudaEventDestroy(e);
+        for (auto e : host_ev) if (e) cudaEventDestroy(e);
+        if (snap_stream) cudaStreamDestroy(snap_stream);
+        if (io_stream) cudaStreamDestroy(io_stream);
+    }
+};
+
 struct NcEngine::Impl {
     ColdPump pump;
     // CPU cost model: each group of up to cpu_grp tokens reads the expert once. cpu_scale follows the measured times.
@@ -1319,6 +1367,7 @@ struct NcEngine::Impl {
     static constexpr size_t kMaxCheckpoints = 4;
     std::vector<PrefixCheckpoint> checkpoints;
     NcPrefixKvTracker prefix_kv;
+    std::unique_ptr<NcCkptCtx> ck;   // --ckpt-dir
 
     // Conversations that are not selected (--slots). The selected slot's own entry is empty.
     struct SlotState {
@@ -3922,6 +3971,7 @@ NcEngine::~NcEngine() { unload(); }
 
 void NcEngine::unload() {
     if (!impl_) return;
+    impl_->ck.reset();   // finishes queued saves while the GPU buffers still exist
     impl_->pump.shutdown();
     g_prof.report();
     for (auto& bw : impl_->blocks) {
@@ -4511,6 +4561,23 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
     for (size_t i = 1; i < impl_->parked.size(); ++i) {
         impl_->parked[i].gdp_states.resize((size_t)cfg_.num_gdp_layers);
         impl_->parked[i].dsa_caches.resize((size_t)cfg_.num_dsa_layers);
+    }
+    if (!opts.ckpt_dir.empty()) {
+        if (n_gpus != 1 || opts.load_mtp || opts.elastic || opts.peer_device >= 0 || !impl_->is_gguf) {
+            err = "--ckpt-dir needs one GPU and a GGUF model, and does not work with MTP, --elastic or --peer-device";
+            return false;
+        }
+        impl_->ck = std::make_unique<NcCkptCtx>();
+        auto& C = *impl_->ck;
+        C.geo = nc_ckpt_geometry(cfg_, opts.kv_type);
+        auto& g = impl_->gpus[0];
+        NC_CUDA_CHECK(cudaSetDevice(g.dev_id));
+        C.dev = g.dev_id;
+        for (size_t i = 0; i < impl_->parked.size(); ++i) {   // before the experts take the rest of the VRAM
+            uint8_t* p = g.dev_alloc<uint8_t>((size_t)C.geo.state_bytes(), err);
+            if (!p) return false;
+            C.snap.push_back(p);
+        }
     }
     auto alloc_parked_gdp = [&](GpuCtx& g, int idx) -> bool {
         for (size_t i = 1; i < impl_->parked.size(); ++i) {
@@ -5250,6 +5317,7 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
             return false;
         }
     }
+    if (impl_->ck && !ckpt_open(err)) return false;
     reset_state();
 
     double load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
@@ -5290,6 +5358,10 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
 }
 
 void NcEngine::reset_state() {
+    if (impl_->ck) {   // queued saves of this slot read its KV rows: they finish before the rows change
+        ckpt_wait(active_slot_);
+        impl_->ck->last_save[(size_t)active_slot_] = 0;
+    }
     cur_pos_ = 0;
     active_tokens_.clear();
     if (impl_->suffix_drafter) {
@@ -5364,7 +5436,8 @@ int NcEngine::slot_match(int i, const int* token_ids, int prompt_len, int* held)
     return b >= 0 ? cps[(size_t)b].pos : 0;
 }
 
-bool NcEngine::save_prefix_checkpoint() {
+bool NcEngine::save_prefix_checkpoint(int ckpt_kind) {
+    if (impl_->ck) ckpt_point(active_slot_, ckpt_kind);
     std::string err;
     if (cur_pos_ <= 0 || (int)active_tokens_.size() != cur_pos_) return false;
     if ((int)impl_->prefix_kv.kv_tokens.size() < cur_pos_) return false;
@@ -5454,13 +5527,26 @@ int NcEngine::reuse_prefix(const int* token_ids, int prompt_len, std::string& er
                 break;
             }
         }
-        if (match) return cur_pos_;
+        if (match) {
+            if (!impl_->ck) return cur_pos_;
+            const int r = ckpt_restore(token_ids, max_match, cur_pos_, err);   // a deeper prefix saved on disk
+            if (r >= 0) return r > 0 ? r : cur_pos_;
+        }
     }
+    if (impl_->ck) ckpt_wait(active_slot_);   // the rows past the reused prefix change: queued saves finish first
 
     // Search saved checkpoints for longest matching prefix <= max_match whose physical DSA & MTP KV is intact
     const int best_idx = impl_->prefix_kv.find_best_checkpoint_idx(
         token_ids, max_match, impl_->mtp.loaded, impl_->checkpoints);
     const Impl::PrefixCheckpoint* best = (best_idx >= 0) ? &impl_->checkpoints[(size_t)best_idx] : nullptr;
+    if (impl_->ck) {
+        const int r = ckpt_restore(token_ids, max_match, best ? best->pos : 0, err);
+        if (r > 0) return r;
+        if (r < 0) {   // the slot was reset; checkpoints up to the rows still in place stay valid
+            const int i2 = impl_->prefix_kv.find_best_checkpoint_idx(token_ids, max_match, impl_->mtp.loaded, impl_->checkpoints);
+            best = i2 >= 0 ? &impl_->checkpoints[(size_t)i2] : nullptr;
+        }
+    }
 
     if (!best) {
         reset_state();
@@ -5505,6 +5591,7 @@ int NcEngine::reuse_prefix(const int* token_ids, int prompt_len, std::string& er
     cur_pos_ = best->pos;
     if (impl_->mtp.loaded) impl_->mtp.pos = best->mtp_pos;
     active_tokens_ = best->tokens;
+    if (impl_->ck) impl_->ck->last_save[(size_t)active_slot_] = best->pos;
     if (impl_->suffix_drafter) {
         impl_->suffix_drafter->reset();
         impl_->suffix_synced_len = 0;
@@ -5513,6 +5600,279 @@ int NcEngine::reuse_prefix(const int* token_ids, int prompt_len, std::string& er
     impl_->mtp_eff_depth = opts_.mtp_depth;
     impl_->mtp_cooldown = 0;
     return best->pos;
+}
+
+// ---- --ckpt-dir
+
+bool NcEngine::ckpt_on() const { return impl_->ck && impl_->ck->saver; }
+
+bool NcEngine::ckpt_open(std::string& err) {
+    auto& C = *impl_->ck;
+    ckpt::IdentityFields f;
+    std::vector<core::SessionModelFile> files;
+    const auto& shards = impl_->gguf.shard_paths();
+    for (size_t i = 0; i < shards.size(); ++i) files.push_back({"gguf shard " + std::to_string(i + 1), shards[i], false});
+    std::string e2;
+    if (files.empty() || !core::session_model_fingerprint(files, f.model_fingerprint, e2)) {
+        err = "--ckpt-dir: cannot fingerprint the model: " + e2;
+        return false;
+    }
+#if defined(STRATA_USE_HIP)
+    f.backend = "hip";
+#else
+    f.backend = "cuda";
+#endif
+    f.kv_type = nc_kv_type_name(opts_.kv_type);
+    for (int gi = 0; gi < nc_rq::N_GROUPS; ++gi)
+        f.layer_bits += std::string(gi ? "," : "") + nc_rq::group_name(gi) + ":" + std::to_string(impl_->layer_bits.bits[gi]);
+    for (const auto& b : cfg_.blocks) f.block_pattern += b.mixer == MixerKind::GDP ? 'G' : 'D';
+    if (opts_.ckpt_strict_build) {   // another build may compute other bits: its files are not ours
+        std::ifstream exe("/proc/self/exe", std::ios::binary);
+        if (!exe) { err = "--ckpt-dir: cannot read the engine binary for its build hash"; return false; }
+        core::SessionHasher h(0x6275696c64ull);
+        std::vector<char> buf(1 << 20);
+        while (exe) {
+            exe.read(buf.data(), (std::streamsize)buf.size());
+            if (exe.gcount() > 0) h.update(buf.data(), (size_t)exe.gcount());
+        }
+        char hex[17];
+        std::snprintf(hex, sizeof hex, "%016llx", (unsigned long long)h.digest());
+        f.build = hex;
+    }
+    f.geometry = C.geo;
+    C.id = ckpt::make_identity(f);
+    ckpt::StoreOptions so;
+    so.max_bytes = (uint64_t)(opts_.ckpt_pool_gib * (double)(1ull << 30));
+    so.min_free_bytes = (uint64_t)(opts_.ckpt_min_free_gib * (double)(1ull << 30));
+    if (const int kill_at = nc_env_int("STRATA_CKPT_TEST_KILL", 0); kill_at > 0) {   // test only: crash in the middle of a save
+        so.fault = [kill_at, n = std::make_shared<std::atomic<int>>(0)](const char* step) {
+            if (std::strcmp(step, "rename") == 0 && ++*n == kill_at) {
+                std::fprintf(stderr, "[ckpt] STRATA_CKPT_TEST_KILL: killing the engine before rename %d\n", kill_at);
+                std::fflush(stderr);
+                ::raise(SIGKILL);
+            }
+            return 0;
+        };
+    }
+    if (!C.store.open(opts_.ckpt_dir, C.id, C.geo, so, err)) { err = "--ckpt-dir: " + err; return false; }
+    C.chunk = std::max(256, opts_.ckpt_chunk);
+    NC_CUDA_CHECK(cudaSetDevice(C.dev));
+    if (cudaStreamCreateWithFlags(&C.snap_stream, cudaStreamNonBlocking) != cudaSuccess ||
+        cudaStreamCreateWithFlags(&C.io_stream, cudaStreamNonBlocking) != cudaSuccess) { err = "--ckpt-dir: cannot create streams"; return false; }
+    const size_t slots = impl_->parked.size();
+    C.mark.assign(slots, nullptr);
+    C.snap_done.assign(slots, nullptr);
+    for (size_t i = 0; i < slots; ++i)
+        if (cudaEventCreateWithFlags(&C.mark[i], cudaEventDisableTiming) != cudaSuccess ||
+            cudaEventCreateWithFlags(&C.snap_done[i], cudaEventDisableTiming) != cudaSuccess) { err = "--ckpt-dir: cannot create events"; return false; }
+    const int nbuf = 2 + (int)slots;   // a save point is skipped when all are still being written
+    for (int i = 0; i < nbuf; ++i) {
+        void* p = nullptr;
+        cudaEvent_t ev = nullptr;
+        if (cudaHostAlloc(&p, (size_t)C.geo.state_bytes(), cudaHostAllocDefault) != cudaSuccess ||
+            cudaEventCreateWithFlags(&ev, cudaEventDisableTiming) != cudaSuccess) { err = "--ckpt-dir: cannot allocate pinned buffers"; return false; }
+        C.host.push_back(static_cast<uint8_t*>(p));
+        C.host_ev.push_back(ev);
+    }
+    C.stage_bytes = 8u << 20;
+    void* st = nullptr;
+    if (cudaHostAlloc(&st, C.stage_bytes, cudaHostAllocDefault) != cudaSuccess) { err = "--ckpt-dir: cannot allocate pinned buffers"; return false; }
+    C.stage = static_cast<uint8_t*>(st);
+    C.last_save.assign(slots, 0);
+    ckpt::SaverOptions sv;
+    sv.pool_bytes = so.max_bytes;
+    C.saver = std::make_unique<ckpt::Saver>(C.store, C.geo, sv, C.host);
+    if (!opts_.quiet) {
+        const auto bad = C.store.invalid_files();
+        std::fprintf(stderr, "[ckpt] on: %s | %zu saved points, %.2f GiB | pool %.0f GiB, keep %.0f GiB free, save every %d tokens\n"
+                             "[ckpt] identity %016llx: %s\n",
+                     C.store.dir().c_str(), C.store.node_count(), (double)C.store.total_bytes() / (double)(1ull << 30),
+                     opts_.ckpt_pool_gib, opts_.ckpt_min_free_gib, C.chunk, (unsigned long long)C.id.hash, C.id.text.c_str());
+        if (!bad.empty()) std::fprintf(stderr, "[ckpt] %zu files not used (damaged, other version or missing parent)\n", bad.size());
+    }
+    return true;
+}
+
+void NcEngine::ckpt_wait(int slot) {
+    if (impl_->ck && impl_->ck->saver) impl_->ck->saver->wait_slot(slot);
+}
+
+void NcEngine::ckpt_tick(int slot) {
+    auto* C = impl_->ck.get();
+    if (!C || !C->saver || slot < 0 || slot >= (int)impl_->parked.size()) return;
+    const int pos = slot == active_slot_ ? cur_pos_ : impl_->parked[(size_t)slot].cur_pos;
+    if (pos >= C->last_save[(size_t)slot] + C->chunk) ckpt_point(slot, (int)ckpt::NodeKind::chunk);
+}
+
+void NcEngine::ckpt_point(int slot, int kind) {
+    auto* C = impl_->ck.get();
+    if (!C || !C->saver || slot < 0 || slot >= (int)impl_->parked.size()) return;
+    const bool act = slot == active_slot_;
+    auto& P = impl_->parked[(size_t)slot];
+    const auto& gdp = act ? impl_->gdp_states : P.gdp_states;
+    const auto& dsa = act ? impl_->dsa_caches : P.dsa_caches;
+    const auto& kv = act ? impl_->prefix_kv : P.prefix_kv;
+    const auto& toks = act ? active_tokens_ : P.active_tokens;
+    const int pos = act ? cur_pos_ : P.cur_pos;
+    if (pos < 16 || pos == C->last_save[(size_t)slot] || (int)toks.size() != pos || (int)kv.kv_tokens.size() < pos) return;
+    for (int i = 0; i < pos; ++i)   // only text, and only rows that hold exactly these tokens
+        if (toks[(size_t)i] < 0 || kv.kv_tokens[(size_t)i] != toks[(size_t)i]) return;
+    const int b = C->saver->take_buffer();
+    if (b < 0) { C->saver->skip(); return; }
+    auto& g = impl_->gpus[0];
+    cudaSetDevice(g.dev_id);
+    uint8_t* snap = C->snap[(size_t)slot];
+    const auto& geo = C->geo;
+    // the previous copy out of this slot's snapshot is done before it is overwritten
+    bool ok = cudaStreamWaitEvent(g.stream, C->snap_done[(size_t)slot], 0) == cudaSuccess;
+    for (const auto& bw : impl_->blocks) {
+        if (bw.spec.mixer != MixerKind::GDP) continue;
+        const int li = bw.spec.gdp_idx;
+        const auto& gs = gdp[(size_t)li];
+        const void* src[4] = {gs.q_conv, gs.k_conv, gs.v_conv, gs.ssm};
+        for (int p = 0; p < 4; ++p)
+            ok &= cudaMemcpyAsync(snap + geo.state_offset(li, p), src[p], geo.gdp_parts[(size_t)p], cudaMemcpyDeviceToDevice, g.stream) == cudaSuccess;
+    }
+    ok &= cudaMemcpyAsync(snap + geo.last_h_offset(), g.d_saved_last_h, geo.last_h_bytes, cudaMemcpyDeviceToDevice, g.stream) == cudaSuccess;
+    ok &= cudaEventRecord(C->mark[(size_t)slot], g.stream) == cudaSuccess &&
+          cudaStreamWaitEvent(C->snap_stream, C->mark[(size_t)slot], 0) == cudaSuccess &&
+          cudaMemcpyAsync(C->host[(size_t)b], snap, (size_t)geo.state_bytes(), cudaMemcpyDeviceToHost, C->snap_stream) == cudaSuccess &&
+          cudaEventRecord(C->snap_done[(size_t)slot], C->snap_stream) == cudaSuccess &&
+          cudaEventRecord(C->host_ev[(size_t)b], C->snap_stream) == cudaSuccess;
+    ckpt::SaveJob j;
+    j.slot = slot;
+    j.kind = (ckpt::NodeKind)kind;
+    j.buf = b;
+    j.tokens.assign(toks.begin(), toks.begin() + pos);
+    if (!ok) {
+        j.ready = [](std::string& e) { e = "GPU copy of the state failed"; return false; };
+    } else {
+        // The rows of this slot below `pos` do not change until the job is done (ckpt_wait before any rollback).
+        j.ready = [ev = C->host_ev[(size_t)b], dev = C->dev](std::string& e) {
+            cudaSetDevice(dev);
+            if (cudaEventSynchronize(ev) == cudaSuccess) return true;
+            e = "GPU copy of the state failed";
+            return false;
+        };
+        std::vector<std::array<const uint8_t*, 3>> base;
+        for (const auto& dc : dsa)
+            base.push_back({static_cast<const uint8_t*>(dc.k_cache), static_cast<const uint8_t*>(dc.v_cache),
+                            reinterpret_cast<const uint8_t*>(dc.idx_k_cache)});
+        j.rows = [C, base = std::move(base)](int l, int p, int64_t r0, int64_t n, void* dst, std::string& e) {
+            const uint64_t row = C->geo.kv_parts[(size_t)p];
+            const uint8_t* src = base[(size_t)l][(size_t)p] + (uint64_t)r0 * row;
+            uint8_t* d = static_cast<uint8_t*>(dst);
+            cudaSetDevice(C->dev);
+            for (uint64_t left = (uint64_t)n * row; left;) {
+                const size_t take = (size_t)std::min<uint64_t>(left, C->stage_bytes);
+                if (cudaMemcpyAsync(C->stage, src, take, cudaMemcpyDeviceToHost, C->io_stream) != cudaSuccess ||
+                    cudaStreamSynchronize(C->io_stream) != cudaSuccess) { e = "GPU copy of KV rows failed"; return false; }
+                std::memcpy(d, C->stage, take);
+                src += take; d += take; left -= take;
+            }
+            return true;
+        };
+    }
+    C->last_save[(size_t)slot] = pos;
+    C->saver->submit(std::move(j));
+}
+
+int NcEngine::ckpt_restore(const int* ids, int max_match, int have, std::string& err) {
+    auto* C = impl_->ck.get();
+    if (!C || !C->saver || !ids || max_match <= 0) return 0;
+    static const int min_gain = std::max(1, nc_env_int("STRATA_CKPT_MIN_GAIN", 64));
+    const ckpt::Match m = C->store.find(reinterpret_cast<const int32_t*>(ids), max_match, max_match);
+    if (m.state_node.zero() || m.state_pos < (int64_t)have + min_gain) return 0;
+    const auto t0 = std::chrono::steady_clock::now();
+    const int S = (int)m.state_pos;
+    ckpt_wait(active_slot_);
+    auto hold = C->saver->hold();   // no save, thinning or eviction while the files are read
+    const auto& kvt = impl_->prefix_kv.kv_tokens;
+    int k = 0;   // rows already in place
+    while (k < S && k < (int)kvt.size() && kvt[(size_t)k] >= 0 && kvt[(size_t)k] == ids[k]) ++k;
+    auto& g = impl_->gpus[0];
+    cudaSetDevice(g.dev_id);
+    cudaStreamSynchronize(g.stream);
+    // From here the slot's rows from k and its state change: unknown until the load is done.
+    impl_->prefix_kv.on_trunk_write(k, nullptr, S - k, impl_->checkpoints);
+    cur_pos_ = 0;
+    active_tokens_.clear();
+    const auto& geo = C->geo;
+    uint64_t bytes = 0;
+    ckpt::RowSink sink = [&](int l, int p, int64_t r0, int64_t n, const void* src, std::string& e) {
+        const auto& dc = impl_->dsa_caches[(size_t)l];
+        uint8_t* base = p == 0 ? static_cast<uint8_t*>(dc.k_cache) : p == 1 ? static_cast<uint8_t*>(dc.v_cache)
+                                                                     : reinterpret_cast<uint8_t*>(dc.idx_k_cache);
+        const uint64_t row = geo.kv_parts[(size_t)p];
+        if (cudaMemcpy(base + (uint64_t)r0 * row, src, (size_t)((uint64_t)n * row), cudaMemcpyHostToDevice) != cudaSuccess) {
+            e = "KV rows to the GPU failed";
+            return false;
+        }
+        return true;
+    };
+    std::string e;
+    uint8_t* snap = C->snap[(size_t)active_slot_];
+    bool ok = cudaEventSynchronize(C->snap_done[(size_t)active_slot_]) == cudaSuccess &&
+              ckpt::load_kv_rows(C->store, geo, m.state_node, k, sink, e, &bytes) &&
+              ckpt::load_state(C->store, m.state_node, [&](uint64_t off, const void* src, size_t n, std::string& e2) {
+                  if (cudaMemcpy(snap + off, src, n, cudaMemcpyHostToDevice) == cudaSuccess) return true;
+                  e2 = "state to the GPU failed";
+                  return false;
+              }, e);
+    if (ok) {
+        for (const auto& bw : impl_->blocks) {
+            if (bw.spec.mixer != MixerKind::GDP) continue;
+            const int li = bw.spec.gdp_idx;
+            auto& gs = impl_->gdp_states[(size_t)li];
+            void* dst[4] = {gs.q_conv, gs.k_conv, gs.v_conv, gs.ssm};
+            for (int p = 0; p < 4; ++p)
+                ok &= cudaMemcpyAsync(dst[p], snap + geo.state_offset(li, p), geo.gdp_parts[(size_t)p], cudaMemcpyDeviceToDevice, g.stream) == cudaSuccess;
+        }
+        ok &= cudaMemcpyAsync(g.d_saved_last_h, snap + geo.last_h_offset(), geo.last_h_bytes, cudaMemcpyDeviceToDevice, g.stream) == cudaSuccess;
+        ok &= cudaStreamSynchronize(g.stream) == cudaSuccess;
+        if (!ok) e = "state copy on the GPU failed";
+    }
+    hold.unlock();
+    if (!ok) {
+        std::fprintf(stderr, "[ckpt] load of %d tokens failed, reading the prompt instead: %s\n", S, e.c_str());
+        reset_state();
+        return -1;
+    }
+    impl_->prefix_kv.on_trunk_write(k, ids + k, S - k, impl_->checkpoints);
+    cur_pos_ = S;
+    active_tokens_.assign(ids, ids + S);
+    if (impl_->suffix_drafter) {
+        impl_->suffix_drafter->reset();
+        impl_->suffix_synced_len = 0;
+    }
+    impl_->mtp_accept_ema = 0.70;
+    impl_->mtp_eff_depth = opts_.mtp_depth;
+    impl_->mtp_cooldown = 0;
+    C->last_save[(size_t)active_slot_] = S;
+    C->store.touch(m.node);
+    if (m.state_node != m.node) C->store.touch(m.state_node);
+    C->saver->count_restore(S - k);
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    if (!opts_.quiet)
+        std::fprintf(stderr, "[ckpt] slot %d: loaded %d tokens from disk (%d already in place, %.1f MB read) in %.1f ms\n",
+                     active_slot_, S, k, (double)(bytes + geo.state_bytes()) / 1e6, ms);
+    (void)err;
+    return S;
+}
+
+std::string NcEngine::ckpt_stats_json() const {
+    const auto* C = impl_->ck.get();
+    if (!C || !C->saver) return "null";
+    const ckpt::SaverStats st = C->saver->stats();
+    char buf[512];
+    std::snprintf(buf, sizeof buf,
+                  "{\"points\":%llu,\"nodes\":%zu,\"bytes\":%llu,\"saved\":%llu,\"skipped\":%llu,\"failed\":%llu,"
+                  "\"restores\":%llu,\"restored_tokens\":%llu,\"thinned\":%llu,\"evicted_bytes\":%llu,\"write_ms\":%.0f}",
+                  (unsigned long long)st.points, C->store.node_count(), (unsigned long long)C->store.total_bytes(),
+                  (unsigned long long)(st.nodes + st.states), (unsigned long long)st.skipped, (unsigned long long)st.failed,
+                  (unsigned long long)st.restores, (unsigned long long)st.restored_tokens, (unsigned long long)st.thinned,
+                  (unsigned long long)st.evicted_bytes, st.write_ms);
+    return buf;
 }
 
 bool NcEngine::forward_tokens(const int* token_ids, int T,
@@ -6029,6 +6389,8 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
         for (int ci = 0; ci < (pr ? r0 : chunk); ++ci) {
             active_tokens_.push_back(token_ids ? token_ids[done - chunk + ci] : -1);
         }
+        // --ckpt-dir: a save point inside a long prompt (the end of a prompt is saved by the caller)
+        if (impl_->ck && !pr && token_ids && !impl_->record_gdp_hist && !is_last_chunk) ckpt_tick(active_slot_);
         if (!is_last_chunk && planned == 0 && chunk_gap_ && other_work_ && other_work_(T - done) != 0) {
             NC_CUDA_CHECK(cudaStreamSynchronize(gl.stream));
             const bool defer = impl_->defer_final_sync;   // belongs to this call, not to the ones that run in the gap

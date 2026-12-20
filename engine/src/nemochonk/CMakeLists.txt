@@ -114,6 +114,10 @@ else()
 endif()
 
 list(APPEND _nc_core_srcs ${_engine_root}/src/spec/suffix_drafter.cpp)
+# --ckpt-dir (on-disk checkpoints): POSIX only for now
+if(NOT WIN32)
+  list(APPEND _nc_core_srcs ${CMAKE_CURRENT_SOURCE_DIR}/nc_ckpt.cpp ${_engine_root}/src/core/conversation_file.cpp)
+endif()
 add_library(nemochonk_core STATIC ${_nc_core_srcs})
 target_include_directories(nemochonk_core PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR}
