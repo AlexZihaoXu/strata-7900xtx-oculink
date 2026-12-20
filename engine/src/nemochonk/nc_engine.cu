@@ -1300,6 +1300,18 @@ struct NcEngine::Impl {
     static constexpr size_t kMaxCheckpoints = 4;
     std::vector<PrefixCheckpoint> checkpoints;
     NcPrefixKvTracker prefix_kv;
+
+    // Conversations that are not selected (--slots). The selected slot's own entry is empty.
+    struct SlotState {
+        std::vector<GdpState> gdp_states;
+        std::vector<DsaCache> dsa_caches;
+        std::vector<PrefixCheckpoint> checkpoints;
+        NcPrefixKvTracker prefix_kv;
+        std::vector<int> active_tokens;
+        int cur_pos = 0;
+        NcStats stats;
+    };
+    std::vector<SlotState> parked;
     std::unique_ptr<strata::spec::SuffixDrafter> suffix_drafter;
     size_t suffix_synced_len = 0;
     double mtp_accept_ema = 0.70;
@@ -3742,6 +3754,8 @@ void NcEngine::unload() {
     impl_->mtp_gguf_bpref.clear();
     impl_->checkpoints.clear();
     impl_->prefix_kv.clear();
+    impl_->parked.clear();
+    active_slot_ = 0;
     cur_pos_ = 0;
     active_tokens_.clear();
 }
@@ -4252,6 +4266,30 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
     impl_->blocks.resize((size_t)n_blocks);
     impl_->gdp_states.resize((size_t)cfg_.num_gdp_layers);
     impl_->dsa_caches.resize((size_t)cfg_.num_dsa_layers);
+    if (opts.slots > 1 && (opts.load_mtp || opts.lookup_min_match > 0 || opts.elastic || n_gpus != 1)) {
+        err = "--slots > 1 needs one GPU and does not work with MTP, --lookup or --elastic";
+        return false;
+    }
+    impl_->parked.resize((size_t)std::max(1, opts.slots));
+    for (size_t i = 1; i < impl_->parked.size(); ++i) {
+        impl_->parked[i].gdp_states.resize((size_t)cfg_.num_gdp_layers);
+        impl_->parked[i].dsa_caches.resize((size_t)cfg_.num_dsa_layers);
+    }
+    auto alloc_parked_gdp = [&](GpuCtx& g, int idx) -> bool {
+        for (size_t i = 1; i < impl_->parked.size(); ++i) {
+            auto& gs = impl_->parked[i].gdp_states[(size_t)idx];
+            if (!(gs.q_conv = g.dev_alloc<__nv_bfloat16>((size_t)cfg_.gdp_q_dim() * 3, err))) return false;
+            if (!(gs.k_conv = g.dev_alloc<__nv_bfloat16>((size_t)cfg_.gdp_k_dim() * 3, err))) return false;
+            if (!(gs.v_conv = g.dev_alloc<__nv_bfloat16>((size_t)cfg_.gdp_v_dim() * 3, err))) return false;
+            if (!(gs.ssm    = g.dev_alloc<float>((size_t)cfg_.gdp_n_v_heads * cfg_.gdp_v_head_dim * cfg_.gdp_qk_head_dim, err))) return false;
+        }
+        return true;
+    };
+    auto alloc_parked_dsa = [&](GpuCtx& g, int idx) -> bool {
+        for (size_t i = 1; i < impl_->parked.size(); ++i)
+            if (!impl_->alloc_dsa_cache(g, impl_->parked[i].dsa_caches[(size_t)idx], cfg_, opts, err)) return false;
+        return true;
+    };
     size_t total_ram_bytes = 0;
 
     for (int b = 0; b < n_blocks; ++b) {
@@ -4272,6 +4310,7 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
 
             if (spec.mixer == MixerKind::GDP) {
                 if (!impl_->gguf_load_gdp(g, bpref, cfg_, bw.gdp, err)) return false;
+                if (!alloc_parked_gdp(g, spec.gdp_idx)) return false;
                 auto& gs = impl_->gdp_states[(size_t)spec.gdp_idx];
                 if (!(gs.q_conv = g.dev_alloc<__nv_bfloat16>((size_t)cfg_.gdp_q_dim() * 3, err))) return false;
                 if (!(gs.k_conv = g.dev_alloc<__nv_bfloat16>((size_t)cfg_.gdp_k_dim() * 3, err))) return false;
@@ -4287,6 +4326,7 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
                 if (!impl_->gguf_load_dsa(g, bpref, cfg_, bw.dsa, err)) return false;
                 auto& dc = impl_->dsa_caches[(size_t)spec.dsa_idx];
                 if (!impl_->alloc_dsa_cache(g, dc, cfg_, opts, err)) return false;
+                if (!alloc_parked_dsa(g, spec.dsa_idx)) return false;
             }
 
             if (spec.ffn == FfnKind::DENSE) {
@@ -4335,6 +4375,7 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
                 if (!impl_->upload_bf16(g, ap + ".o_norm.weight", cfg_.gdp_o_dim(), bw.gdp.o_norm, err)) return false;
                 if (!impl_->upload_linear(g, ap + ".wo.weight", H, cfg_.gdp_o_dim(), bw.gdp.wo, err)) return false;
 
+                if (!alloc_parked_gdp(g, spec.gdp_idx)) return false;
                 auto& gs = impl_->gdp_states[(size_t)spec.gdp_idx];
                 if (!(gs.q_conv = g.dev_alloc<__nv_bfloat16>((size_t)cfg_.gdp_q_dim() * 3, err))) return false;
                 if (!(gs.k_conv = g.dev_alloc<__nv_bfloat16>((size_t)cfg_.gdp_k_dim() * 3, err))) return false;
@@ -4350,6 +4391,7 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
                 if (!impl_->load_dsa(g, mpref + ".attention", cfg_, bw.dsa, err)) return false;
                 auto& dc = impl_->dsa_caches[(size_t)spec.dsa_idx];
                 if (!impl_->alloc_dsa_cache(g, dc, cfg_, opts, err)) return false;
+                if (!alloc_parked_dsa(g, spec.dsa_idx)) return false;
             }
 
             if (spec.ffn == FfnKind::DENSE) {
@@ -4967,6 +5009,37 @@ void NcEngine::reset_state() {
     }
 }
 
+void NcEngine::select_slot(int i) {
+    if (i == active_slot_ || i < 0 || i >= (int)impl_->parked.size()) return;
+    auto swap_with = [&](Impl::SlotState& s) {
+        std::swap(impl_->gdp_states, s.gdp_states);
+        std::swap(impl_->dsa_caches, s.dsa_caches);
+        std::swap(impl_->checkpoints, s.checkpoints);
+        std::swap(impl_->prefix_kv, s.prefix_kv);
+        std::swap(active_tokens_, s.active_tokens);
+        std::swap(cur_pos_, s.cur_pos);
+        std::swap(stats_, s.stats);
+    };
+    swap_with(impl_->parked[(size_t)active_slot_]);
+    swap_with(impl_->parked[(size_t)i]);
+    active_slot_ = i;
+}
+
+int NcEngine::slot_match(int i, const int* token_ids, int prompt_len, int* held) const {
+    const bool act = i == active_slot_;
+    const auto& p = impl_->parked[(size_t)i];
+    const auto& kv = act ? impl_->prefix_kv : p.prefix_kv;
+    const auto& cps = act ? impl_->checkpoints : p.checkpoints;
+    const auto& toks = act ? active_tokens_ : p.active_tokens;
+    const int pos = act ? cur_pos_ : p.cur_pos;
+    if (held) *held = pos;
+    if (!token_ids || prompt_len <= 1) return 0;
+    if (pos > 0 && pos <= prompt_len - 1 && (int)toks.size() == pos && (int)kv.kv_tokens.size() >= pos &&
+        std::equal(toks.begin(), toks.end(), token_ids) && std::equal(toks.begin(), toks.end(), kv.kv_tokens.begin())) return pos;
+    const int b = kv.find_best_checkpoint_idx(token_ids, prompt_len - 1, impl_->mtp.loaded, cps);
+    return b >= 0 ? cps[(size_t)b].pos : 0;
+}
+
 bool NcEngine::save_prefix_checkpoint() {
     std::string err;
     if (cur_pos_ <= 0 || (int)active_tokens_.size() != cur_pos_) return false;
@@ -5251,8 +5324,13 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
 
     const bool do_dump = !opts_.dump_taps_dir.empty() && !impl_->taps_dumped;
     int done = 0;
+    // While another conversation writes, chunks are smaller so that it never waits long.
+    static const int shared_chunk = std::max(256, nc_env_int("STRATA_SHARED_CHUNK", 4096));
+    int planned = 0;   // the next chunk's size, when its experts are already being copied
     while (done < T) {
-        int chunk = nc_next_chunk(T - done, opts_.max_chunk);
+        const int others = other_work_ ? other_work_() : 0;
+        const int max_chunk = others == 2 ? std::min(opts_.max_chunk, shared_chunk) : opts_.max_chunk;
+        int chunk = planned > 0 ? planned : nc_next_chunk(T - done, max_chunk);
         if (!impl_->ensure_kv_mapped(cur_pos_ + chunk, cfg_, opts_, stats_, err)) return false;
         bool is_last_chunk = (done + chunk == T);
         const int H = cfg_.dim;
@@ -5273,7 +5351,10 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
         // Placement changes need an idle pump, so nothing is copied ahead across them.
         const bool adapt_here = impl_->adapt_on && n_gpus == 1 && (is_last_chunk ? T >= 256 : done == 0);
         impl_->heat_begin(chunk);
-        const int next_chunk = is_last_chunk || adapt_here || impl_->mtp.loaded ? 0 : nc_next_chunk(T - done - chunk, opts_.max_chunk);
+        // Another conversation runs after this chunk, so nothing may be copied ahead across the gap either.
+        const bool yield_after = others != 0 && !is_last_chunk && chunk_gap_;
+        const int next_chunk = is_last_chunk || adapt_here || yield_after || impl_->mtp.loaded ? 0 : nc_next_chunk(T - done - chunk, opts_.max_chunk);
+        planned = next_chunk;
         // Copy-ahead targets: the next MoE blocks, continuing into the next chunk.
         auto coming_moes = [&](int b0) {
             auto& v = impl_->pump_next;
@@ -5478,6 +5559,14 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
         done += chunk;
         for (int ci = 0; ci < chunk; ++ci) {
             active_tokens_.push_back(token_ids ? token_ids[done - chunk + ci] : -1);
+        }
+        if (yield_after) {
+            NC_CUDA_CHECK(cudaStreamSynchronize(gl.stream));
+            const bool defer = impl_->defer_final_sync;   // belongs to this call, not to the ones that run in the gap
+            impl_->defer_final_sync = false;
+            chunk_gap_();
+            impl_->defer_final_sync = defer;
+            NC_CUDA_CHECK(cudaSetDevice(gl.dev_id));
         }
 
         if (is_last_chunk) {

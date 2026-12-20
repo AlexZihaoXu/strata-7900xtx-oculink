@@ -773,6 +773,7 @@ int main(int argc, char** argv) {
         else if (a == "--peer-auto") peer_auto = std::atoi(nx().c_str()) != 0;
         else if (a == "--split") opts.split_block = std::atoi(nx().c_str());
         else if (a == "--ctx") opts.max_ctx = std::atoi(nx().c_str());
+        else if (a == "--slots") opts.slots = std::clamp(std::atoi(nx().c_str()), 1, 8);
         else if (a == "--chunk") opts.max_chunk = std::max(0, std::atoi(nx().c_str()));
         else if (a == "--vram-experts-gb") opts.vram_experts_cap_gib = std::atof(nx().c_str());
         else if (a == "--vram-reserve-gb") opts.vram_reserve_gib = std::atof(nx().c_str());

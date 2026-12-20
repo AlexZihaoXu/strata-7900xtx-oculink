@@ -2,6 +2,9 @@
 // Connects directly to Strata Web UI (app/host openai-chat provider), strata bench, and any OpenAI client with zero third-party deps.
 #pragma once
 
+#include "nc_slots.hpp"
+#include <atomic>
+#include <thread>
 #include "nc_engine.hpp"
 #include "nc_tekken.hpp"
 
@@ -636,7 +639,7 @@ static inline std::string extract_message_text(const JVal& content_val, std::vec
 
 } // namespace http_detail
 
-inline int run_openai_http_server(NcEngine& eng,
+inline int run_openai_http_server(NcEngine& engine,
                                   const TekkenTokenizer& tok,
                                   const NcEngineOpts& opts,
                                   const NcHttpServerConfig& scfg,
@@ -681,7 +684,7 @@ inline int run_openai_http_server(NcEngine& eng,
         return 1;
     }
 
-    const auto& pl = eng.placement();
+    const auto& pl = engine.placement();
     std::string model_id = scfg.served_model_name;
     if (model_id.empty()) {
         std::string p = opts.model_dir;
@@ -707,9 +710,14 @@ inline int run_openai_http_server(NcEngine& eng,
     }
     std::fflush(stderr);
 
-    uint64_t req_counter = 0;
+    std::atomic<uint64_t> req_counter{0};
+    NcTurns turns(engine);
 
+    // Every worker handles one connection at a time. A few more than there are slots, so that /health and waiting
+    // requests do not block each other.
+    auto serve_connections = [&]() {
     for (;;) {
+        NcSlotView eng(turns);
         sockaddr_in cli_addr{};
 #ifdef _WIN32
         int cli_len = sizeof(cli_addr);
@@ -761,7 +769,8 @@ inline int run_openai_http_server(NcEngine& eng,
                 << ",\"max_ctx\":" << opts.max_ctx
                 << ",\"vram_experts\":" << pl.total_vram_experts
                 << ",\"total_experts\":" << pl.total_moe_experts
-                << ",\"requests_served\":" << req_counter << "}";
+                << ",\"requests_served\":" << req_counter.load()
+                << ",\"slots\":" << engine.slots() << ",\"slots_busy\":" << turns.busy_slots() << "}";
             send_json_response(cli, 200, "OK", oss.str(), cors_hdrs);
             nc_close_sock(cli);
             continue;
@@ -770,7 +779,7 @@ inline int run_openai_http_server(NcEngine& eng,
         if (req.method == "GET" && req.path == "/props") {
             std::ostringstream oss;
             oss << "{\"default_generation_settings\":{\"n_ctx\":" << opts.max_ctx
-                << "},\"total_slots\":1,\"arch\":\"nemochonk\",\"model_path\":\""
+                << "},\"total_slots\":" << engine.slots() << ",\"arch\":\"nemochonk\",\"model_path\":\""
                 << json_escape(model_id) << "\"}";
             send_json_response(cli, 200, "OK", oss.str(), cors_hdrs);
             nc_close_sock(cli);
@@ -892,10 +901,10 @@ inline int run_openai_http_server(NcEngine& eng,
         int room = opts.max_ctx - (int)prompt_ids.size();
         if (max_tokens > room) max_tokens = room;
 
-        ++req_counter;
+        const uint64_t req_id = ++req_counter;
         const int64_t created_ts = std::chrono::duration_cast<std::chrono::seconds>(
             std::chrono::system_clock::now().time_since_epoch()).count();
-        std::string comp_id = "chatcmpl-nc-" + std::to_string(created_ts) + "-" + std::to_string(req_counter);
+        std::string comp_id = "chatcmpl-nc-" + std::to_string(created_ts) + "-" + std::to_string(req_id);
 
         std::string err;
         const int cache_n = eng.reuse_prefix(prompt_ids.data(), (int)prompt_ids.size(), err);
@@ -1017,7 +1026,7 @@ inline int run_openai_http_server(NcEngine& eng,
             }
             OutToolCall tc;
             const size_t idx = tool_calls_acc.size();
-            tc.id = "call_nc_" + std::to_string(req_counter) + "_" + std::to_string(idx);
+            tc.id = "call_nc_" + std::to_string(req_id) + "_" + std::to_string(idx);
             tc.name = std::move(cur_call_name);
             tc.arguments = cur_call_args.empty() ? "{}" : std::move(cur_call_args);
             cur_call_name.clear();
@@ -1237,6 +1246,7 @@ inline int run_openai_http_server(NcEngine& eng,
              << ",\"vram_hit_pct\":" << hit_pct
              << ",\"mtp_accept_pct\":" << mtp_pct << "}";
 
+        eng.close();   // free the slot before the client can send its next turn, so that the turn finds it
         if (stream) {
             if (client_alive) {
                 std::ostringstream fin;
@@ -1276,11 +1286,16 @@ inline int run_openai_http_server(NcEngine& eng,
 
         std::fprintf(stderr,
             "[nc-http] #%llu %s pp=%d (%.1f tok/s) tg=%d (%.2f tok/s) hit=%.1f%% mtp=%.1f%% finish=%s\n",
-            (unsigned long long)req_counter, stream ? "SSE" : "JSON",
+            (unsigned long long)req_id, stream ? "SSE" : "JSON",
             pp_n, pp_tps, gen_cnt, tg_tps, hit_pct, mtp_pct, finish_reason);
         std::fflush(stderr);
         nc_close_sock(cli);
     }
+    };
+    std::vector<std::thread> workers;
+    for (int i = 1; i < (engine.slots() > 1 ? engine.slots() + 4 : 1); ++i) workers.emplace_back(serve_connections);
+    serve_connections();
+    for (auto& w : workers) w.join();
 
     nc_close_sock(srv);
 #ifdef _WIN32

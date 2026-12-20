@@ -1,5 +1,6 @@
 // engine/src/nemochonk/nc_engine.hpp - Native Strata multi-GPU + hybrid CPU/GPU engine for Mistral 5 NemoChonk-Nano-95B-A7B.
 #pragma once
+#include <functional>
 #include <cmath>
 
 #include "nc_config.hpp"
@@ -50,6 +51,7 @@ struct NcEngineOpts {
     std::string mmproj_path;            // --mmproj PATH: optional GGUF Pixtral vision projector
     std::string dump_taps_dir;          // optional directory to dump FP32 layer taps for parity checks
     bool quiet = false;
+    int slots = 1;                      // --slots N: separate conversations, each with max_ctx tokens (HTTP server)
 };
 
 struct NcStats {
@@ -331,6 +333,20 @@ public:
     bool step_mtp_sample(int last_token, int depth, const NcSamplingParams& sp, std::mt19937_64& rng,
                          std::vector<int>& out_tokens, std::string& err);
 
+    // --slots N: every conversation has its own KV + GDP state, checkpoints, position and stats. select_slot puts one in
+    // place (pointer swaps, no copies); all other methods work on the selected one. Not thread-safe: see nc_slots.hpp.
+    int  slots() const { return opts_.slots; }
+    int  active_slot() const { return active_slot_; }
+    void select_slot(int i);
+    // Tokens of this prompt that slot i could reuse; *held = tokens its KV cache holds.
+    int  slot_match(int i, const int* token_ids, int prompt_len, int* held) const;
+    // other_work: 0 = no other conversation is active, 1 = one is reading, 2 = one is writing. chunk_gap runs between
+    // two chunks of a prompt while others are active; it may run other slots but must select this one again.
+    void set_turn_hooks(std::function<int()> other_work, std::function<void()> chunk_gap) {
+        other_work_ = std::move(other_work);
+        chunk_gap_ = std::move(chunk_gap);
+    }
+
     const NcConfig& config() const { return cfg_; }
     const NcPlacementSummary& placement() const { return placement_; }
     const NcStats& stats() const { return stats_; }
@@ -356,6 +372,9 @@ private:
     NcStats stats_;
     int cur_pos_ = 0;
     std::vector<int> active_tokens_;
+    int active_slot_ = 0;
+    std::function<int()> other_work_;
+    std::function<void()> chunk_gap_;
 };
 
 

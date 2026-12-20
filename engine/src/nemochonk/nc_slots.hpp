@@ -1,0 +1,190 @@
+// Several conversations on one engine (--slots N). One HTTP worker thread runs the engine at a time: each call takes a
+// turn (first come, first served) and puts its own conversation in place first. A long prompt gives up its turn between
+// chunks while another conversation is active, and then leaves the others some time before it continues.
+#pragma once
+#include "nc_engine.hpp"
+#include <algorithm>
+#include <chrono>
+#include <condition_variable>
+#include <cstdint>
+#include <cstdlib>
+#include <mutex>
+#include <random>
+#include <string>
+#include <vector>
+
+namespace strata::nemochonk {
+
+class NcTurns {
+public:
+    using Clock = std::chrono::steady_clock;
+    enum Phase { IDLE = 0, READING = 1, WRITING = 2 };
+
+    explicit NcTurns(NcEngine& e) : eng(e), slots_((size_t)e.slots()), free_(e.slots()) {
+        if (const char* s = std::getenv("STRATA_GAP_SHARE")) share_ = std::max(0.0, std::atof(s));
+        if (e.slots() > 1) e.set_turn_hooks([this] { return other_work(); }, [this] { gap(); });
+    }
+    ~NcTurns() { eng.set_turn_hooks(nullptr, nullptr); }
+    NcTurns(const NcTurns&) = delete;
+    NcTurns& operator=(const NcTurns&) = delete;
+
+    void take() { std::unique_lock<std::mutex> l(m_); take_locked(l); }
+    void give() {
+        { std::lock_guard<std::mutex> l(m_); ++serving_; }
+        cv_.notify_all();
+    }
+
+    // Waits for a free slot and returns it with the turn taken. A prompt that continues most of what a slot holds goes
+    // back to that slot; anything else replaces the slot that was used longest ago.
+    int open(const int* ids, int n) {
+        std::unique_lock<std::mutex> l(m_);
+        cv_.wait(l, [&] { return free_ > 0; });
+        --free_;
+        take_locked(l);   // nobody else runs the engine now, so every slot's tokens can be read
+        int best = -1, best_match = 0, oldest = -1;
+        for (int i = 0; i < (int)slots_.size(); ++i) {
+            if (slots_[(size_t)i].busy) continue;
+            if (oldest < 0 || slots_[(size_t)i].used < slots_[(size_t)oldest].used) oldest = i;
+            int held = 0;
+            const int match = eng.slot_match(i, ids, n, &held);
+            if (match > best_match && match >= held / 2) { best = i; best_match = match; }
+        }
+        const int s = best >= 0 ? best : oldest;
+        slots_[(size_t)s].busy = true;
+        slots_[(size_t)s].phase = READING;
+        return s;
+    }
+    void close(int s) {
+        {
+            std::lock_guard<std::mutex> l(m_);
+            auto& x = slots_[(size_t)s];
+            x.busy = false;
+            x.phase = IDLE;
+            x.used = ++clock_;
+            ++free_;
+        }
+        cv_.notify_all();
+    }
+    void set_phase(int s, Phase p) { std::lock_guard<std::mutex> l(m_); slots_[(size_t)s].phase = p; }
+    int busy_slots() { std::lock_guard<std::mutex> l(m_); return (int)slots_.size() - free_; }
+
+    NcEngine& eng;
+
+private:
+    struct Slot { bool busy = false; Phase phase = IDLE; uint64_t used = 0; };
+
+    void take_locked(std::unique_lock<std::mutex>& l) {
+        const uint64_t mine = next_++;
+        cv_.wait(l, [&] { return serving_ == mine; });
+        turn_start_ = Clock::now();
+    }
+    int other_locked(int me) const {
+        int p = IDLE;
+        for (int i = 0; i < (int)slots_.size(); ++i) if (i != me) p = std::max(p, (int)slots_[(size_t)i].phase);
+        return p;
+    }
+    int other_work() { std::lock_guard<std::mutex> l(m_); return other_locked(eng.active_slot()); }
+
+    void gap() {
+        using ms = std::chrono::duration<double, std::milli>;
+        const int me = eng.active_slot();
+        const double share_ms = share_ * ms(Clock::now() - turn_start_).count();
+        give();
+        std::unique_lock<std::mutex> l(m_);
+        const auto t0 = Clock::now();
+        auto last_busy = t0;
+        for (;;) {
+            const auto now = Clock::now();
+            if (next_ != serving_) last_busy = now;   // someone is running or waiting
+            if (other_locked(me) == IDLE || ms(now - t0).count() >= share_ms || ms(now - last_busy).count() > 5.0) break;
+            cv_.wait_for(l, std::chrono::milliseconds(1));
+        }
+        take_locked(l);
+        l.unlock();
+        eng.select_slot(me);
+    }
+
+    std::mutex m_;
+    std::condition_variable cv_;
+    std::vector<Slot> slots_;
+    int free_ = 0;
+    uint64_t next_ = 0, serving_ = 0, clock_ = 0;
+    Clock::time_point turn_start_{};
+    double share_ = 0.5;   // time left to the others after a chunk, as a share of that chunk's time
+};
+
+// One request's view of the engine, with the engine's own method names.
+class NcSlotView {
+public:
+    explicit NcSlotView(NcTurns& t) : t_(t) {}
+    ~NcSlotView() { close(); }
+    NcSlotView(const NcSlotView&) = delete;
+    NcSlotView& operator=(const NcSlotView&) = delete;
+
+    void close() {
+        if (slot_ < 0) return;
+        t_.close(slot_);
+        slot_ = -1;
+    }
+
+    int reuse_prefix(const int* ids, int n, std::string& err) {
+        slot_ = t_.open(ids, n);
+        t_.eng.select_slot(slot_);
+        const int r = t_.eng.reuse_prefix(ids, n, err);
+        pos_ = t_.eng.cur_pos();
+        t_.give();
+        return r;
+    }
+    bool forward_tokens(const int* ids, int T, bool full, std::vector<float>* lg, int* greedy, std::string& err) {
+        Turn r(*this, T);
+        return t_.eng.forward_tokens(ids, T, full, lg, greedy, err);
+    }
+    bool forward_and_sample(const int* ids, int T, float temp, float top_p, float min_p, int top_k, uint64_t seed,
+                            int* out, std::string& err) {
+        Turn r(*this, T);
+        return t_.eng.forward_and_sample(ids, T, temp, top_p, min_p, top_k, seed, out, err);
+    }
+    bool forward_embeddings_bf16(const uint16_t* e, int T, bool full, std::vector<float>* lg, int* greedy, std::string& err) {
+        Turn r(*this, T);
+        return t_.eng.forward_embeddings_bf16(e, T, full, lg, greedy, err);
+    }
+    bool step_mtp_greedy(int last, int depth, std::vector<int>& out, std::string& err) {
+        Turn r(*this, 1);
+        return t_.eng.step_mtp_greedy(last, depth, out, err);
+    }
+    bool step_mtp_sample(int last, int depth, const NcSamplingParams& sp, std::mt19937_64& rng, std::vector<int>& out, std::string& err) {
+        Turn r(*this, 1);
+        return t_.eng.step_mtp_sample(last, depth, sp, rng, out, err);
+    }
+    bool save_prefix_checkpoint() { Turn r(*this, 0); return t_.eng.save_prefix_checkpoint(); }
+    bool has_mmproj() const { return t_.eng.has_mmproj(); }
+    bool encode_image_url(const std::string& u, std::vector<uint16_t>& out, int& n, std::string& err) {
+        Turn r(*this, 0);
+        return t_.eng.encode_image_url(u, out, n, err);
+    }
+    void reset_stats() { want_reset_ = true; st_.reset(); }
+    const NcStats& stats() const { return st_; }
+    int cur_pos() const { return pos_; }
+
+private:
+    struct Turn {
+        NcSlotView& v;
+        Turn(NcSlotView& view, int T) : v(view) {
+            if (T > 0) v.t_.set_phase(v.slot_, T > 32 ? NcTurns::READING : NcTurns::WRITING);
+            v.t_.take();
+            v.t_.eng.select_slot(v.slot_);
+            if (v.want_reset_) { v.t_.eng.reset_stats(); v.want_reset_ = false; }
+        }
+        ~Turn() {
+            v.st_ = v.t_.eng.stats();
+            v.pos_ = v.t_.eng.cur_pos();
+            v.t_.give();
+        }
+    };
+    NcTurns& t_;
+    int slot_ = -1, pos_ = 0;
+    bool want_reset_ = false;
+    NcStats st_;
+};
+
+}  // namespace strata::nemochonk
