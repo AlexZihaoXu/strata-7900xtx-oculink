@@ -760,6 +760,8 @@ inline int run_openai_http_server(NcEngine& engine,
 
         if (req.method == "GET" && (req.path == "/health" || req.path == "/v1/health")) {
             std::ostringstream oss;
+            uint64_t shared = 0, single = 0;
+            turns.step_counts(shared, single);
             oss << "{\"status\":\"ok\",\"arch\":\"nemochonk\",\"model\":\"" << json_escape(model_id)
                 << "\",\"gpus\":" << pl.num_gpus
                 << ",\"peer_device\":" << opts.peer_device
@@ -770,7 +772,7 @@ inline int run_openai_http_server(NcEngine& engine,
                 << ",\"vram_experts\":" << pl.total_vram_experts
                 << ",\"total_experts\":" << pl.total_moe_experts
                 << ",\"requests_served\":" << req_counter.load()
-                << ",\"slots\":" << engine.slots() << ",\"slots_busy\":" << turns.busy_slots() << "}";
+                << ",\"slots\":" << engine.slots() << ",\"slots_busy\":" << turns.busy_slots() << ",\"steps_shared\":" << shared << ",\"steps_single\":" << single << "}";
             send_json_response(cli, 200, "OK", oss.str(), cors_hdrs);
             nc_close_sock(cli);
             continue;

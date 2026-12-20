@@ -1312,6 +1312,7 @@ struct NcEngine::Impl {
         NcStats stats;
     };
     std::vector<SlotState> parked;
+    SlotState* pair = nullptr;   // forward_pair: row 1 of the pass belongs to this conversation
     std::unique_ptr<strata::spec::SuffixDrafter> suffix_drafter;
     size_t suffix_synced_len = 0;
     double mtp_accept_ema = 0.70;
@@ -2414,7 +2415,8 @@ struct NcEngine::Impl {
 
     void run_dsa_mixer(GpuCtx& g, const DsaWeights& d, DsaCache& c, const NcConfig& cfg,
                        const __nv_bfloat16* x_in, __nv_bfloat16* x_out, int pos_start, int T,
-                       const uint8_t* x_q8_pre = nullptr) {
+                       const uint8_t* x_q8_pre = nullptr, DsaCache* c2 = nullptr, int pos2 = 0) {
+        // c2: two rows of two conversations, row 1 at position pos2 of cache c2
         const int q_dim     = cfg.n_heads * cfg.head_dim;
         const int kv_dim    = cfg.n_kv_heads * cfg.head_dim;
         const int idx_k_dim = cfg.dsa_head_dim;
@@ -2466,12 +2468,19 @@ struct NcEngine::Impl {
             nc_linear(g.cublas, x_in, d.idx_wk, g.d_idx_k, T, g.d_fp8_deq, g.stream, x_q8, g.d_act_q8, g.fp8_deq_elems);
         }
 
-        nc_kv_cache_append(p_k, p_v, c.k_cache, c.v_cache, pos_start, T, cfg.head_dim, g.stream, c.kv_type);
+        if (c2) {
+            nc_kv_cache_append(p_k, p_v, c.k_cache, c.v_cache, pos_start, 1, cfg.head_dim, g.stream, c.kv_type);
+            nc_kv_cache_append(p_k + kv_dim, p_v + kv_dim, c2->k_cache, c2->v_cache, pos2, 1, cfg.head_dim, g.stream, c2->kv_type);
+        } else nc_kv_cache_append(p_k, p_v, c.k_cache, c.v_cache, pos_start, T, cfg.head_dim, g.stream, c.kv_type);
         nc_layernorm_bf16(p_ik, d.idx_k_norm_w, d.idx_k_norm_b, g.d_idx_kn, T, idx_k_dim, cfg.dsa_norm_eps, g.stream);
-        nc_idx_k_cache_append(g.d_idx_kn, c.idx_k_cache, pos_start, T, idx_k_dim, g.stream);
+        if (c2) {
+            nc_idx_k_cache_append(g.d_idx_kn, c.idx_k_cache, pos_start, 1, idx_k_dim, g.stream);
+            nc_idx_k_cache_append(g.d_idx_kn + idx_k_dim, c2->idx_k_cache, pos2, 1, idx_k_dim, g.stream);
+        } else nc_idx_k_cache_append(g.d_idx_kn, c.idx_k_cache, pos_start, T, idx_k_dim, g.stream);
 
         const int32_t* sparse_ptr = nullptr;
-        if (pos_start + T > cfg.dsa_topk) {
+        const bool sparse0 = c2 && pos_start + 1 > cfg.dsa_topk, sparse1 = c2 && pos2 + 1 > cfg.dsa_topk;
+        if (c2 ? sparse0 || sparse1 : pos_start + T > cfg.dsa_topk) {
             if (d.fused_in_mode == 0) {
                 nc_linear(g.cublas, x_in, d.idx_w_proj, g.d_idx_w, T, g.d_fp8_deq, g.stream, x_q8, g.d_act_q8, g.fp8_deq_elems);
             }
@@ -2482,7 +2491,11 @@ struct NcEngine::Impl {
             // Shorter contexts fit more rows in the same scratch memory.
             const int fit = (int)std::min<int64_t>(1024, (int64_t)g.idx_score_elems / (pos_start + T) / 64 * 64);
             const int tile = T > GpuCtx::IDX_TILE ? std::max(GpuCtx::IDX_TILE, fit) : GpuCtx::IDX_TILE;
-            for (int t0 = 0; t0 < T; t0 += tile) {
+            for (int r = 0; c2 && r < 2; ++r) if (r ? sparse1 : sparse0)
+                nc_dsa_indexer_topk(g.d_idx_q + (size_t)r * idx_q_stride, p_iw + (size_t)r * idx_w_dim, (r ? *c2 : c).idx_k_cache,
+                                    g.d_idx_scores, g.d_idx_topk + (size_t)r * cfg.dsa_topk, r ? pos2 : pos_start, 1,
+                                    cfg.dsa_n_heads, cfg.dsa_head_dim, cfg.dsa_topk, g.stream, g.d_idx_topk_scratch, nc_expert_tc_ok(g.sm_version));
+            for (int t0 = 0; !c2 && t0 < T; t0 += tile) {
                 const int tc = std::min(tile, T - t0);
                 nc_dsa_indexer_topk(g.d_idx_q + (size_t)t0 * idx_q_stride,
                                     p_iw + (size_t)t0 * idx_w_dim,
@@ -2498,7 +2511,15 @@ struct NcEngine::Impl {
         const int mqa_max_kv = sparse_ptr ? cfg.dsa_topk : (pos_start + T);
         const bool mqa_uses_merge = (cfg.head_dim != 256 || (cfg.n_heads & 15) != 0) || (T == 1 && mqa_max_kv >= 512);
         uint8_t* wo_q8 = (T == 1 && mqa_uses_merge && nc_qtype_is_kquant(d.wo.qtype)) ? g.d_act_q8 : nullptr;
-        nc_mqa_attention(p_q, c.k_cache, c.v_cache, sparse_ptr, cfg.dsa_topk,
+        if (c2) {
+            for (int r = 0; r < 2; ++r) {
+                DsaCache& cr = r ? *c2 : c;
+                nc_mqa_attention(p_q + (size_t)r * q_dim, cr.k_cache, cr.v_cache, (r ? sparse1 : sparse0) ? g.d_idx_topk + (size_t)r * cfg.dsa_topk : nullptr,
+                                 cfg.dsa_topk, g.d_dsa_o + (size_t)r * q_dim, g.d_attn_split_o, g.d_attn_split_ml,
+                                 r ? pos2 : pos_start, 1, cfg.n_heads, cfg.head_dim, g.stream, nullptr, cr.kv_type,
+                                 nc_tc_ok(g.sm_version) || nc_expert_tc_ok(g.sm_version));
+            }
+        } else nc_mqa_attention(p_q, c.k_cache, c.v_cache, sparse_ptr, cfg.dsa_topk,
                          g.d_dsa_o, g.d_attn_split_o, g.d_attn_split_ml,
                          pos_start, T, cfg.n_heads, cfg.head_dim, g.stream, wo_q8, c.kv_type,
                          nc_tc_ok(g.sm_version) || nc_expert_tc_ok(g.sm_version));
@@ -2507,7 +2528,8 @@ struct NcEngine::Impl {
 
     void run_gdp_mixer(GpuCtx& g, const GdpWeights& w, GdpState& st, const NcConfig& cfg,
                        const __nv_bfloat16* x_in, __nv_bfloat16* x_out, int T,
-                       const uint8_t* x_q8_pre = nullptr) {
+                       const uint8_t* x_q8_pre = nullptr, GdpState* st2 = nullptr) {
+        // st2: two rows of two conversations, row 1 uses state st2
         const int dq = cfg.gdp_q_dim();
         const int dk = cfg.gdp_k_dim();
         const int dv = cfg.gdp_v_dim();
@@ -2582,6 +2604,14 @@ struct NcEngine::Impl {
 
         g_prof.mark("GDP: linear in", g.stream);
         if (rows) nc_gdp_conv_rows(p_q, q_c, st.q_conv, w.q_conv1d, dq, sq, p_k, k_c, st.k_conv, w.k_conv1d, dk, sk, p_v, v_c, st.v_conv, w.v_conv1d, dv, sv, T, g.stream);
+        else if (st2) {
+            for (int r = 0; r < 2; ++r) {
+                GdpState& s = r ? *st2 : st;
+                nc_gdp_conv1d_silu_qkv(p_q + r * dq, g.d_gdp_q_c + r * dq, s.q_conv, w.q_conv1d, dq,
+                                       p_k + r * dk, g.d_gdp_k_c + r * dk, s.k_conv, w.k_conv1d, dk,
+                                       p_v + r * dv, g.d_gdp_v_c + r * dv, s.v_conv, w.v_conv1d, dv, 1, g.stream, nullptr, nullptr, nullptr);
+            }
+        }
         else nc_gdp_conv1d_silu_qkv(p_q, g.d_gdp_q_c, st.q_conv, w.q_conv1d, dq,
                                p_k, g.d_gdp_k_c, st.k_conv, w.k_conv1d, dk,
                                p_v, g.d_gdp_v_c, st.v_conv, w.v_conv1d, dv,
@@ -2601,7 +2631,14 @@ struct NcEngine::Impl {
         const bool use_wy = (T >= wy_min_t && !rec && g.d_gdp_wy != nullptr &&
                              cfg.gdp_qk_head_dim == 128 && cfg.gdp_v_head_dim == 64 &&
                              cfg.gdp_num_householder == 3);
-        if (!use_wy ||
+        if (st2) {
+            const int dout = cfg.gdp_n_v_heads * cfg.gdp_v_head_dim;
+            for (int r = 0; r < 2; ++r)
+                nc_gdp_recurrence(q_c + r * dq, k_c + r * dk, v_c + r * dv, p_d + r * dd, p_b + r * db,
+                                  w.A_log, w.dt_bias, (r ? *st2 : st).ssm, g.d_gdp_o + r * dout,
+                                  1, cfg.gdp_n_v_heads, cfg.gdp_qk_head_dim, cfg.gdp_v_head_dim,
+                                  cfg.gdp_num_householder, cfg.gdp_decay_lower_bound, g.stream, nullptr, cfg.is_gguf, cfg.gdp_hh_outer);
+        } else if (!use_wy ||
             !nc_gdp_wy_prefill(g.cublas, g.d_gdp_wy, g.gdp_wy_bytes,
                                q_c, k_c, v_c,
                                p_d, p_b, w.A_log, w.dt_bias, st.ssm, g.d_gdp_o,
@@ -5207,13 +5244,21 @@ bool NcEngine::forward_and_sample(const int* token_ids, int T,
         return forward_tokens(token_ids, T, false, nullptr, out_id, err);
     }
     if (!forward_tokens(token_ids, T, true, nullptr, nullptr, err)) return false;
+    return sample_row(0, NcSamplingParams{temp, top_p, min_p, top_k}, rng_seed, out_id, err);
+}
 
+// Samples the next token from row `row` of the output scores on the GPU.
+bool NcEngine::sample_row(int row, const NcSamplingParams& sp, uint64_t rng_seed, int* out_id, std::string& err) {
+    (void)err;
+    const float temp = sp.temp, top_p = sp.top_p, min_p = sp.min_p;
+    const int top_k = sp.top_k;
     auto& gl = impl_->gpus.back();
     NC_CUDA_CHECK(cudaSetDevice(gl.dev_id));
     const int V = cfg_.vocab_size;
+    const float* scores = gl.d_logits + (size_t)row * V;
 
     if (top_p >= 1.0f && top_k <= 0) {
-        nc_sample_gumbel_f32(gl.d_logits, V, temp, min_p, rng_seed,
+        nc_sample_gumbel_f32(scores, V, temp, min_p, rng_seed,
                              gl.d_argmax_id, gl.d_argmax_val, gl.stream);
         int32_t pred = 0;
         NC_CUDA_CHECK(cudaMemcpyAsync(&pred, gl.d_argmax_id, sizeof(int32_t), cudaMemcpyDeviceToHost, gl.stream));
@@ -5223,7 +5268,7 @@ bool NcEngine::forward_and_sample(const int* token_ids, int T,
     }
 
     constexpr int MAX_CAND = 1024;
-    nc_filter_logits_f32(gl.d_logits, V, temp, min_p, gl.d_argmax_val,
+    nc_filter_logits_f32(scores, V, temp, min_p, gl.d_argmax_val,
                          gl.d_cand_cnt, gl.d_cand_val, gl.d_cand_id, MAX_CAND, gl.stream);
     int32_t cnt = 0;
     NC_CUDA_CHECK(cudaMemcpyAsync(&cnt, gl.d_cand_cnt, sizeof(int32_t), cudaMemcpyDeviceToHost, gl.stream));
@@ -5240,7 +5285,7 @@ bool NcEngine::forward_and_sample(const int* token_ids, int T,
         for (int i = 0; i < cnt; ++i) cands.push_back({vals[(size_t)i], ids[(size_t)i]});
     } else {
         std::vector<float> logits((size_t)V);
-        NC_CUDA_CHECK(cudaMemcpyAsync(logits.data(), gl.d_logits, (size_t)V * sizeof(float), cudaMemcpyDeviceToHost, gl.stream));
+        NC_CUDA_CHECK(cudaMemcpyAsync(logits.data(), scores, (size_t)V * sizeof(float), cudaMemcpyDeviceToHost, gl.stream));
         NC_CUDA_CHECK(cudaStreamSynchronize(gl.stream));
         float max_l = logits[0];
         for (int i = 1; i < V; ++i) if (logits[(size_t)i] > max_l) max_l = logits[(size_t)i];
@@ -5298,6 +5343,38 @@ bool NcEngine::forward_and_sample(const int* token_ids, int T,
     return true;
 }
 
+bool NcEngine::forward_pair(int slot_b, const int tok[2], const NcSamplingParams sp[2], const uint64_t seed[2], int out[2], std::string& err) {
+    if (slot_b == active_slot_ || slot_b < 0 || slot_b >= (int)impl_->parked.size()) { err = "forward_pair: bad slot"; return false; }
+    auto& other = impl_->parked[(size_t)slot_b];
+    if (other.cur_pos + 1 > opts_.max_ctx) { err = "context overflow in the second conversation"; return false; }
+    const NcStats before = stats_;
+    impl_->pair = &other;
+    impl_->defer_final_sync = true;   // the output scores below go on the same stream and end in one sync
+    const bool ok = forward_input_impl(tok, nullptr, 2, false, nullptr, nullptr, err);
+    impl_->defer_final_sync = false;
+    impl_->pair = nullptr;
+    if (!ok) return false;
+    // half of the pass's expert counts belong to each conversation
+    auto split = [&](uint64_t NcStats::*f) { const uint64_t d = stats_.*f - before.*f; stats_.*f -= d / 2; other.stats.*f += d / 2; };
+    split(&NcStats::total_expert_lookups); split(&NcStats::vram_expert_hits); split(&NcStats::cpu_expert_misses);
+
+    auto& gl = impl_->gpus.back();
+    NC_CUDA_CHECK(cudaSetDevice(gl.dev_id));
+    const uint8_t* q8 = impl_->is_gguf && nc_qtype_is_kquant(gl.output_w.qtype) ? gl.d_act_q8 : nullptr;
+    nc_linear_f32(gl.cublas, gl.d_final_h, gl.output_w, gl.d_logits, 2, gl.d_fp8_deq, gl.stream, q8, gl.d_act_q8, gl.fp8_deq_elems);
+    int32_t best[2] = {0, 0};
+    for (int r = 0; r < 2; ++r) if (sp[r].temp <= 0.0f)
+        nc_argmax_f32(gl.d_logits + (size_t)r * cfg_.vocab_size, cfg_.vocab_size, gl.d_argmax_id + r, gl.d_argmax_val + r, gl.stream);
+    if (sp[0].temp <= 0.0f || sp[1].temp <= 0.0f)
+        NC_CUDA_CHECK(cudaMemcpyAsync(best, gl.d_argmax_id, 2 * sizeof(int32_t), cudaMemcpyDeviceToHost, gl.stream));
+    NC_CUDA_CHECK(cudaStreamSynchronize(gl.stream));
+    for (int r = 0; r < 2; ++r) {
+        if (sp[r].temp <= 0.0f) out[r] = best[r];
+        else if (!sample_row(r, sp[r], seed[r], &out[r], err)) return false;
+    }
+    return true;
+}
+
 bool NcEngine::forward_embeddings_bf16(const uint16_t* emb_bf16, int T,
                                        bool need_full_logits,
                                        std::vector<float>* out_last_logits,
@@ -5316,7 +5393,8 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
         err = "forward_input_impl: both token_ids and emb_bf16 are null";
         return false;
     }
-    if (cur_pos_ + T > opts_.max_ctx) {
+    Impl::SlotState* const pr = impl_->pair;   // two conversations, one token each
+    if (cur_pos_ + (pr ? 1 : T) > opts_.max_ctx) {
         err = "context overflow: pos=" + std::to_string(cur_pos_) + " + T=" + std::to_string(T) +
               " > max_ctx=" + std::to_string(opts_.max_ctx);
         return false;
@@ -5328,10 +5406,10 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
     static const int shared_chunk = std::max(256, nc_env_int("STRATA_SHARED_CHUNK", 4096));
     int planned = 0;   // the next chunk's size, when its experts are already being copied
     while (done < T) {
-        const int others = other_work_ ? other_work_(T - done) : 0;
+        const int others = other_work_ && !pr ? other_work_(T - done) : 0;
         const int max_chunk = others == 2 ? std::min(opts_.max_chunk, shared_chunk) : opts_.max_chunk;
         int chunk = planned > 0 ? planned : nc_next_chunk(T - done, max_chunk);
-        if (!impl_->ensure_kv_mapped(cur_pos_ + chunk, cfg_, opts_, stats_, err)) return false;
+        if (!impl_->ensure_kv_mapped(cur_pos_ + (pr ? 1 : chunk), cfg_, opts_, stats_, err)) return false;
         bool is_last_chunk = (done + chunk == T);
         const int H = cfg_.dim;
         const int R = cfg_.num_residuals;
@@ -5339,7 +5417,8 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
 
         // Update physical DSA KV token map and invalidate any prefix checkpoints whose KV range is overwritten
         impl_->prefix_kv.on_trunk_write(cur_pos_, token_ids ? (token_ids + done) : nullptr,
-                                        chunk, impl_->checkpoints);
+                                        pr ? 1 : chunk, impl_->checkpoints);
+        if (pr) pr->prefix_kv.on_trunk_write(pr->cur_pos, token_ids + 1, 1, pr->checkpoints);
 
         if (token_ids) {
             impl_->stage_token_embeddings(token_ids + done, chunk, H, cfg_.vocab_size, impl_->h_emb_stage);
@@ -5460,10 +5539,12 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
                     }
                     if (spec.mixer == MixerKind::GDP) {
                         impl_->run_gdp_mixer(g, bw.gdp, impl_->gdp_states[(size_t)spec.gdp_idx],
-                                             cfg_, g.d_normed, g.d_mixer_out, chunk, attn_q8);
+                                             cfg_, g.d_normed, g.d_mixer_out, chunk, attn_q8,
+                                             pr ? &pr->gdp_states[(size_t)spec.gdp_idx] : nullptr);
                     } else {
                         impl_->run_dsa_mixer(g, bw.dsa, impl_->dsa_caches[(size_t)spec.dsa_idx],
-                                             cfg_, g.d_normed, g.d_mixer_out, cur_pos_, chunk, attn_q8);
+                                             cfg_, g.d_normed, g.d_mixer_out, cur_pos_, chunk, attn_q8,
+                                             pr ? &pr->dsa_caches[(size_t)spec.dsa_idx] : nullptr, pr ? pr->cur_pos : 0);
                     }
                     if (time_mix) { cudaEventRecord(bw.moe.mix_ev[1], g.stream); bw.moe.mix_T = chunk; }
 
@@ -5495,7 +5576,7 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
                 };
                 // GDP blocks do not depend on the position, so their decode / verify segment is the same work every
                 // step: with --cuda-graph it is one graph launch instead of ~20 kernel launches.
-                if (impl_->seg_graphs_on && spec.mixer == MixerKind::GDP && chunk <= 6 && !do_dump) {
+                if (impl_->seg_graphs_on && spec.mixer == MixerKind::GDP && chunk <= 6 && !do_dump && !pr) {
                     const uint64_t key = (uint64_t)b | ((uint64_t)chunk << 16) |
                                          ((uint64_t)(impl_->record_gdp_hist ? 1 : 0) << 24) | ((uint64_t)(dec_q8 ? 1 : 0) << 25);
                     if (spec.ffn == FfnKind::MOE) impl_->commit_moe_promotions(bw.moe);
@@ -5526,7 +5607,8 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
         }
 
         const bool had_prev = (cur_pos_ > 0);
-        cur_pos_ += chunk;
+        cur_pos_ += pr ? 1 : chunk;
+        if (pr) pr->cur_pos += 1;
         auto& gl = impl_->gpus[(size_t)(n_gpus - 1)];
         NC_CUDA_CHECK(cudaSetDevice(gl.dev_id));
         uint8_t* head_q8 = (chunk <= 6 && is_last_chunk && (!token_ids || !impl_->mtp.loaded) &&
@@ -5565,7 +5647,8 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
         }
         g_prof.lap("swapping experts", gl.stream);
         done += chunk;
-        for (int ci = 0; ci < chunk; ++ci) {
+        if (pr) pr->active_tokens.push_back(token_ids[1]);
+        for (int ci = 0; ci < (pr ? 1 : chunk); ++ci) {
             active_tokens_.push_back(token_ids ? token_ids[done - chunk + ci] : -1);
         }
         if (!is_last_chunk && planned == 0 && chunk_gap_ && other_work_ && other_work_(T - done) != 0) {

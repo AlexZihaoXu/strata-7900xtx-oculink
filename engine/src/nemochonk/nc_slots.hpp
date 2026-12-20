@@ -22,6 +22,7 @@ public:
 
     explicit NcTurns(NcEngine& e) : eng(e), slots_((size_t)e.slots()), free_(e.slots()) {
         if (const char* s = std::getenv("STRATA_GAP_SHARE")) share_ = std::max(0.0, std::atof(s));
+        if (const char* s = std::getenv("STRATA_PAIR")) pair_ = std::atoi(s) != 0;
         if (e.slots() > 1) e.set_turn_hooks([this](int left) { return other_work(left); }, [this] { gap(); });
     }
     ~NcTurns() { eng.set_turn_hooks(nullptr, nullptr); }
@@ -67,13 +68,78 @@ public:
         }
         cv_.notify_all();
     }
+    // One writing step. Two conversations that write at the same time meet here and share one pass.
+    struct Step {
+        int slot = 0, tok = 0;
+        NcSamplingParams sp;
+        uint64_t seed = 0;
+        bool reset = false;   // clear the slot's stats first
+        int out = 0, pos = 0;
+        bool ok = false, taken = false, done = false;
+        std::string err;
+        NcStats st;
+    };
+    void write(Step& r) {
+        std::unique_lock<std::mutex> l(m_);
+        auto& me = slots_[(size_t)r.slot];
+        me.phase = WRITING;
+        Step* other = nullptr;
+        if (pair_) {
+            if (waiting_) {
+                other = waiting_;
+                waiting_ = nullptr;
+                other->taken = true;
+            } else if (me.skip > 0) {
+                --me.skip;
+            } else if (other_locked(r.slot) == 2) {
+                waiting_ = &r;
+                cv_.wait_for(l, std::chrono::milliseconds(30), [&] { return r.taken || other_locked(r.slot) != 2; });
+                if (r.taken) {   // the other conversation runs this step too
+                    cv_.wait(l, [&] { return r.done; });
+                    return;
+                }
+                waiting_ = nullptr;
+                if (other_locked(r.slot) == 2) me.skip = 8;   // the other one is slow: do not wait for it at every token
+            }
+        }
+        take_locked(l, r.slot);
+        if (other && other->reset) { eng.select_slot(other->slot); eng.reset_stats(); eng.select_slot(r.slot); }
+        if (r.reset) eng.reset_stats();
+        l.unlock();
+        if (other) {
+            const int tok[2] = {r.tok, other->tok};
+            const NcSamplingParams sp[2] = {r.sp, other->sp};
+            const uint64_t seed[2] = {r.seed, other->seed};
+            int out[2] = {0, 0};
+            r.ok = other->ok = eng.forward_pair(other->slot, tok, sp, seed, out, r.err);
+            other->err = r.err;
+            r.out = out[0];
+            other->out = out[1];
+        } else {
+            r.ok = eng.forward_and_sample(&r.tok, 1, r.sp.temp, r.sp.top_p, r.sp.min_p, r.sp.top_k, r.seed, &r.out, r.err);
+        }
+        l.lock();
+        r.st = eng.stats();
+        r.pos = eng.cur_pos();
+        if (other) {
+            eng.select_slot(other->slot);
+            other->st = eng.stats();
+            other->pos = eng.cur_pos();
+            other->done = true;
+        }
+        ++(other ? shared_steps_ : single_steps_);
+        ++serving_;
+        l.unlock();
+        cv_.notify_all();
+    }
+    void step_counts(uint64_t& shared, uint64_t& single) { std::lock_guard<std::mutex> l(m_); shared = shared_steps_; single = single_steps_; }
     void set_phase(int s, Phase p) { std::lock_guard<std::mutex> l(m_); slots_[(size_t)s].phase = p; }
     int busy_slots() { std::lock_guard<std::mutex> l(m_); return (int)slots_.size() - free_; }
 
     NcEngine& eng;
 
 private:
-    struct Slot { bool busy = false; Phase phase = IDLE; int left = 0; uint64_t used = 0; };
+    struct Slot { bool busy = false; Phase phase = IDLE; int left = 0, skip = 0; uint64_t used = 0; };
 
     void take_locked(std::unique_lock<std::mutex>& l, int s) {
         const uint64_t mine = next_++;
@@ -123,6 +189,9 @@ private:
     int free_ = 0;
     uint64_t next_ = 0, serving_ = 0, clock_ = 0;
     Clock::time_point turn_start_{};
+    bool pair_ = true;                          // STRATA_PAIR=0: writers take turns
+    Step* waiting_ = nullptr;
+    uint64_t shared_steps_ = 0, single_steps_ = 0;
     double share_ = 0.5;   // time left to the others after a chunk, as a share of that chunk's time
 };
 
@@ -154,6 +223,14 @@ public:
     }
     bool forward_and_sample(const int* ids, int T, float temp, float top_p, float min_p, int top_k, uint64_t seed,
                             int* out, std::string& err) {
+        if (T == 1) {
+            NcTurns::Step r;
+            r.slot = slot_; r.tok = ids[0]; r.sp = NcSamplingParams{temp, top_p, min_p, top_k}; r.seed = seed; r.reset = want_reset_;
+            want_reset_ = false;
+            t_.write(r);
+            st_ = r.st; pos_ = r.pos; *out = r.out; err = r.err;
+            return r.ok;
+        }
         Turn r(*this, T);
         return t_.eng.forward_and_sample(ids, T, temp, top_p, min_p, top_k, seed, out, err);
     }

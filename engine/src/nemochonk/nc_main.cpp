@@ -944,6 +944,57 @@ int main(int argc, char** argv) {
                         100.0 * (double)st.vram_expert_hits / (double)std::max<uint64_t>(1, st.total_expert_lookups));
             std::fflush(stdout);
         }
+        if (eng.slots() > 1) {
+            // Two different conversations: each alone, then both in one pass, against each one's own reference answer.
+            std::vector<int> pr[2], rf[2];
+            int nx[2] = {0, 0};
+            bool good = true;
+            auto read2 = [&]() {
+                for (int s = 0; s < 2 && good; ++s) {
+                    eng.select_slot(s);
+                    eng.reset_state();
+                    good = eng.forward_tokens(pr[s].data(), (int)pr[s].size(), false, nullptr, &nx[s], err);
+                }
+                return good;
+            };
+            for (int s = 0; s < 2; ++s) {
+                msgs[0].content = (s ? body.substr(body.size() * 2 / 3) : body.substr(0, body.size() * 2 / 3)) + "\n\nWrite a detailed summary of the material above, in at least 600 words.";
+                pr[s] = tok.encode_chat_v15_messages(msgs, "none", "");
+            }
+            read2();
+            for (int s = 0; s < 2 && good; ++s) {
+                eng.select_slot(s);
+                while (good && (int)rf[s].size() < bench_tg && nx[s] != TekkenTokenizer::ID_EOS) {
+                    rf[s].push_back(nx[s]);
+                    good = eng.forward_tokens(&rf[s].back(), 1, false, nullptr, &nx[s], err);
+                }
+            }
+            const size_t n = std::min(rf[0].size(), rf[1].size());
+            std::printf("[pair] prompts %d and %d tokens, %d steps\n", (int)pr[0].size(), (int)pr[1].size(), (int)n);
+            for (int rep = 0; rep < bench_repeats && good; ++rep) for (int mode = 0; mode < 2 && good; ++mode) {
+                if (!read2()) break;
+                int same[2] = {0, 0};
+                const auto a = std::chrono::steady_clock::now();
+                for (size_t i = 0; i < n && good; ++i) {
+                    const int t2[2] = {rf[0][i], rf[1][i]};
+                    if (mode == 0) {
+                        for (int s = 0; s < 2 && good; ++s) { eng.select_slot(s); good = eng.forward_tokens(&t2[s], 1, false, nullptr, &nx[s], err); }
+                    } else {
+                        NcSamplingParams sp[2];
+                        sp[0].temp = sp[1].temp = 0.0f;
+                        const uint64_t sd[2] = {0, 0};
+                        eng.select_slot(0);
+                        good = eng.forward_pair(1, t2, sp, sd, nx, err);
+                    }
+                    for (int s = 0; s < 2 && i + 1 < n; ++s) same[s] += nx[s] == rf[s][i + 1];
+                }
+                const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - a).count() / (double)n;
+                std::printf("[pair] %s: %.2f ms per step of two tokens, %.1f tok/s together, next tokens as in the reference: %d and %d of %d\n",
+                            mode ? "one shared pass" : "taking turns", ms, 2000.0 / ms, same[0], same[1], (int)n - 1);
+                std::fflush(stdout);
+            }
+            if (!good) { std::fprintf(stderr, "BENCH ERROR: %s\n", err.c_str()); return 1; }
+        }
         return 0;
     }
 
