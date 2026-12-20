@@ -12,7 +12,10 @@ typedef _Float16 nch_h8 __attribute__((ext_vector_type(8)));
 typedef float nch_f8 __attribute__((ext_vector_type(8)));
 #endif
 
-template <bool W1>
+// 0 = one weight at a time through float, 1 = two at a time through a byte table (same values for scale bytes below 140).
+int nc_hip_expert_decode = [] { const char* e = getenv("STRATA_EXPERT_DECODE"); return e ? atoi(e) : 1; }();
+
+template <bool W1, bool PAIRS>
 __global__ void __launch_bounds__(256) k_mxfp4_wmma_hip(
     const __nv_bfloat16* __restrict__ act, const GpuExpertGroup* __restrict__ groups,
     const int32_t* __restrict__ tok_ids, const float* __restrict__ tok_wts,
@@ -55,13 +58,29 @@ __global__ void __launch_bounds__(256) k_mxfp4_wmma_hip(
         #pragma unroll 1
         for (int blk = 0; blk < NCH_K / 32; ++blk) {
             const uint4 wv = *reinterpret_cast<const uint4*>(wr + (kt * (NCH_K / 32) + blk) * 16);
-            const float sc = 0.5f * d_e8m0_to_f32(sr[kt * (NCH_K / 32) + blk]);
+            const float sc = (PAIRS ? 8.0f : 0.5f) * d_e8m0_to_f32(sr[kt * (NCH_K / 32) + blk]);
             const uint32_t w[4] = {wv.x, wv.y, wv.z, wv.w};
             #pragma unroll
             for (int half = 0; half < 2; ++half) {
                 nch_h16 b;
-                #pragma unroll
-                for (int j = 0; j < 16; ++j) b[j] = (_Float16)(d_e2m1_2x_reg(w[half * 2 + (j >> 3)] >> ((j & 7) * 4)) * sc);
+                if constexpr (PAIRS) {
+                    // The f16 forms of 2|w|/16 = {0,1,2,3,4,6,8,12}/16 have a zero low byte, so one byte permute looks up two of them.
+                    typedef _Float16 h2 __attribute__((ext_vector_type(2)));
+                    const _Float16 s1 = (_Float16)sc;
+                    const h2 s2 = {s1, s1};
+                    #pragma unroll
+                    for (int j = 0; j < 8; ++j) {
+                        const uint32_t y = w[half * 2 + (j >> 2)] >> ((j & 3) * 8);
+                        const uint32_t sel = ((y << 8) & 0x700u) | ((y << 20) & 0x07000000u) | 0x000c000cu;
+                        const uint32_t sg = ((y << 12) & 0x8000u) | ((y << 24) & 0x80000000u);
+                        const h2 v = __builtin_bit_cast(h2, __builtin_amdgcn_perm(0x3A383634u, 0x32302C00u, sel) | sg) * s2;
+                        b[2 * j] = v[0];
+                        b[2 * j + 1] = v[1];
+                    }
+                } else {
+                    #pragma unroll
+                    for (int j = 0; j < 16; ++j) b[j] = (_Float16)(d_e2m1_2x_reg(w[half * 2 + (j >> 3)] >> ((j & 7) * 4)) * sc);
+                }
                 #pragma unroll
                 for (int t = 0; t < NCH_T / 16; ++t) {
                     if (t < ntile) {
@@ -91,6 +110,25 @@ __global__ void __launch_bounds__(256) k_mxfp4_wmma_hip(
 #endif
 }
 
+// Test helper: f16 bits of both decoders for every scale byte (blockIdx.x) and weight pair (threadIdx.x), low half = first weight.
+__global__ void k_expert_decode_table(uint32_t* old_bits, uint32_t* new_bits) {
+#if defined(NCH_HAVE_WMMA)
+    typedef _Float16 h2 __attribute__((ext_vector_type(2)));
+    const uint32_t y = threadIdx.x, i = blockIdx.x * 256 + y;
+    const float e = d_e8m0_to_f32((uint8_t)blockIdx.x);
+    const float so = 0.5f * e, sn = 8.0f * e;
+    const h2 a = {(_Float16)(d_e2m1_2x_reg(y) * so), (_Float16)(d_e2m1_2x_reg(y >> 4) * so)};
+    const _Float16 s1 = (_Float16)sn;
+    const h2 s2 = {s1, s1};
+    const uint32_t sel = ((y << 8) & 0x700u) | ((y << 20) & 0x07000000u) | 0x000c000cu;
+    const uint32_t sg = ((y << 12) & 0x8000u) | ((y << 24) & 0x80000000u);
+    const h2 b = __builtin_bit_cast(h2, __builtin_amdgcn_perm(0x3A383634u, 0x32302C00u, sel) | sg) * s2;
+    old_bits[i] = __builtin_bit_cast(uint32_t, a);
+    new_bits[i] = __builtin_bit_cast(uint32_t, b);
+#endif
+}
+void nc_hip_expert_decode_table(uint32_t* old_bits, uint32_t* new_bits) { k_expert_decode_table<<<256, 256, 0, nullptr>>>(old_bits, new_bits); }
+
 static bool nc_hip_tc_shape(int latent_dim, int inter_dim) {
     const int sm = current_device_sm();
     return sm >= 110 && sm < 120 && (latent_dim & 255) == 0 && (inter_dim & 255) == 0;
@@ -100,7 +138,12 @@ static void nc_mxfp4_experts_wmma_hip(const __nv_bfloat16* latent_in, const GpuE
                                       const int32_t* toks, const float* wts, __nv_bfloat16* inter, float* accum,
                                       int L, int I, float clamp_scale, cudaStream_t stream) {
     dim3 g1(I / 128, n_groups), g2(L / 128, n_groups);
-    k_mxfp4_wmma_hip<true><<<g1, 256, 0, stream>>>(latent_in, d_groups, toks, wts, inter, accum, I, L, clamp_scale, 1.0f / clamp_scale);
-    k_mxfp4_wmma_hip<false><<<g2, 256, 0, stream>>>(inter, d_groups, toks, wts, inter, accum, L, I, clamp_scale, 1.0f / clamp_scale);
+    if (nc_hip_expert_decode) {
+        k_mxfp4_wmma_hip<true, true><<<g1, 256, 0, stream>>>(latent_in, d_groups, toks, wts, inter, accum, I, L, clamp_scale, 1.0f / clamp_scale);
+        k_mxfp4_wmma_hip<false, true><<<g2, 256, 0, stream>>>(inter, d_groups, toks, wts, inter, accum, L, I, clamp_scale, 1.0f / clamp_scale);
+        return;
+    }
+    k_mxfp4_wmma_hip<true, false><<<g1, 256, 0, stream>>>(latent_in, d_groups, toks, wts, inter, accum, I, L, clamp_scale, 1.0f / clamp_scale);
+    k_mxfp4_wmma_hip<false, false><<<g2, 256, 0, stream>>>(inter, d_groups, toks, wts, inter, accum, L, I, clamp_scale, 1.0f / clamp_scale);
 }
 #endif

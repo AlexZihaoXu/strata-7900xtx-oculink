@@ -2780,6 +2780,135 @@ static bool test_mqa_tiled_tc_parity() {
     return ok;
 }
 
+#if defined(STRATA_USE_HIP)
+namespace strata::nemochonk { extern int nc_hip_expert_decode; void nc_hip_expert_decode_table(uint32_t*, uint32_t*); }
+// The model's expert shape (768 -> 4096 -> 768), many experts per launch: both weight decoders must agree, and how long each takes.
+static bool test_expert_decode_bench() {
+    const int L = 768, I = 4096, X = 64;
+    bool ok = true;
+    {
+        uint32_t *d0, *d1; std::vector<uint32_t> h0(65536), h1(65536);
+        cudaMalloc(&d0, 65536 * 4); cudaMalloc(&d1, 65536 * 4);
+        strata::nemochonk::nc_hip_expert_decode_table(d0, d1);
+        cudaDeviceSynchronize();
+        cudaMemcpy(h0.data(), d0, 65536 * 4, cudaMemcpyDeviceToHost); cudaMemcpy(h1.data(), d1, 65536 * 4, cudaMemcpyDeviceToHost);
+        cudaFree(d0); cudaFree(d1);
+        auto half = [](uint32_t b) { b &= 0xffffu; const int ex = (b >> 10) & 31, m = b & 1023; const double v = ex == 31 ? (m ? NAN : INFINITY) : ex ? std::ldexp(1024 + m, ex - 25) : std::ldexp(m, -24); return (b & 0x8000u) ? -v : v; };
+        int shown = 0, lo = 256, hi = -1;
+        for (int e = 0; e < 256; ++e) {
+            int n = 0; double a = 0, b = 0; int yy = 0;
+            for (int y = 0; y < 256; ++y) for (int q = 0; q < 2; ++q) {
+                const double o = half(h0[e * 256 + y] >> (16 * q)), w = half(h1[e * 256 + y] >> (16 * q));
+                if (!(o == w)) { if (!n++) { a = o; b = w; yy = y; } }
+            }
+            if (n) { ++shown; lo = std::min(lo, e); hi = std::max(hi, e); if (e < 140 || e > 250) std::printf("[CHECK] decode table: scale byte %d: %d of 512 values differ, e.g. pair %d: old %.6g new %.6g\n", e, n, yy, a, b); }
+        }
+        const bool same = lo >= 140;  // from 140 on (weights of 4,096 and more) the f16 scale overflows; the model's largest sampled scale is 124
+        std::printf("[%s] Expert decode table: every weight value equal for scale bytes 0 to %d\n", same ? "PASS/CHECK" : "FAIL", lo - 1);
+        ok &= same;
+    }
+    for (const auto& [cnt, lo] : {std::pair<int, int>{64, 114}, {40, 114}, {12, 114}, {40, 100}}) {  // below 114 weights can be subnormal in f16
+        const int G = 8192 / 64, T = G * cnt;
+        const size_t pb = (size_t)L * I / 2, sb = (size_t)L * I / 32, eb = 2 * (pb + sb);
+        std::mt19937 rng(77);
+        std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+        std::vector<uint8_t> hw(eb * X);
+        for (size_t i = 0; i + 4 <= hw.size(); i += 4) { const uint32_t r = rng(); std::memcpy(&hw[i], &r, 4); }
+        for (int x = 0; x < X; ++x) for (int k = 0; k < 2; ++k) for (size_t i = 0; i < sb; ++i) hw[x * eb + k * (pb + sb) + pb + i] = (uint8_t)(i % 97 == 0 ? 0 : lo + rng() % (122 - lo));
+        std::vector<uint16_t> hl((size_t)T * L);
+        for (auto& v : hl) v = f32_to_bf16(dist(rng) * 8.0f);
+        std::vector<int32_t> ht(T); std::vector<float> hwt(T, 0.25f);
+        for (int t = 0; t < T; ++t) ht[t] = t;
+        uint8_t* dw; __nv_bfloat16 *dl, *di; float *da, *dwt; int32_t* dt; GpuExpertGroup* dg;
+        cudaMalloc(&dw, hw.size()); cudaMalloc(&dl, hl.size() * 2); cudaMalloc(&di, (size_t)T * I * 2);
+        cudaMalloc(&da, (size_t)T * L * 4); cudaMalloc(&dt, T * 4); cudaMalloc(&dwt, T * 4); cudaMalloc(&dg, G * sizeof(GpuExpertGroup));
+        std::vector<GpuExpertGroup> hg;
+        for (int g = 0; g < G; ++g) { const uint8_t* p = dw + (g % X) * eb; hg.push_back({p, p + pb, p + pb + sb, p + 2 * pb + sb, g * cnt, cnt}); }
+        cudaMemcpy(dw, hw.data(), hw.size(), cudaMemcpyHostToDevice); cudaMemcpy(dl, hl.data(), hl.size() * 2, cudaMemcpyHostToDevice);
+        cudaMemcpy(dt, ht.data(), T * 4, cudaMemcpyHostToDevice); cudaMemcpy(dwt, hwt.data(), T * 4, cudaMemcpyHostToDevice);
+        cudaMemcpy(dg, hg.data(), G * sizeof(GpuExpertGroup), cudaMemcpyHostToDevice);
+        std::vector<float> out[2]; float ms[2] = {0, 0}; double self[2] = {0, 0};
+        const int keep = strata::nemochonk::nc_hip_expert_decode;
+        cudaEvent_t e0, e1; cudaEventCreate(&e0); cudaEventCreate(&e1);
+        for (int it = 0; it < 60; ++it) nc_mxfp4_experts_gpu_grouped(dl, dg, G, dt, dwt, di, da, L, I, 16.0f, nullptr, true);  // raise the clocks first
+        for (int round = 0; round < 2; ++round) for (int m = 0; m < 2; ++m) {
+            strata::nemochonk::nc_hip_expert_decode = m;
+            cudaMemset(da, 0, (size_t)T * L * 4);
+            std::vector<float> each;
+            for (int it = 0; it < 21; ++it) {
+                cudaEventRecord(e0);
+                nc_mxfp4_experts_gpu_grouped(dl, dg, G, dt, dwt, di, da, L, I, 16.0f, nullptr, true);
+                cudaEventRecord(e1); cudaEventSynchronize(e1);
+                float one = 0; cudaEventElapsedTime(&one, e0, e1); each.push_back(one);
+            }
+            std::sort(each.begin(), each.end()); ms[m] = each[10] * 20;  // median
+            std::vector<float> now((size_t)T * L); cudaMemcpy(now.data(), da, (size_t)T * L * 4, cudaMemcpyDeviceToHost);
+            if (round) for (size_t i = 0; i < now.size(); ++i) self[m] = std::max(self[m], (double)std::abs(now[i] - out[m][i]));
+            out[m] = now;
+        }
+        if (cnt == 40) {  // where do they part? One launch each, first and second matrix apart, against exact sums on the CPU
+            std::vector<uint16_t> in[2]; std::vector<float> ac[2];
+            for (int m = 0; m < 2; ++m) {
+                strata::nemochonk::nc_hip_expert_decode = m;
+                cudaMemset(da, 0, (size_t)T * L * 4); cudaMemset(di, 0, (size_t)T * I * 2);
+                nc_mxfp4_experts_gpu_grouped(dl, dg, G, dt, dwt, di, da, L, I, 16.0f, nullptr, true);
+                cudaDeviceSynchronize();
+                in[m].resize((size_t)T * I); ac[m].resize((size_t)T * L);
+                cudaMemcpy(in[m].data(), di, in[m].size() * 2, cudaMemcpyDeviceToHost); cudaMemcpy(ac[m].data(), da, ac[m].size() * 4, cudaMemcpyDeviceToHost);
+            }
+            size_t ni = 0, na = 0; int shown = 0;
+            for (size_t i = 0; i < in[0].size(); ++i) ni += bf16_to_f32(in[0][i]) != bf16_to_f32(in[1][i]);
+            for (size_t i = 0; i < ac[0].size(); ++i) na += ac[0][i] != ac[1][i];
+            std::printf("[CHECK] one launch: first matrix %zu of %zu values differ, second %zu of %zu\n", ni, in[0].size(), na, ac[0].size());
+            const double mag[8] = {0, 0.5, 1, 1.5, 2, 3, 4, 6};
+            {   // second matrix against exact sums, each version with its own first-matrix output
+                double e2[2] = {0, 0}, worst[2] = {0, 0}, ref2 = 0; int n = 0;
+                for (int t = 0; t < T; t += 37) for (int r = t % 5; r < L; r += 41, ++n) {
+                    const uint8_t* ew = hw.data() + (size_t)((t / cnt) % X) * eb + pb + sb;
+                    for (int m = 0; m < 2; ++m) {
+                        double sum = 0;
+                        for (int k = 0; k < I; ++k) {
+                            const int nb = (ew[(size_t)r * I / 2 + k / 2] >> ((k & 1) * 4)) & 15, sc = ew[pb + (size_t)r * I / 32 + k / 32];
+                            sum += (nb & 8 ? -1 : 1) * mag[nb & 7] * (sc ? std::ldexp(1.0, sc - 127) : 0.0) * bf16_to_f32(in[m][(size_t)t * I + k]);
+                        }
+                        const double err = std::abs(ac[m][(size_t)t * L + r] - 0.25 * sum);
+                        e2[m] += err * err; worst[m] = std::max(worst[m], err);
+                        if (!m) ref2 += 0.0625 * sum * sum;
+                    }
+                }
+                const bool close = e2[1] <= 1.21 * e2[0] && std::sqrt(e2[1] / n) < 1e-5 * std::sqrt(ref2 / n);
+                ok &= close;
+                std::printf("[%s] Expert decode against exact sums, %d values: old rms error %.4g worst %.4g | new rms %.4g worst %.4g | typical value %.4g\n", close ? "PASS/CHECK" : "FAIL", n, std::sqrt(e2[0] / n), worst[0], std::sqrt(e2[1] / n), worst[1], std::sqrt(ref2 / n));
+            }
+            for (size_t i = 0; i < in[0].size() && shown < 6; ++i) {
+                if (bf16_to_f32(in[0][i]) == bf16_to_f32(in[1][i])) continue;
+                const int t = (int)(i / I), r = (int)(i % I); const uint8_t* ew = hw.data() + (size_t)((t / cnt) % X) * eb;
+                double sum = 0, big = 0;
+                for (int k = 0; k < L; ++k) {
+                    const int nb = (ew[(size_t)r * L / 2 + k / 2] >> ((k & 1) * 4)) & 15, sb_ = ew[pb + (size_t)r * L / 32 + k / 32];
+                    const double v = (nb & 8 ? -1 : 1) * mag[nb & 7] * (sb_ ? std::ldexp(1.0, sb_ - 127) : 0.0) * bf16_to_f32(hl[(size_t)t * L + k]);
+                    sum += v; big = std::max(big, std::abs(v));
+                }
+                const double c = sum > 0 ? 16.0 * std::tanh(sum / 16.0) : 0.0;
+                std::printf("[CHECK]   token %d row %d: exact sum %.9g, before squaring %.9g, squared %.9g | old %.9g new %.9g\n", t, r, sum, c, c * c, bf16_to_f32(in[0][i]), bf16_to_f32(in[1][i]));
+                ++shown;
+            }
+        }
+        strata::nemochonk::nc_hip_expert_decode = keep;
+        double md = 0, mx = 0;
+        for (size_t i = 0; i < out[0].size(); ++i) { md = std::max(md, (double)std::abs(out[0][i] - out[1][i])); mx = std::max(mx, (double)std::abs(out[0][i])); }
+        const bool pass = mx > 0 && md < 5e-3 * mx;  // the sums round differently in the last bits, see the exact-sum check
+        const double tf = 2.0 * 2 * L * I * T / 1e12;
+        std::printf("[%s] Expert decode (%d groups x %d tokens, scales from %d): max diff %.3g of %.3g (old against itself %.3g, new %.3g) | old %.3f ms (%.1f TFLOPS), new %.3f ms (%.1f TFLOPS), %.2fx\n", pass ? "PASS/CHECK" : "FAIL", G, cnt, lo, md, mx, self[0], self[1],
+                    ms[0] / 20, tf / (ms[0] / 20e3), ms[1] / 20, tf / (ms[1] / 20e3), ms[0] / ms[1]);
+        ok &= pass;
+        cudaEventDestroy(e0); cudaEventDestroy(e1);
+        cudaFree(dw); cudaFree(dl); cudaFree(di); cudaFree(da); cudaFree(dt); cudaFree(dwt); cudaFree(dg);
+    }
+    return ok;
+}
+#endif
+
 static bool test_gdp_warp_fast_paths() {
     bool ok = true;
     /* 1. nc_gdp_recurrence with ssm_hist != nullptr (MTP rollback snapshots) + hh_outer + prebaked A */
@@ -2970,6 +3099,9 @@ int main() {
     ok &= test_gdp_recurrence_parity();
     ok &= test_gdp_warp_fast_paths();
     ok &= test_gdp_wy_prefill_parity();
+#if defined(STRATA_USE_HIP)
+    ok &= test_expert_decode_bench();
+#endif
     ok &= test_dsa_radix_topk_and_mqa();
     ok &= test_fp8_block32_linear();
     ok &= test_prefill_bf16_f16_linear();
