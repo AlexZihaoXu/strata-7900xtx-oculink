@@ -3386,13 +3386,25 @@ struct NcEngine::Impl {
     float heat_w = 1.0f;
     int   adapt_since = 0;
 
+    float* d_draft_p = nullptr;                                        // confidence of a draft, for nc_top1_prob_f32
+    const float mtp_min_p = (float)nc_env_int("STRATA_MTP_MIN_P", 0) / 100.0f;  // drafts below this probability (in %) are not tried
+    const bool  mtp_log = nc_env_int("STRATA_MTP_LOG", 0) != 0;
+    int         mtp_checked = 0;
+
+    // Every layer with experts, the draft head's last.
+    std::vector<MoeLayerWeights*> moe_layers() {
+        std::vector<MoeLayerWeights*> v;
+        for (auto& bw : blocks) if (bw.spec.ffn == FfnKind::MOE) v.push_back(&bw.moe);
+        if (!mtp.moe.expert_to_slot.empty()) v.push_back(&mtp.moe);
+        return v;
+    }
+
     void heat_begin(int T) {  // before each chunk or written token
         if (!adapt_on) return;
         heat_w = T >= 32 ? 1.0f : adapt_decode_w;
         const float keep = T >= 32 ? (float)std::exp(-(double)T / 16384.0) : 1.0f;
-        for (auto& bw : blocks) {
-            if (bw.spec.ffn != FfnKind::MOE) continue;
-            MoeLayerWeights& m = bw.moe;
+        for (MoeLayerWeights* mp : moe_layers()) {
+            MoeLayerWeights& m = *mp;
             if (m.heat.empty()) m.heat.assign(m.expert_to_slot.size(), 0.0f);
             if (keep < 1.0f) { for (float& h : m.heat) h *= keep; m.heat_T *= keep; }
             m.heat_T += (double)T * heat_w;
@@ -3415,9 +3427,9 @@ struct NcEngine::Impl {
         std::vector<Batch> batches;
         double uses = 0.0, hit0 = 0.0, hit1 = 0.0;
         int n_swaps = 0;
-        for (auto& bw : blocks) {
-            MoeLayerWeights& m = bw.moe;
-            if (bw.spec.ffn != FfnKind::MOE || m.heat.empty() || m.heat_T <= 0.0 || m.is_kquant || m.vram_slots <= 0) continue;
+        for (MoeLayerWeights* mp : moe_layers()) {
+            MoeLayerWeights& m = *mp;
+            if (m.heat.empty() || m.heat_T <= 0.0 || m.is_kquant || m.vram_slots <= 0) continue;
             if (m.posted_valid) return;
             std::vector<int> in, out;
             for (int e = 0; e < (int)m.heat.size(); ++e) {
@@ -4670,6 +4682,7 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
             if (!(gl.d_mtp_concat     = gl.dev_alloc<__nv_bfloat16>((size_t)Tmax * 2 * H, err))) return false;
             if (!(gl.d_mtp_x          = gl.dev_alloc<__nv_bfloat16>((size_t)Tmax * H, err))) return false;
             if (!(gl.d_mtp_res        = gl.dev_alloc<__nv_bfloat16>((size_t)Tmax * H, err))) return false;
+            if (!(impl_->d_draft_p = gl.dev_alloc<float>(33, err))) return false;
             impl_->max_eb_total = std::max(impl_->max_eb_total, m.moe.eb.total());
             m.loaded = true;
             placement_.mtp_loaded = true;
@@ -5115,9 +5128,9 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         const auto t0 = std::chrono::steady_clock::now();
         const size_t cells = (size_t)cfg_.expert_latent_dim * cfg_.expert_hidden_dim;
         std::vector<std::pair<MoeLayerWeights*, int>> todo;
-        for (auto& bw : impl_->blocks) {
-            MoeLayerWeights& m = bw.moe;
-            if (bw.spec.ffn != FfnKind::MOE || !m.host_arena || m.is_kquant || m.eb.w2_packed != cells / 2 || m.eb.w2_scale != cells / 32) continue;
+        for (MoeLayerWeights* mp : impl_->moe_layers()) {
+            MoeLayerWeights& m = *mp;
+            if (!m.host_arena || m.is_kquant || m.eb.w2_packed != cells / 2 || m.eb.w2_scale != cells / 32) continue;
             if (!std::all_of(m.slices.begin(), m.slices.end(), [](const HostExpertSlice& s) { return s.fmt == ExpertFmt::MXFP4; })) continue;
             m.w2_cols = true;
             for (int e = 0; e < (int)m.slices.size(); ++e)
@@ -5139,8 +5152,8 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
             NC_CUDA_CHECK(cudaSetDevice(g.dev_id));
             NC_CUDA_CHECK(cudaDeviceSynchronize());
             int n_turned = 0;
-            for (auto& bw : impl_->blocks) {
-                MoeLayerWeights& m = bw.moe;
+            for (MoeLayerWeights* mp : impl_->moe_layers()) {
+                MoeLayerWeights& m = *mp;
                 if (!m.w2_cols || m.vram_slots <= 0) continue;
                 const size_t w1b = m.eb.w1_packed + m.eb.w1_scale, w2b = m.eb.w2_packed + m.eb.w2_scale;
                 for (int s0 = 0; s0 < m.vram_slots; s0 += g.cold_stage_slots) {
@@ -5162,9 +5175,9 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         size_t pinned = 0;
         int n_pin = 0, n_moe = 0;
         NC_CUDA_CHECK(cudaSetDevice(impl_->gpus[0].dev_id));
-        for (auto& bw : impl_->blocks) {
-            MoeLayerWeights& m = bw.moe;
-            if (bw.spec.ffn != FfnKind::MOE || !m.host_arena) continue;
+        for (MoeLayerWeights* mp : impl_->moe_layers()) {
+            MoeLayerWeights& m = *mp;
+            if (!m.host_arena) continue;
             ++n_moe;
             if (pinned + m.host_arena_bytes > cap) continue;
             if (cudaHostRegister(m.host_arena.get(), m.host_arena_bytes, 0) != cudaSuccess) { (void)cudaGetLastError(); break; }
@@ -6046,6 +6059,10 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* 
 
     std::vector<int> draft_ids;
     bool used_lookup = false;
+    bool gated = false;        // the last draft was too unsure and is not in draft_ids
+    float draft_p = 0.0f;
+    const auto t_step = std::chrono::steady_clock::now();
+    auto t_draft = t_step, t_verify = t_step;
     if (have_lookup) {
         impl_->sync_suffix_and_append(active_tokens_, last_token);
         const int max_l = std::clamp(nc_max_verify_drafts(opts_.lookup_max_t, opts_.max_chunk), 1, 5);
@@ -6087,14 +6104,30 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* 
             nc_linear_f32(gl.cublas, gl.d_final_h, gl.output_w, gl.d_logits, 1, gl.d_fp8_deq, gl.stream, nullptr, gl.d_act_q8, gl.fp8_deq_elems);
             nc_argmax_f32(gl.d_logits, cfg_.vocab_size, gl.d_argmax_id, gl.d_argmax_val, gl.stream);
             int pred = 0;
+            const bool want_p = impl_->mtp_min_p > 0.0f || impl_->mtp_log;
+            if (want_p) {
+                nc_top1_prob_f32(gl.d_logits, cfg_.vocab_size, gl.d_argmax_val, impl_->d_draft_p, gl.stream);
+                cudaMemcpyAsync(&draft_p, impl_->d_draft_p, sizeof(float), cudaMemcpyDeviceToHost, gl.stream);
+            }
             cudaMemcpyAsync(&pred, gl.d_argmax_id, sizeof(int32_t), cudaMemcpyDeviceToHost, gl.stream);
             cudaStreamSynchronize(gl.stream);
+            if (impl_->mtp_log && impl_->mtp_checked < 20) {
+                ++impl_->mtp_checked;
+                std::vector<float> lg((size_t)cfg_.vocab_size);
+                cudaMemcpy(lg.data(), gl.d_logits, lg.size() * sizeof(float), cudaMemcpyDeviceToHost);
+                const float mx = *std::max_element(lg.begin(), lg.end());
+                double sum = 0.0;
+                for (float x : lg) sum += std::exp((double)x - mx);
+                std::fprintf(stderr, "[mtp-check] confidence on the GPU %.5f, on the CPU %.5f\n", draft_p, 1.0 / sum);
+            }
+            if (draft_p < impl_->mtp_min_p) { gated = true; break; }
             draft_ids.push_back(pred);
             cur_tok = pred;
         }
     }
 
     // 2. SINGLE batched trunk verify pass on [last_token, draft_0, ..., draft_{k-1}] recording on-device GDP history!
+    if (impl_->mtp_log) t_draft = std::chrono::steady_clock::now();
     if (used_lookup && impl_->mtp.loaded) {
         cudaMemcpyAsync(gl.d_mtp_x, gl.d_saved_last_h, (size_t)H * 2, cudaMemcpyDeviceToDevice, gl.stream);
     }
@@ -6162,6 +6195,12 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* 
         }
     }
 
+    if (impl_->mtp_log && impl_->mtp.loaded) {
+        t_verify = std::chrono::steady_clock::now();
+        auto ms = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
+        std::fprintf(stderr, "[mtp-step] %s drafts %d accepted %d p %.4f draft_ms %.3f verify_ms %.3f\n", used_lookup ? "copy" : gated ? "unsure" : "head",
+                     (int)draft_ids.size(), accepted, draft_p, ms(t_step, t_draft), ms(t_draft, t_verify));
+    }
     if (used_lookup) {
         impl_->suffix_drafter->observe((int)draft_ids.size(), accepted);
         stats_.lookup_drafted += (uint64_t)draft_ids.size();
@@ -6222,6 +6261,8 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* 
                 impl_->run_mtp_batch(gl, cfg_, draft_ids.data(), gl.d_final_h, catchup, nullptr,
                                      opts_.shortcut_overlap, opts_.promote_thresh, stats_);
             }
+        } else if (gated) {
+            m.pos = saved_mtp_pos + accepted + 1;  // the unsure draft's step already put the last token into the head's cache
         } else {
             m.pos = saved_mtp_pos + accepted;
             if (m.pos < opts_.max_ctx && accepted > 0) {

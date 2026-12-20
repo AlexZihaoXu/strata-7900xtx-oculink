@@ -5251,6 +5251,27 @@ __global__ void k_argmax_f32_p2(const float* __restrict__ blk_val, const int32_t
     if (tid == 0) { *out_id = bi; *out_val = bv; }
 }
 
+// Probability of the most likely token: 1 / sum(exp(logit - max)). out[0] is the result, out[1..32] scratch.
+__global__ void k_top1_prob_p1(const float* __restrict__ logits, int V, const float* __restrict__ d_max, float* __restrict__ part) {
+    __shared__ float s_sum[8];
+    const float mx = d_max[0];
+    float sum = 0.0f;
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < V; i += gridDim.x * blockDim.x) sum += expf(logits[i] - mx);
+    for (int off = 16; off > 0; off >>= 1) sum += __shfl_xor_sync(0xFFFFFFFFu, sum, off);
+    if ((threadIdx.x & 31) == 0) s_sum[threadIdx.x >> 5] = sum;
+    __syncthreads();
+    if (threadIdx.x == 0) { float t = 0.0f; for (int i = 0; i < 8; ++i) t += s_sum[i]; part[blockIdx.x] = t; }
+}
+__global__ void k_top1_prob_p2(const float* __restrict__ part, float* __restrict__ out) {
+    float sum = part[threadIdx.x];
+    for (int off = 16; off > 0; off >>= 1) sum += __shfl_xor_sync(0xFFFFFFFFu, sum, off);
+    if (threadIdx.x == 0) out[0] = 1.0f / sum;
+}
+void nc_top1_prob_f32(const float* logits, int V, const float* d_max, float* d_out, cudaStream_t stream) {
+    k_top1_prob_p1<<<32, 256, 0, stream>>>(logits, V, d_max, d_out + 1);
+    k_top1_prob_p2<<<1, 32, 0, stream>>>(d_out + 1, d_out);
+}
+
 void nc_argmax_f32(const float* logits, int V, int32_t* d_out_id, float* d_out_val, cudaStream_t stream) {
     int blocks = 32;
     k_argmax_f32_p1<<<blocks, 256, 0, stream>>>(logits, V, d_out_val + 1, d_out_id + 1);

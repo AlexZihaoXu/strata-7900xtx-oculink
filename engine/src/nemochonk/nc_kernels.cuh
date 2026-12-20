@@ -383,6 +383,7 @@ void nc_sk_gemv_gpu(const uint8_t* weights, int sk_bits,
 
 // Fast GPU argmax for greedy decoding
 void nc_argmax_f32(const float* logits, int V, int32_t* d_out_id, float* d_out_val, cudaStream_t stream);
+void nc_top1_prob_f32(const float* logits, int V, const float* d_max, float* d_out /* [33] */, cudaStream_t stream);
 void nc_sample_gumbel_f32(const float* logits, int V, float temp, float min_p, uint64_t seed,
                           int32_t* d_out_id, float* d_out_val, cudaStream_t stream);
 void nc_filter_logits_f32(const float* logits, int V, float temp, float min_p,
