@@ -2921,6 +2921,49 @@ static bool test_cpu_merge() {
 
 // w2 by column for experts in RAM: CPU and GPU must write the same bytes, turning back must restore them, and both layouts must give the same result.
 // The merged steps for writing give the same bits as the separate ones, also when the result goes straight to host memory. NC_TEST_ONLY=merge.
+static bool test_merged_steps();
+namespace strata::nemochonk { extern int nc_q8_whole; }
+// Q8_0 layers with one lane per whole block: against the old order of sums, and a token's bits do not depend on how many share the pass. NC_TEST_ONLY=q8.
+static bool test_q8_whole() {
+    std::mt19937 rng(2468); std::normal_distribution<float> nd(0.f, 1.f);
+    const int old = strata::nemochonk::nc_q8_whole; bool ok = true; double worst = 0;
+    cublasHandle_t bl; cublasCreate(&bl); cudaStream_t st; cudaStreamCreate(&st);
+    for (auto [N, K] : {std::array<int, 2>{4632, 3072}, {3072, 4096}, {3072, 1536}, {3072, 768}, {768, 3072}, {1025, 12288}, {24, 3072}, {3, 32}, {1031, 1056}}) {
+        const size_t nb = (size_t)N * (K / 32); std::vector<uint8_t> w(nb * 34);
+        for (size_t i = 0; i < nb; ++i) {
+            const uint16_t h = (uint16_t)(0x1400 + rng() % 0x400); std::memcpy(&w[i * 34], &h, 2);  // half-precision scales near 0.001
+            for (int k = 0; k < 32; ++k) w[i * 34 + 2 + k] = (uint8_t)(int8_t)((int)(rng() % 255) - 127);
+        }
+        std::vector<uint16_t> a((size_t)6 * K); for (auto& v : a) v = f32_to_bf16(nd(rng));
+        uint8_t *dw, *img; __nv_bfloat16 *da, *db; float* df;
+        cudaMalloc(&dw, w.size()); cudaMalloc(&img, 6 * nc_act_img_col_bytes(K)); cudaMalloc(&da, a.size() * 2); cudaMalloc(&db, (size_t)6 * N * 2 + 64); cudaMalloc(&df, (size_t)6 * N * 4 + 64);
+        cudaMemcpy(dw, w.data(), w.size(), cudaMemcpyHostToDevice); cudaMemcpy(da, a.data(), a.size() * 2, cudaMemcpyHostToDevice);
+        NcLinearWeight lw{}; lw.N = N; lw.K = K; lw.qtype = NcQuantType::Q8_0; lw.raw = (decltype(lw.raw))dw;
+        std::vector<float> alone;
+        for (int M = 1; M <= 6; ++M) {
+            std::vector<float> f[2]; std::vector<uint16_t> b((size_t)M * N); bool tail = true;
+            for (int m = 0; m < 2; ++m) {
+                strata::nemochonk::nc_q8_whole = m; f[m].resize((size_t)M * N);
+                cudaMemset(df, 0x55, (size_t)6 * N * 4 + 64); cudaMemset(db, 0x55, (size_t)6 * N * 2 + 64);
+                nc_kquant_linear_f32(bl, da, nullptr, lw, df, M, nullptr, img, st, 0);
+                nc_kquant_linear(bl, da, nullptr, lw, db, M, nullptr, img, st, 0);
+                cudaStreamSynchronize(st);
+                cudaMemcpy(f[m].data(), df, f[m].size() * 4, cudaMemcpyDeviceToHost); cudaMemcpy(b.data(), db, b.size() * 2, cudaMemcpyDeviceToHost);
+                uint32_t t[2]; cudaMemcpy(&t[0], df + (size_t)M * N, 4, cudaMemcpyDeviceToHost); cudaMemcpy(&t[1], db + (size_t)M * N, 4, cudaMemcpyDeviceToHost);
+                tail &= t[0] == 0x55555555u && t[1] == 0x55555555u;
+            }
+            double d = 0, n = 0; bool same = true, bf = true;
+            for (size_t i = 0; i < f[0].size(); ++i) { d += std::pow((double)f[0][i] - f[1][i], 2); n += std::pow((double)f[0][i], 2); bf &= b[i] == f32_to_bf16(f[1][i]); }
+            if (M == 1) alone = f[1]; else same = !std::memcmp(alone.data(), f[1].data(), (size_t)N * 4);
+            const double e = std::sqrt(d / std::max(n, 1e-30)); worst = std::max(worst, e);
+            if (!(e < 2e-6 && n > 0 && same && bf && tail)) { ok = false; std::printf("  %d x %d, %d tokens: error %.2e, same bits as alone %d, bf16 %d, nothing past the end %d\n", N, K, M, e, same, bf, tail); }
+        }
+        cudaFree(dw); cudaFree(img); cudaFree(da); cudaFree(db); cudaFree(df);
+    }
+    strata::nemochonk::nc_q8_whole = old; cudaStreamDestroy(st); cublasDestroy(bl);
+    std::printf("[%s] Q8 layers, one lane per block: largest relative difference from the old order %.1e, a token's bits do not depend on the others: %s\n", ok ? "PASS" : "FAIL", worst, ok ? "yes" : "see above");
+    return ok;
+}
 static bool test_merged_steps() {
     const int H = 768, E = 512, K = 10, TM = 6;
     std::mt19937 rng(4321); std::normal_distribution<float> nd(0.f, 1.f);
@@ -3556,6 +3599,7 @@ int main() {
     if (const char* only = std::getenv("NC_TEST_ONLY"); only && !std::strcmp(only, "gemm")) return test_big_gemm() ? 0 : 1;
     if (const char* only = std::getenv("NC_TEST_ONLY"); only && !std::strcmp(only, "xgroup")) return test_expert_groups() ? 0 : 1;
     if (const char* only = std::getenv("NC_TEST_ONLY"); only && !std::strcmp(only, "cols")) return test_w2_cols() ? 0 : 1;
+    if (const char* only = std::getenv("NC_TEST_ONLY"); only && !std::strcmp(only, "q8")) return test_q8_whole() ? 0 : 1;
     if (const char* only = std::getenv("NC_TEST_ONLY"); only && !std::strcmp(only, "merge")) return test_merged_steps() ? 0 : 1;
     if (const char* only = std::getenv("NC_TEST_ONLY"); only && !std::strcmp(only, "cpu")) return test_cpu_merge() ? 0 : 1;
     if (const char* only = std::getenv("NC_TEST_ONLY"); only && !std::strcmp(only, "wy")) return (test_gdp_wy_large(0, 8192, true) & test_gdp_wy_large(1, 8192, true) & test_gdp_wy_large(1, 8192, false) & test_gdp_wy_large(1, 4097, true) & test_gdp_wy_large(1, 555, false)) ? 0 : 1;
@@ -3574,6 +3618,7 @@ int main() {
     ok &= test_cpu_merge();
     ok &= test_w2_cols();
     ok &= test_merged_steps();
+    ok &= test_q8_whole();
     ok &= test_gdp_wy_large(0, 8192, true) & test_gdp_wy_large(1, 8192, true) & test_gdp_wy_large(1, 8192, false) & test_gdp_wy_large(1, 4097, true) & test_gdp_wy_large(1, 555, false);
 #if defined(STRATA_USE_HIP)
     ok &= test_expert_decode_bench();

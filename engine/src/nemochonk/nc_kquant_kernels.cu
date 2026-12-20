@@ -3,11 +3,16 @@
 #include "nc_kernels.cuh"
 #include "strata/kernels/dp4a.hpp"
 
+#include <cstdlib>
 #include <algorithm>
 #include <cstdio>
 #include <type_traits>
 
 namespace strata::nemochonk {
+
+// STRATA_Q8_WHOLE=0: the Q8_0 GEMV with two lanes per block
+int nc_q8_whole = [] { const char* v = std::getenv("STRATA_Q8_WHOLE"); return v ? std::atoi(v) : 1; }();
+
 
 #if defined(STRATA_USE_HIP)
 bool nc_hip_gemm_bf16(const __nv_bfloat16* A, const __nv_bfloat16* W, __nv_bfloat16* C, int M, int N, int K, cudaStream_t stream);  // nc_hip_gemm.inc
@@ -699,6 +704,45 @@ __device__ __forceinline__ void warp_dot_q5_1(const uint8_t* const (&wr)[R], int
     }
 }
 
+// Q8_0, one lane per whole 32-weight block: the block's integer sum is exact, and fewer lanes fetch each scale. Used by the dense GEMV below.
+template <int NC, int R>
+__device__ __forceinline__ void warp_dot_q8_0_whole(const uint8_t* const (&wr)[R], int nb, const uint8_t* xb, size_t cs, int K,
+                                                    int nc, int lane, float (&acc)[R][NC]) {
+    #pragma unroll 1
+    for (int b = lane; b < nb; b += 32) {
+        uint32_t w[R][8];
+        float dw[R];
+        #pragma unroll
+        for (int r = 0; r < R; ++r) {
+            const uint8_t* p = wr[r] + (size_t)34 * b;
+            dw[r] = ld_f16_f32(p);
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) w[r][i] = ld_u32_a2(p + 2 + 4 * i);
+        }
+        #pragma unroll
+        for (int j = 0; j < NC; ++j) {
+            if (j < nc) {
+                const uint8_t* xc = xb + (size_t)j * cs;
+                const float da = __ldg(reinterpret_cast<const float*>(xc + K + 4 * b));
+                const int4 a = __ldg(reinterpret_cast<const int4*>(xc + 32 * b));
+                const int4 c = __ldg(reinterpret_cast<const int4*>(xc + 32 * b + 16));
+                #pragma unroll
+                for (int r = 0; r < R; ++r) {
+                    int isum = STRATA_DP4A((int)w[r][0], a.x, 0);
+                    isum = STRATA_DP4A((int)w[r][1], a.y, isum);
+                    isum = STRATA_DP4A((int)w[r][2], a.z, isum);
+                    isum = STRATA_DP4A((int)w[r][3], a.w, isum);
+                    isum = STRATA_DP4A((int)w[r][4], c.x, isum);
+                    isum = STRATA_DP4A((int)w[r][5], c.y, isum);
+                    isum = STRATA_DP4A((int)w[r][6], c.z, isum);
+                    isum = STRATA_DP4A((int)w[r][7], c.w, isum);
+                    acc[r][j] = fmaf((float)isum, dw[r] * da, acc[r][j]);
+                }
+            }
+        }
+    }
+}
+
 template <NcQuantType QT, int NC, int R, bool Smem = false>
 __device__ __forceinline__ void warp_dot_dispatch(const uint8_t* const (&wr)[R], int K, size_t dsz,
                                                   const uint8_t* xb, size_t cs, int nc, int lane,
@@ -732,7 +776,7 @@ __host__ __device__ constexpr size_t kq_row_bytes_ct(int K) {
 // ============================================================================
 // 3. Dense K-Quant GEMV Kernels (M=1 specialized & M=2..4, BF16 or FP32 out)
 // ============================================================================
-template <NcQuantType QT, int NC, int R, typename OutT, int WPB = 4>
+template <NcQuantType QT, int NC, int R, typename OutT, int WPB = 4, bool Whole = false>
 __global__ void __launch_bounds__(WPB * 32, 4)
 k_kquant_gemv(const uint8_t* __restrict__ W,
               const uint8_t* __restrict__ act_img,
@@ -757,7 +801,8 @@ k_kquant_gemv(const uint8_t* __restrict__ W,
         #pragma unroll
         for (int j = 0; j < NC; ++j) acc[r][j] = 0.0f;
 
-    warp_dot_dispatch<QT, NC, R>(wr, K, dsz, act_img, col_bytes, M, lane, acc);
+    if constexpr (Whole) warp_dot_q8_0_whole<NC, R>(wr, K >> 5, act_img, col_bytes, K, M, lane, acc);
+    else warp_dot_dispatch<QT, NC, R>(wr, K, dsz, act_img, col_bytes, M, lane, acc);
 
     #pragma unroll
     for (int r = 0; r < R; ++r) {
@@ -1382,6 +1427,15 @@ void launch_kquant_gemv_t(const uint8_t* W, const uint8_t* act_img, OutT* C,
                           int M, int N, int K, cudaStream_t stream) {
     const size_t dsz = nc_act_img_dsz(K);
     const size_t cs  = nc_act_img_col_bytes(K);
+    if constexpr (QT == NcQuantType::Q8_0) {
+        if (nc_q8_whole != 0) {  // the same order of sums for every M, so a token gets the same bits alone or with others
+            if (M == 1 && N < 1024) k_kquant_gemv<QT, 1, 1, OutT, 2, true><<<(N + 1) / 2, 64, 0, stream>>>(W, act_img, C, 1, N, K, cs, dsz);
+            else if (M == 1) k_kquant_gemv<QT, 1, 2, OutT, 4, true><<<(N + 7) / 8, 128, 0, stream>>>(W, act_img, C, 1, N, K, cs, dsz);
+            else if (M <= 4) k_kquant_gemv<QT, 4, 2, OutT, 4, true><<<(N + 7) / 8, 128, 0, stream>>>(W, act_img, C, M, N, K, cs, dsz);
+            else k_kquant_gemv<QT, 6, 2, OutT, 4, true><<<(N + 7) / 8, 128, 0, stream>>>(W, act_img, C, M, N, K, cs, dsz);
+            return;
+        }
+    }
     if (M == 1) {
         if (N >= 1024) {
             const int blocks = (N + 7) / 8;

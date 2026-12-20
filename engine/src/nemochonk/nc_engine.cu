@@ -87,8 +87,9 @@ struct NcProf {
             marks.pop_front();
         }
     }
-    void mark(const char* name, cudaStream_t s) {  // mode 3 only
-        if (mode != 3 || ph != 0) return;
+    bool gpu_marks() const { return (mode == 3 && ph == 0) || (mode == 4 && ph == 1); }  // GPU clock: 3 while reading, 4 while writing
+    void mark(const char* name, cudaStream_t s) {
+        if (!gpu_marks()) return;
         cudaEvent_t e;
         if (spare.empty()) cudaEventCreate(&e); else { e = spare.back(); spare.pop_back(); }
         cudaEventRecord(e, s);
@@ -101,10 +102,10 @@ struct NcProf {
     std::chrono::steady_clock::time_point last;
     std::vector<std::pair<const char*, double>> acc[2];
     long toks[2] = {0, 0};
-    void begin(int T) { if (mode) { ph = T >= 32 ? 0 : 1; toks[ph] += T; last = std::chrono::steady_clock::now(); need_start = mode == 3; if (ph == 0) ++chunk; } }
+    void begin(int T) { if (mode) { ph = T >= 32 ? 0 : 1; toks[ph] += T; last = std::chrono::steady_clock::now(); need_start = gpu_marks(); if (ph == 0) ++chunk; } }
     void lap(const char* name, cudaStream_t s) {
         if (!mode) return;
-        if (mode == 3 && ph == 0) { mark(name, s); return; }
+        if (gpu_marks()) { mark(name, s); return; }
         if (mode == 2) cudaStreamSynchronize(s);
         const auto now = std::chrono::steady_clock::now();
         const double d = std::chrono::duration<double>(now - last).count();
@@ -113,6 +114,7 @@ struct NcProf {
         acc[ph].push_back({name, d});
     }
     void report() {
+        if (mode == 4 && !marks.empty()) { ph = 1; drain(true); spare.push_back(marks[0].second); marks.clear(); }
         if (mode == 3 && !marks.empty()) { ph = 0; drain(true); spare.push_back(marks[0].second); marks.clear();
             std::fprintf(stderr, "[prof] layer: GPU idle for CPU | CPU time | CPU estimate | host planning (ms per chunk) | CPU groups | experts over the link\n");
             for (size_t i = 0; i < by_layer.size(); ++i) {
