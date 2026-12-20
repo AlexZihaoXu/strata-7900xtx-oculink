@@ -2185,6 +2185,8 @@ __global__ void __launch_bounds__(320) k_gdp_wy_seq2(float* __restrict__ ssm_sta
     for (int p = tid; p < JW * 128; p += 320) ssm_state[((int64_t)h * 64 + jb + p / 128) * 128 + (p % 128)] = S_s[p / 128][p % 128];
 }
 
+#include "nc_hip_wy.inc"
+
 size_t nc_gdp_wy_workspace_bytes(int max_sub_T, int n_heads) {
     const int chunks = (max_sub_T + 31) / 32;
     return (size_t)chunks * (size_t)n_heads * sizeof(GdpWyBlock);
@@ -2198,6 +2200,11 @@ bool nc_gdp_wy_prefill(cublasHandle_t cublas, void* workspace, size_t workspace_
                        int T, int n_heads, float decay_lower_bound, cudaStream_t stream,
                        bool neg_exp_a_prebaked, bool hh_outer) {
     if (!cublas || !workspace || T <= 0 || n_heads <= 0) return false;
+#if defined(STRATA_USE_HIP)
+    if (nc_hip_wy_mode && current_device_sm() >= 110 && current_device_sm() < 120 &&
+        nc_hip_wy_prefill(workspace, workspace_bytes, q, k, v, decay_raw, beta_raw, A_log, dt_bias, ssm_state, out, T, n_heads, decay_lower_bound, stream,
+                          neg_exp_a_prebaked, hh_outer)) return true;
+#endif
     const size_t per_chunk_bytes = (size_t)n_heads * sizeof(GdpWyBlock);
     const int max_chunks = (int)(workspace_bytes / per_chunk_bytes);
     if (max_chunks < 1) return false;

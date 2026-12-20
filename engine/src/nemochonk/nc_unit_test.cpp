@@ -2780,6 +2780,54 @@ static bool test_mqa_tiled_tc_parity() {
     return ok;
 }
 
+// The recurrence at the engine's real size: 8,192 tokens, 100 MB of workspace, against the plain recurrence.
+namespace strata::nemochonk { extern int nc_hip_wy_mode; }
+static bool test_gdp_wy_large(int mode, int T, bool outer, int heads = 24) {
+    const int H = heads, dk = 128, dv = 64, hh = 3;
+    const int keep = nc_hip_wy_mode; nc_hip_wy_mode = mode;
+    const size_t ws = (size_t)64 * 393216 * 4;
+    std::mt19937 rng(991); std::normal_distribution<float> nd(0.0f, 0.35f);
+    std::vector<uint16_t> pool(1 << 20); for (auto& v : pool) v = f32_to_bf16(nd(rng));
+    auto make = [&](size_t n, size_t off) {  // repeats with a shifting offset, so rows differ
+        std::vector<uint16_t> h(n); for (size_t i = 0; i < n; ++i) h[i] = pool[(i + off + (i >> 20) * 7919) & (pool.size() - 1)];
+        __nv_bfloat16* d; cudaMalloc(&d, n * 2); cudaMemcpy(d, h.data(), n * 2, cudaMemcpyHostToDevice); return d;
+    };
+    auto *q = make((size_t)T * H * dk, 1), *k = make((size_t)T * H * hh * dk, 7), *v = make((size_t)T * H * hh * dv, 13), *dec = make((size_t)T * H, 17), *bet = make((size_t)T * H * hh, 29);
+    std::vector<float> hA(H), hdt(H), hs((size_t)H * dv * dk);
+    for (int h = 0; h < H; ++h) { hA[h] = -std::exp(-0.6f + 0.08f * h); hdt[h] = -0.8f + 0.04f * h; }
+    for (auto& x : hs) x = nd(rng) * 0.25f;
+    float *dA, *ddt, *s0, *s1; __nv_bfloat16 *o0, *o1; void* w;
+    const size_t no = (size_t)T * H * dv;
+    cudaMalloc(&dA, H * 4); cudaMalloc(&ddt, H * 4); cudaMalloc(&s0, hs.size() * 4); cudaMalloc(&s1, hs.size() * 4); cudaMalloc(&o0, no * 2); cudaMalloc(&o1, no * 2); cudaMalloc(&w, ws);
+    cudaMemcpy(dA, hA.data(), H * 4, cudaMemcpyHostToDevice); cudaMemcpy(ddt, hdt.data(), H * 4, cudaMemcpyHostToDevice);
+    cublasHandle_t bl = nullptr; cublasCreate(&bl);
+    cudaMemcpy(s0, hs.data(), hs.size() * 4, cudaMemcpyHostToDevice);
+    nc_gdp_recurrence(q, k, v, dec, bet, dA, ddt, s0, o0, T, H, dk, dv, hh, -0.35f, nullptr, nullptr, true, outer);
+    cudaEvent_t e0, e1; cudaEventCreate(&e0); cudaEventCreate(&e1);
+    std::vector<float> ms; bool ran = true;
+    for (int it = 0; it < 9; ++it) {
+        cudaMemcpy(s1, hs.data(), hs.size() * 4, cudaMemcpyHostToDevice);
+        cudaEventRecord(e0);
+        ran &= nc_gdp_wy_prefill(bl, w, ws, q, k, v, dec, bet, dA, ddt, s1, o1, T, H, -0.35f, nullptr, true, outer);
+        cudaEventRecord(e1); cudaEventSynchronize(e1);
+        float x = 0; cudaEventElapsedTime(&x, e0, e1); ms.push_back(x);
+    }
+    std::sort(ms.begin(), ms.end());
+    std::vector<uint16_t> a(no), b(no); std::vector<float> sa(hs.size()), sb(hs.size());
+    cudaMemcpy(a.data(), o0, no * 2, cudaMemcpyDeviceToHost); cudaMemcpy(b.data(), o1, no * 2, cudaMemcpyDeviceToHost);
+    cudaMemcpy(sa.data(), s0, hs.size() * 4, cudaMemcpyDeviceToHost); cudaMemcpy(sb.data(), s1, hs.size() * 4, cudaMemcpyDeviceToHost);
+    double e2 = 0, r2 = 0, se = 0, sr = 0; size_t diff = 0;
+    for (size_t i = 0; i < no; ++i) { const double x = bf16_to_f32(a[i]), y = bf16_to_f32(b[i]); e2 += (x - y) * (x - y); r2 += x * x; diff += a[i] != b[i]; }
+    for (size_t i = 0; i < sa.size(); ++i) { se += ((double)sa[i] - sb[i]) * ((double)sa[i] - sb[i]); sr += (double)sa[i] * sa[i]; }
+    const double re = std::sqrt(e2 / r2), rs = std::sqrt(se / sr);
+    const bool pass = ran && r2 > 0 && re < 1e-3 && rs < 1e-4;
+    std::printf("[%s] GDP recurrence (%s, householders %s), %d tokens, %zu MB workspace: median %.3f ms | relative error: outputs %.3g (%.4f%% of values differ), state %.3g\n", pass ? "PASS/CHECK" : "FAIL", mode ? "matrix units" : "before", outer ? "outer" : "inner", T, ws >> 20, ms[4], re, 100.0 * diff / no, rs);
+    cudaEventDestroy(e0); cudaEventDestroy(e1); cublasDestroy(bl);
+    for (void* x : {(void*)q, (void*)k, (void*)v, (void*)dec, (void*)bet, (void*)dA, (void*)ddt, (void*)s0, (void*)s1, (void*)o0, (void*)o1, w}) cudaFree(x);
+    nc_hip_wy_mode = keep;
+    return pass;
+}
+
 #if defined(STRATA_USE_HIP)
 namespace strata::nemochonk { extern int nc_hip_expert_decode; void nc_hip_expert_decode_table(uint32_t*, uint32_t*); }
 // The model's expert shape (768 -> 4096 -> 768), many experts per launch: both weight decoders must agree, and how long each takes.
@@ -3090,6 +3138,7 @@ static bool test_decode_serve_path() {
 }
 
 int main() {
+    if (const char* only = std::getenv("NC_TEST_ONLY"); only && !std::strcmp(only, "wy")) return (test_gdp_wy_large(0, 8192, true) & test_gdp_wy_large(1, 8192, true) & test_gdp_wy_large(1, 8192, false) & test_gdp_wy_large(1, 4097, true) & test_gdp_wy_large(1, 555, false)) ? 0 : 1;
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     bool ok = true;
     ok &= test_auto_cpu_threads();
@@ -3099,6 +3148,7 @@ int main() {
     ok &= test_gdp_recurrence_parity();
     ok &= test_gdp_warp_fast_paths();
     ok &= test_gdp_wy_prefill_parity();
+    ok &= test_gdp_wy_large(0, 8192, true) & test_gdp_wy_large(1, 8192, true) & test_gdp_wy_large(1, 8192, false) & test_gdp_wy_large(1, 4097, true) & test_gdp_wy_large(1, 555, false);
 #if defined(STRATA_USE_HIP)
     ok &= test_expert_decode_bench();
 #endif
