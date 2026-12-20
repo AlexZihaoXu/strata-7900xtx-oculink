@@ -5,7 +5,7 @@
 constexpr int NCH_T = 64;          // tokens per group
 constexpr int NCH_K = 256;         // activation columns held in shared memory at a time
 constexpr int NCH_STR = NCH_K + 8; // row stride, shifted banks
-#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX11__)
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX11__) && !defined(NCH_HAVE_WMMA)
 #define NCH_HAVE_WMMA 1
 typedef _Float16 nch_h16 __attribute__((ext_vector_type(16)));
 typedef _Float16 nch_h8 __attribute__((ext_vector_type(8)));

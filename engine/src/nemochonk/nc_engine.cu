@@ -347,7 +347,7 @@ struct GpuCtx {
     static constexpr int TASK_PKT_RING = 32;
     static constexpr int GROUP_PKT_RING = 32;
     static constexpr int CPU_OUT_RING  = 4;
-    static constexpr int IDX_TILE      = 32;
+    static constexpr int IDX_TILE      = 64;   // rows of indexer scores that fit at full context
     int dev_id = 0;
     int sm_version = 80;
     bool has_bf16_tc = true;
@@ -432,6 +432,7 @@ struct GpuCtx {
     __nv_bfloat16* d_idx_kn = nullptr;
     __nv_bfloat16* d_idx_w = nullptr;
     float*         d_idx_scores = nullptr;
+    size_t         idx_score_elems = 0;
     uint32_t*      d_idx_topk_scratch = nullptr;
     int32_t*       d_idx_topk = nullptr;
     float*         d_attn_split_o = nullptr;
@@ -2348,15 +2349,18 @@ struct NcEngine::Impl {
             nc_layernorm_bf16(x_in, d.idx_q_norm_w, d.idx_q_norm_b, g.d_idx_qin, T, cfg.dim, cfg.dsa_norm_eps, g.stream, idxq_q8);
             nc_linear(g.cublas, g.d_idx_qin, d.idx_wq_b, g.d_idx_q, T, g.d_fp8_deq, g.stream, idxq_q8, g.d_act_q8, g.fp8_deq_elems);
             const int idx_q_stride = cfg.dsa_n_heads * cfg.dsa_head_dim;
-            for (int t0 = 0; t0 < T; t0 += GpuCtx::IDX_TILE) {
-                const int tc = std::min(GpuCtx::IDX_TILE, T - t0);
+            // Shorter contexts fit more rows in the same scratch memory.
+            const int fit = (int)std::min<int64_t>(1024, (int64_t)g.idx_score_elems / (pos_start + T) / 64 * 64);
+            const int tile = T > GpuCtx::IDX_TILE ? std::max(GpuCtx::IDX_TILE, fit) : GpuCtx::IDX_TILE;
+            for (int t0 = 0; t0 < T; t0 += tile) {
+                const int tc = std::min(tile, T - t0);
                 nc_dsa_indexer_topk(g.d_idx_q + (size_t)t0 * idx_q_stride,
                                     p_iw + (size_t)t0 * idx_w_dim,
                                     c.idx_k_cache,
                                     g.d_idx_scores,
                                     g.d_idx_topk + (size_t)t0 * cfg.dsa_topk,
                                     pos_start + t0, tc, cfg.dsa_n_heads, cfg.dsa_head_dim, cfg.dsa_topk,
-                                    g.stream, g.d_idx_topk_scratch, nc_tc_ok(g.sm_version));
+                                    g.stream, g.d_idx_topk_scratch, nc_expert_tc_ok(g.sm_version));
             }
             sparse_ptr = g.d_idx_topk;
         }
@@ -3954,6 +3958,7 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         if (!(g.d_idx_w         = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * cfg_.dsa_n_heads, err))) return false;
         const size_t idx_tile_rows = (size_t)std::min(Tmax, GpuCtx::IDX_TILE);
         if (!(g.d_idx_scores       = g.dev_alloc<float>(idx_tile_rows * (size_t)opts.max_ctx, err))) return false;
+        g.idx_score_elems = idx_tile_rows * (size_t)opts.max_ctx;
         if (!(g.d_idx_topk_scratch = g.dev_alloc<uint32_t>((size_t)2052 + (size_t)opts.max_ctx, err))) return false;
         if (!(g.d_idx_topk         = g.dev_alloc<int32_t>((size_t)Tmax * cfg_.dsa_topk, err))) return false;
         const size_t max_split_slots = std::max<size_t>((size_t)Tmax, 64u);

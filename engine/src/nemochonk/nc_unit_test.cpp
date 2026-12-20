@@ -1859,14 +1859,14 @@ static bool test_mmproj_gguf() {
     return pass;
 }
 
-static bool test_dsa_indexer_tc_parity() {
+static bool test_dsa_indexer_tc_parity(int T = 256, int kv_len = 32768) {
     int cc_major = 0;
     cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor, 0);
     if (cc_major < 8) {
         std::printf("[PASS/CHECK] DSA Indexer WMMA TC: skipped on sm_%d (< sm_80)\n", cc_major * 10);
         return true;
     }
-    const int T = 256, kv_len = 32768, H = 4, D = 128, K = 2048;
+    const int H = 4, D = 128, K = 2048;
     const int pos_start = kv_len - T;
     std::mt19937 rng(777);
     std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
@@ -2981,7 +2981,7 @@ int main() {
     ok &= test_gumbel_top_draw_clamp();
     ok &= test_mxfp4_tc_grouped_parity();
     ok &= test_mmproj_gguf();
-    ok &= test_dsa_indexer_tc_parity();
+    ok &= test_dsa_indexer_tc_parity() && test_dsa_indexer_tc_parity(64, 393216) && test_dsa_indexer_tc_parity(40, 3000);
     ok &= test_dense_bf16_prefill_cache();
     ok &= test_dsa_kv_quant_parity();
     ok &= test_mtp_spec_sampling_single_step();

@@ -3043,6 +3043,8 @@ __global__ void k_dsa_finish11(const float* __restrict__ scores, int topk,
     }
 }
 
+#include "nc_hip_dsa.inc"
+
 void nc_dsa_indexer_topk(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx,
                          const __nv_bfloat16* idx_k_cache,
                          float* score_scratch, int32_t* topk_out,
@@ -3057,7 +3059,14 @@ void nc_dsa_indexer_topk(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx,
             q_idx, w_idx, idx_k_cache, score_scratch, pos_start, T, max_kv, idx_heads, w_scale);
     } else
 #else
-    (void)use_tc;
+    const bool wmma = use_tc && T >= 16 && idx_dim == 128 && idx_heads <= 8 && nc_device_sm_version(0) >= 110 && nc_device_sm_version(0) < 120;
+    if (wmma) {
+        dim3 grid_w((max_kv + NCI_J - 1) / NCI_J, (T + NCI_T - 1) / NCI_T);
+        k_idx_scores_wmma<<<grid_w, 256, 0, stream>>>(
+            q_idx, w_idx, idx_k_cache, score_scratch, pos_start, T, (int64_t)max_kv, idx_heads, w_scale);
+        if (!scores_only) k_idx_topk3<<<T, 256, 0, stream>>>(score_scratch, (int64_t)max_kv, topk_out, pos_start, topk);
+        return;
+    }
 #endif
     {
         dim3 grid((max_kv + 7) / 8, T);
