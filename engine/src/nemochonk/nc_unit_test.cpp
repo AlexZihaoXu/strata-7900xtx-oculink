@@ -10,6 +10,7 @@
 #include "nc_http_server.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <limits>
 #include <cstdio>
@@ -2964,6 +2965,97 @@ static bool test_q8_whole() {
     std::printf("[%s] Q8 layers, one lane per block: largest relative difference from the old order %.1e, a token's bits do not depend on the others: %s\n", ok ? "PASS" : "FAIL", worst, ok ? "yes" : "see above");
     return ok;
 }
+// Experts in VRAM with w2 by column against the row version: result and time, with 87% zero middle values. NC_TEST_ONLY=gcols.
+static bool test_gpu_cols() {
+    const int L = 768, I = 4096, EX = 280, TM = 6; const size_t wp = (size_t)I * L / 2, ws = (size_t)I * L / 32, w = wp + ws, total = 2 * w;
+    if (!CpuMxfp4Pool::can_use_cols(L, I)) { std::printf("[SKIP] GPU experts by column: no AVX2\n"); return true; }
+    std::mt19937_64 rng(5); std::normal_distribution<float> nd(1.f, 1.f);
+    std::vector<uint8_t> A(total * EX), B;
+    for (size_t i = 0; i + 8 <= A.size(); i += 8) { const uint64_t r = rng(); std::memcpy(&A[i], &r, 8); }
+    for (int e = 0; e < EX; ++e) for (int h = 0; h < 2; ++h) {
+        uint8_t* p = A.data() + e * total + h * w;
+        for (size_t i = 0; i < ws; ++i) p[wp + i] = (uint8_t)(117 + rng() % 7);
+        if (h == 0) for (int r = 0; r < I; ++r) { const uint8_t sg = rng() % 100 < 87 ? 0x88 : 0; for (int k = 0; k < L / 2; k += 4) { uint8_t& x = p[(size_t)r * L / 2 + k]; x = (uint8_t)((x & 0x77) | sg); } }
+    }
+    B = A;
+    for (int e = 0; e < EX; ++e) CpuMxfp4Pool::to_cols(&A[e * total + w], &A[e * total + w + wp], &B[e * total + w], &B[e * total + w + wp], L, I);
+    uint8_t *d[2]; float *acc, *dwt; __nv_bfloat16 *lat, *inter; const uint8_t** ptr; int32_t* tok; cudaStream_t st; cudaStreamCreate(&st);
+    for (int i = 0; i < 2; ++i) { cudaMalloc(&d[i], A.size()); cudaMemcpy(d[i], (i ? B : A).data(), A.size(), cudaMemcpyHostToDevice); }
+    const int MT = 40, SETS = 64;
+    cudaMalloc(&acc, TM * L * 4); cudaMalloc(&lat, TM * L * 2); cudaMalloc(&inter, (size_t)MT * I * 2); cudaMalloc(&ptr, (size_t)2 * SETS * 4 * MT * 8); cudaMalloc(&tok, MT * 4); cudaMalloc(&dwt, MT * 4);
+    std::vector<uint16_t> hl((size_t)TM * L); for (auto& v : hl) v = f32_to_bf16(nd(rng));
+    cudaMemcpy(lat, hl.data(), hl.size() * 2, cudaMemcpyHostToDevice);
+    bool ok = true; float *prt, *hcpu; __nv_bfloat16 *nrm, *nout; uint8_t* q8;
+    cudaMalloc(&prt, (size_t)MT * L * 16 * 4); cudaMalloc(&nrm, L * 2); cudaMalloc(&nout, TM * L * 2); cudaMalloc(&q8, TM * L * 4); cudaMallocHost((void**)&hcpu, TM * L * 4);
+    for (int i = 0; i < TM * L; ++i) hcpu[i] = 0.1f * nd(rng);
+    { std::vector<uint16_t> v(L); for (auto& x : v) x = f32_to_bf16(1.f); cudaMemcpy(nrm, v.data(), L * 2, cudaMemcpyHostToDevice); }
+    for (int n : {1, 7, 8, 14, 32}) {
+        const int T = std::min(TM, (n + 6) / 7); std::vector<const uint8_t*> hp((size_t)2 * SETS * 4 * MT); std::vector<int32_t> ht(MT); std::vector<float> hw(MT);
+        for (int s = 0; s < SETS; ++s) for (int i = 0; i < n; ++i) { const int e = (s * n + i) % EX; for (int k = 0; k < 2; ++k) { const uint8_t* p = d[k] + e * total; const size_t o = (size_t)(k * SETS + s) * 4 * MT; hp[o + i] = p; hp[o + MT + i] = p + wp; hp[o + 2 * MT + i] = p + w; hp[o + 3 * MT + i] = p + w + wp; } }
+        for (int i = 0; i < n; ++i) { ht[i] = i % T; hw[i] = 0.05f + 0.01f * (float)(i % 10); }
+        cudaMemcpy(ptr, hp.data(), hp.size() * 8, cudaMemcpyHostToDevice); cudaMemcpy(tok, ht.data(), MT * 4, cudaMemcpyHostToDevice); cudaMemcpy(dwt, hw.data(), MT * 4, cudaMemcpyHostToDevice);
+        auto go = [&](int cols, int s, int part) {  // cols 0: the row version
+            const uint8_t* const* q = ptr + (size_t)((cols ? SETS : 0) + s) * 4 * MT;
+            if (!cols) nc_mxfp4_experts_gpu_batched(lat, q, q + MT, q + 2 * MT, q + 3 * MT, tok, dwt, inter, acc, n, L, I, 8.f, st);
+            else nc_mxfp4_experts_gpu_cols(lat, q, q + MT, q + 2 * MT, q + 3 * MT, tok, dwt, inter, acc, n, L, I, 8.f, st, cols, part);
+        };
+        std::vector<float> ref((size_t)T * L);
+        cudaMemset(acc, 0, TM * L * 4); go(0, 3, 3); cudaStreamSynchronize(st); cudaMemcpy(ref.data(), acc, ref.size() * 4, cudaMemcpyDeviceToHost);
+        std::vector<uint16_t> mid((size_t)n * I); cudaMemcpy(mid.data(), inter, mid.size() * 2, cudaMemcpyDeviceToHost); size_t zero = 0; for (auto v : mid) zero += (v & 0x7fff) == 0;
+        std::printf("  %2d experts, %d tokens, %.0f%% zero, with the norm:", n, T, 100.0 * zero / mid.size());
+        double worst = 0;
+        auto whole = [&](int cols, bool parts, int s) {  // experts, then the norm that follows, with CPU results added as in the engine
+            if (!parts) { go(cols, s, 3); nc_rmsnorm_sum_from_host(acc, hcpu, nrm, nout, T, L, 1e-6f, st, q8); return; }
+            const uint8_t* const* q = ptr + (size_t)(SETS + s) * 4 * MT;
+            nc_mxfp4_experts_gpu_cols(lat, q, q + MT, q + 2 * MT, q + 3 * MT, tok, dwt, inter, prt, n, L, I, 8.f, st, cols, 7);
+            ok &= nc_rmsnorm_parts(acc, hcpu, prt, I / cols, tok, n, nrm, nout, T, L, 1e-6f, st, q8);
+        };
+        std::vector<uint16_t> nref((size_t)T * L), ngot(nref.size());
+        cudaMemset(acc, 0, TM * L * 4); whole(0, false, 3); cudaStreamSynchronize(st); cudaMemcpy(nref.data(), nout, nref.size() * 2, cudaMemcpyDeviceToHost);
+        auto clock = [&](auto&& f) {
+            std::vector<double> us;
+            for (int k = 0; k < 7; ++k) { const auto t0 = std::chrono::steady_clock::now(); for (int i = 0; i < 1000; ++i) f(i % SETS); cudaStreamSynchronize(st); us.push_back(std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / 1000); }
+            std::sort(us.begin(), us.end()); return us[3];
+        };
+        std::printf(" rows %.1f us |", clock([&](int s) { whole(0, false, s); }));
+        for (auto [cols, parts] : {std::pair<int, bool>{512, false}, {256, true}, {512, true}, {1024, true}}) {
+            cudaMemset(acc, 0, TM * L * 4); cudaMemset(nout, 0x55, TM * L * 2); whole(cols, parts, 3); cudaStreamSynchronize(st); cudaMemcpy(ngot.data(), nout, ngot.size() * 2, cudaMemcpyDeviceToHost);
+            double e = 0, m = 0; for (size_t i = 0; i < nref.size(); ++i) { const double x = bf16_to_f32(nref[i]), y = bf16_to_f32(ngot[i]); e += (x - y) * (x - y); m += x * x; }
+            worst = std::max(worst, m > 0 ? std::sqrt(e / m) : 1.0);
+            std::printf(" columns %d%s %.1f us", cols, parts ? " parts" : "", clock([&](int s) { whole(cols, parts, s); }));
+        }
+        std::printf(" | largest difference %.1e\n", worst); ok &= worst < 2e-4;  // 16-bit output: a few values round the other way
+    }
+    {   // groups of 1 to 6 tokens, as in shared and guessed passes
+        const int NG = 12; std::vector<GpuExpertGroup> hg[2]; std::vector<int32_t> ht; std::vector<float> hw;
+        for (int e = 0; e < NG; ++e) {
+            const int c = 1 + e % 6;
+            for (int k = 0; k < 2; ++k) { const uint8_t* p = d[k] + (size_t)(e * 7) * total; GpuExpertGroup q; q.w1_packed = p; q.w1_scale = p + wp; q.w2_packed = p + w; q.w2_scale = p + w + wp; q.tok_offset = (int)ht.size(); q.count = c; hg[k].push_back(q); }
+            for (int j = 0; j < c; ++j) { ht.push_back((e + j) % TM); hw.push_back(0.05f + 0.01f * (float)(ht.size() % 10)); }
+        }
+        const int nt = (int)ht.size(); GpuExpertGroup* dg; int32_t* dt; float* dw; cudaMalloc(&dg, 2 * NG * sizeof(GpuExpertGroup)); cudaMalloc(&dt, nt * 4); cudaMalloc(&dw, nt * 4);
+        __nv_bfloat16* in2; float* pr2; cudaMalloc(&in2, (size_t)nt * I * 2); cudaMalloc(&pr2, (size_t)nt * L * 16 * 4);
+        for (int k = 0; k < 2; ++k) cudaMemcpy(dg + k * NG, hg[k].data(), NG * sizeof(GpuExpertGroup), cudaMemcpyHostToDevice);
+        cudaMemcpy(dt, ht.data(), nt * 4, cudaMemcpyHostToDevice); cudaMemcpy(dw, hw.data(), nt * 4, cudaMemcpyHostToDevice);
+        std::vector<uint16_t> o[3];
+        for (int v = 0; v < 3; ++v) {
+            cudaMemset(acc, 0, TM * L * 4);
+            if (v == 0) nc_mxfp4_experts_gpu_grouped(lat, dg, NG, dt, dw, in2, acc, L, I, 8.f, st, false);
+            else nc_mxfp4_experts_gpu_cols_grouped(lat, dg + NG, NG, 6, dt, dw, in2, v == 1 ? pr2 : acc, L, I, 8.f, st, v == 1);
+            if (v == 1) ok &= nc_rmsnorm_parts(acc, nullptr, pr2, 16, dt, nt, nrm, nout, TM, L, 1e-6f, st, q8); else nc_rmsnorm_f32_to_bf16(acc, nrm, nout, TM, L, 1e-6f, st, q8);
+            cudaStreamSynchronize(st); o[v].resize((size_t)TM * L); cudaMemcpy(o[v].data(), nout, o[v].size() * 2, cudaMemcpyDeviceToHost);
+        }
+        for (int v = 1; v < 3; ++v) {
+            double e = 0, m = 0; for (size_t i = 0; i < o[0].size(); ++i) { const double x = bf16_to_f32(o[0][i]), y = bf16_to_f32(o[v][i]); e += (x - y) * (x - y); m += x * x; }
+            const double q = m > 0 ? std::sqrt(e / m) : 1.0; ok &= q < 2e-4; std::printf("  groups of 1 to 6 tokens, %s: difference %.1e\n", v == 1 ? "parts" : "shared sums", q);
+        }
+        cudaFree(dg); cudaFree(dt); cudaFree(dw); cudaFree(in2); cudaFree(pr2);
+    }
+    for (int i = 0; i < 2; ++i) cudaFree(d[i]);
+    cudaFree(acc); cudaFree(lat); cudaFree(inter); cudaFree(ptr); cudaFree(tok); cudaFree(dwt); cudaFree(prt); cudaFree(nrm); cudaFree(nout); cudaFree(q8); cudaFreeHost(hcpu); cudaStreamDestroy(st);
+    std::printf("[%s] GPU experts by column give the row version's result\n", ok ? "PASS" : "FAIL");
+    return ok;
+}
 static bool test_merged_steps() {
     const int H = 768, E = 512, K = 10, TM = 6;
     std::mt19937 rng(4321); std::normal_distribution<float> nd(0.f, 1.f);
@@ -3060,17 +3152,22 @@ static bool test_w2_cols() {
     nc_mxfp4_w2_turn(d2 + w, total, d1, w, N, L, I, false, st);
     cudaStreamSynchronize(st);
     cudaEvent_t e0, e1; cudaEventCreate(&e0); cudaEventCreate(&e1);
-    cudaEventRecord(e0, st);
-    for (int i = 0; i < 20; ++i) nc_mxfp4_w2_turn(d2 + w, total, d1, w, N, L, I, false, st);
-    cudaEventRecord(e1, st); cudaStreamSynchronize(st);
-    float ms = 0; cudaEventElapsedTime(&ms, e0, e1);
+    auto turn_us = [&](bool to_cols) {  // warm first: an idle card runs at a fraction of its clock
+        for (int k = 0; k < 2; ++k) {
+            if (k) cudaEventRecord(e0, st);
+            for (int i = 0; i < (k ? 400 : 1200); ++i) { if (to_cols) nc_mxfp4_w2_turn(d1, w, d0 + w, total, N, L, I, true, st); else nc_mxfp4_w2_turn(d2 + w, total, d1, w, N, L, I, false, st); }
+        }
+        cudaEventRecord(e1, st); cudaStreamSynchronize(st);
+        float ms = 0; cudaEventElapsedTime(&ms, e0, e1); return 1e3f * ms / (400 * N);
+    };
+    const float us_rows = turn_us(false), us_cols = turn_us(true);
     std::vector<uint8_t> c1(N * w), c2(N * total);
     cudaMemcpy(c1.data(), d1, N * w, cudaMemcpyDeviceToHost); cudaMemcpy(c2.data(), d2, N * total, cudaMemcpyDeviceToHost);
     bool gpu = true, back = true;
     for (int e = 0; e < N; ++e) { gpu &= !std::memcmp(&c1[e * w], &B[e * total + w], w); back &= !std::memcmp(&c2[e * total + w], &A[e * total + w], w); }
     cudaEventDestroy(e0); cudaEventDestroy(e1); cudaStreamDestroy(st); cudaFree(d0); cudaFree(d1); cudaFree(d2);
-    std::printf("[%s] w2 by column: CPU layout %s, GPU %s the CPU's bytes, turning back %s the original, %.1f us per expert on the GPU\n", ok && gpu && back ? "PASS/CHECK" : "FAIL",
-                ok ? "right" : "WRONG", gpu ? "matches" : "DIFFERS FROM", back ? "restores" : "DOES NOT RESTORE", 1e3 * ms / (20 * N));
+    std::printf("[%s] w2 by column: CPU layout %s, GPU %s the CPU's bytes, turning back %s the original, per expert on the GPU %.2f us to rows, %.2f us to columns\n", ok && gpu && back ? "PASS/CHECK" : "FAIL",
+                ok ? "right" : "WRONG", gpu ? "matches" : "DIFFERS FROM", back ? "restores" : "DOES NOT RESTORE", us_rows, us_cols);
     ok &= gpu && back;
     CpuMxfp4Pool pool(8);
     std::normal_distribution<float> nd(1.f, 1.f);
@@ -3599,6 +3696,7 @@ int main() {
     if (const char* only = std::getenv("NC_TEST_ONLY"); only && !std::strcmp(only, "gemm")) return test_big_gemm() ? 0 : 1;
     if (const char* only = std::getenv("NC_TEST_ONLY"); only && !std::strcmp(only, "xgroup")) return test_expert_groups() ? 0 : 1;
     if (const char* only = std::getenv("NC_TEST_ONLY"); only && !std::strcmp(only, "cols")) return test_w2_cols() ? 0 : 1;
+    if (const char* only = std::getenv("NC_TEST_ONLY"); only && !std::strcmp(only, "gcols")) return test_gpu_cols() ? 0 : 1;
     if (const char* only = std::getenv("NC_TEST_ONLY"); only && !std::strcmp(only, "q8")) return test_q8_whole() ? 0 : 1;
     if (const char* only = std::getenv("NC_TEST_ONLY"); only && !std::strcmp(only, "merge")) return test_merged_steps() ? 0 : 1;
     if (const char* only = std::getenv("NC_TEST_ONLY"); only && !std::strcmp(only, "cpu")) return test_cpu_merge() ? 0 : 1;
@@ -3619,6 +3717,7 @@ int main() {
     ok &= test_w2_cols();
     ok &= test_merged_steps();
     ok &= test_q8_whole();
+    ok &= test_gpu_cols();
     ok &= test_gdp_wy_large(0, 8192, true) & test_gdp_wy_large(1, 8192, true) & test_gdp_wy_large(1, 8192, false) & test_gdp_wy_large(1, 4097, true) & test_gdp_wy_large(1, 555, false);
 #if defined(STRATA_USE_HIP)
     ok &= test_expert_decode_bench();

@@ -315,7 +315,8 @@ struct MoeLayerWeights {
     // Variable-size contiguous host RAM arena holding experts (MXFP4, K-quant, or S4_K/S3_K/S2_K)
     std::unique_ptr<uint8_t[], NcHostFree> host_arena;
     size_t host_arena_bytes = 0;
-    bool w2_cols = false;       // experts in RAM keep w2 by column (the CPU skips zero columns); in VRAM always by row
+    bool w2_cols = false;       // experts in RAM keep w2 by column (the CPU skips zero columns)
+    bool v_cols = false;        // and in VRAM too: writing skips them as well, reading turns them back to rows in d_w2_rows
     bool arena_pinned = false;  // registered with the driver: the GPU copies straight from it
     std::string ckpt_prefix;
     std::vector<HostExpertSlice> slices; // size 512
@@ -495,7 +496,9 @@ struct GpuCtx {
     size_t          cold_min_tok = 1;   // experts with fewer tokens in the chunk stay on the CPU
     uint8_t*        h_cold_stage[COLD_STAGE_BUFS] = {};
     uint8_t*        d_cold_stage[COLD_STAGE_BUFS] = {};
-    uint8_t*        d_w2_rows = nullptr;        // w2 of one batch of copied experts, back in row order
+    uint8_t*        d_w2_rows = nullptr;        // w2 of one batch of copied experts (with v_cols also of experts in VRAM), back in row order
+    float*          d_parts = nullptr;          // part sums of the experts in VRAM, GpuGroupPacket::MAX_TASKS x latent x PARTS
+    static constexpr int PARTS = 16;
     GpuExpertGroup* h_cold_groups[COLD_STAGE_BUFS] = {};
     GpuExpertGroup* d_cold_groups[COLD_STAGE_BUFS] = {};
     int32_t*        h_cold_tok[COLD_STAGE_BUFS] = {};
@@ -662,6 +665,7 @@ struct GpuCtx {
         }
         cold_stage_slots = 0;
         d_w2_rows = nullptr;
+        d_parts = nullptr;
         for (void* p : allocs) cudaFree(p);
         allocs.clear();
         elastic_exp_vmm.release();
@@ -2739,6 +2743,9 @@ struct NcEngine::Impl {
         bool use_group_pkt = false;
         bool use_peer_group_pkt = false;
         bool cpu_async_started = false;
+        int v_mode = 0;       // experts in VRAM: 0 by row, 1 by column, 2 by column and turned to rows in batches of slots
+        int v_count = 1;      // v_mode 1: most tokens in one group
+        std::vector<int> v_first;  // v_mode 2: first group of each batch, then the number of groups
         std::vector<CpuExpertGroup> cpu_groups;
         std::vector<std::pair<int, std::vector<std::pair<int32_t, float>>>> cold_pcie;
         std::vector<int> promote_candidates;
@@ -3061,7 +3068,8 @@ struct NcEngine::Impl {
             const bool mxfp4_tc_shape = (!m.slices.empty() && m.slices[0].fmt == ExpertFmt::MXFP4 &&
                                          (cfg.expert_latent_dim & 31) == 0 && (cfg.expert_hidden_dim & 31) == 0);
             const size_t base_gpu_g = (cfg.expert_latent_dim > 1024) ? 4 : 8;
-            const size_t max_gpu_g  = (T >= 32 && nc_expert_tc_ok(g.sm_version) && mxfp4_tc_shape) ? (size_t)nc_expert_group_size() : base_gpu_g;
+            plan.v_mode = !m.v_cols ? 0 : T < 64 ? 1 : 2;
+            const size_t max_gpu_g  = plan.v_mode == 1 ? (size_t)8 : (T >= 32 && nc_expert_tc_ok(g.sm_version) && mxfp4_tc_shape) ? (size_t)nc_expert_group_size() : base_gpu_g;
             const size_t max_peer_g = (T >= 32 && peer.active() && nc_tc_ok(peer.sm_version) && mxfp4_tc_shape) ? 64 : base_gpu_g;
 
             GpuGroupPacket* hgp = nullptr;
@@ -3122,7 +3130,7 @@ struct NcEngine::Impl {
                 for (int e = 0; e < E; ++e) m.cold_prev[(size_t)e] = (uint32_t)(cpu_buckets[(size_t)e].size() + gpu_buckets[(size_t)e].size());
                 m.cold_prev_T = T;
             }
-            for (int e = 0; e < E; ++e) {
+            auto add_gpu_expert = [&](int e) {
                 const auto& gb = gpu_buckets[(size_t)e];
                 if (!gb.empty()) {
                     int slot = m.expert_to_slot[(size_t)e];
@@ -3131,10 +3139,11 @@ struct NcEngine::Impl {
                         GpuExpertGroup grp;
                         grp.w1_packed  = m.gpu_w1_p(slot, m.eb);
                         grp.w1_scale   = m.gpu_w1_s(slot, m.eb);
-                        grp.w2_packed  = m.gpu_w2_p(slot, m.eb);
-                        grp.w2_scale   = m.gpu_w2_s(slot, m.eb);
+                        grp.w2_packed  = plan.v_mode == 2 ? g.d_w2_rows + (size_t)(slot % g.cold_stage_slots) * (m.eb.w2_packed + m.eb.w2_scale) : m.gpu_w2_p(slot, m.eb);
+                        grp.w2_scale   = grp.w2_packed + m.eb.w2_packed;
                         grp.tok_offset = tok_off;
                         grp.count      = c;
+                        if (c > plan.v_count) plan.v_count = c;
                         g_grps_dst[grp_cnt++] = grp;
                         for (int j = 0; j < c; ++j) {
                             g_toks_dst[tok_off + j] = gb[i + j].first;
@@ -3143,6 +3152,18 @@ struct NcEngine::Impl {
                         tok_off += c;
                     }
                 }
+            };
+            plan.v_count = 1;
+            plan.v_first.clear();
+            if (plan.v_mode == 2) {  // in slot order: a batch of slots next to each other is turned at once
+                for (int s = 0; s < m.vram_slots; ++s) {
+                    if (s % g.cold_stage_slots == 0) plan.v_first.push_back(grp_cnt);
+                    if (m.slot_to_expert[(size_t)s] >= 0) add_gpu_expert(m.slot_to_expert[(size_t)s]);
+                }
+                plan.v_first.push_back(grp_cnt);
+            }
+            for (int e = 0; e < E; ++e) {
+                if (plan.v_mode != 2) add_gpu_expert(e);
                 if (peer.active()) {
                     const auto& pb = peer_buckets[(size_t)e];
                     if (!pb.empty()) {
@@ -3450,7 +3471,7 @@ struct NcEngine::Impl {
             const int L = cfg.expert_latent_dim, I = cfg.expert_hidden_dim;
             for (size_t i = 0; i < b.sw.size(); ++i) {
                 const uint8_t* slot = m.gpu_slot_base(m.expert_to_slot[(size_t)b.sw[i].second], m.eb);
-                if (!m.w2_cols) { cudaMemcpyAsync(g.h_cold_stage[2 * l] + i * eb, slot, eb, cudaMemcpyDeviceToHost, g.stream); continue; }
+                if (m.w2_cols == m.v_cols) { cudaMemcpyAsync(g.h_cold_stage[2 * l] + i * eb, slot, eb, cudaMemcpyDeviceToHost, g.stream); continue; }
                 uint8_t* turned = g.d_cold_stage[2 * l] + i * eb + w1b;
                 nc_mxfp4_w2_turn(turned, 0, slot + w1b, 0, 1, L, I, true, g.stream);
                 cudaMemcpyAsync(g.h_cold_stage[2 * l] + i * eb, slot, w1b, cudaMemcpyDeviceToHost, g.stream);
@@ -3470,8 +3491,8 @@ struct NcEngine::Impl {
             for (size_t i = 0; i < b.sw.size(); ++i) {
                 uint8_t* slot = m.gpu_slot_base(m.expert_to_slot[(size_t)b.sw[i].second], m.eb);
                 const uint8_t* from = g.d_cold_stage[in] + i * eb;
-                cudaMemcpyAsync(slot, from, m.w2_cols ? w1b : eb, cudaMemcpyDeviceToDevice, g.stream);
-                if (m.w2_cols) nc_mxfp4_w2_turn(slot + w1b, 0, from + w1b, 0, 1, L, I, false, g.stream);
+                cudaMemcpyAsync(slot, from, m.w2_cols != m.v_cols ? w1b : eb, cudaMemcpyDeviceToDevice, g.stream);
+                if (m.w2_cols != m.v_cols) nc_mxfp4_w2_turn(slot + w1b, 0, from + w1b, 0, 1, L, I, false, g.stream);
             }
             cudaEventRecord(g.ev_cold_compute[in], g.stream);
             busy[l] = &b;
@@ -3491,7 +3512,7 @@ struct NcEngine::Impl {
                     if (slot >= 0) cudaMemcpy(got.data(), m.gpu_slot_base(slot, m.eb), m.eb.total(), cudaMemcpyDeviceToHost);
                     else std::memcpy(got.data(), m.host_w1_p(e), m.eb.total());
                     const bool good = (slot >= 0) == want_gpu && (slot < 0 || m.slot_to_expert[(size_t)slot] == e) &&
-                                      gguf_read_one_expert(m, e, cfg, ref.data(), lerr) && (slot >= 0 || turn_host_w2(m, cfg, ref.data(), tmp)) && ref == got;
+                                      gguf_read_one_expert(m, e, cfg, ref.data(), lerr) && ((slot >= 0 && !m.v_cols) || turn_host_w2(m, cfg, ref.data(), tmp)) && ref == got;
                     good ? ++ok : ++bad;
                 }
             }
@@ -3525,6 +3546,8 @@ struct NcEngine::Impl {
         const int L = cfg.expert_latent_dim;
         const int I = cfg.expert_hidden_dim;
 
+        int n_parts = 0;  // tasks whose part sums are still to be added, by the norm below
+        const int32_t* parts_tok = nullptr;
         if (plan.n_gpu_tasks > 0) {
             const uint8_t* const* dp_w1 = plan.use_task_pkt ? g.d_task_pkt[plan.pkt_slot].w1_ptrs : g.d_w1_ptrs;
             const uint8_t* const* dp_s1 = plan.use_task_pkt ? g.d_task_pkt[plan.pkt_slot].s1_ptrs : g.d_s1_ptrs;
@@ -3552,6 +3575,33 @@ struct NcEngine::Impl {
                         dg_toks, dg_wts, g.d_moe_inter,
                         g.d_moe_lat_q8, g.d_moe_glat_q8, g.d_moe_inter_q8, g.d_latent_accum,
                         L, I, cfg.clamp_scale, g.stream);
+                }
+            } else if (m.v_cols && plan.v_mode != 2) {
+                const bool parts = T <= GpuCtx::SINGLE_D2H_MAX_T && plan.n_gpu_tasks <= GpuGroupPacket::MAX_TASKS && L <= 768 && I == 256 * GpuCtx::PARTS && g.d_parts != nullptr;
+                if (parts) { n_parts = plan.n_gpu_tasks; parts_tok = plan.use_grouped_gpu ? dg_toks : dp_tk; }
+                float* sums = parts ? g.d_parts : g.d_latent_accum;
+                if (!plan.use_grouped_gpu) {
+                    nc_mxfp4_experts_gpu_cols(g.d_latent_in, dp_w1, dp_s1, dp_w2, dp_s2, dp_tk, dp_wt, g.d_moe_inter, sums,
+                                              plan.n_gpu_tasks, L, I, cfg.clamp_scale, g.stream, parts ? 256 : 512, parts ? 7 : 3);
+                } else {
+                    const GpuExpertGroup* hg = plan.use_group_pkt ? g.h_group_pkt[plan.grp_pkt_slot].groups : g.h_groups;
+                    const size_t cap = g.moe_task_cap == 0 ? SIZE_MAX : g.moe_task_cap;
+                    if ((size_t)plan.n_gpu_tasks <= cap) {
+                        nc_mxfp4_experts_gpu_cols_grouped(g.d_latent_in, dg_grps, plan.n_gpu_groups, plan.v_count, dg_toks, dg_wts, g.d_moe_inter, sums, L, I, cfg.clamp_scale, g.stream, parts);
+                    } else for (int i0 = 0, i1; i0 < plan.n_gpu_groups; i0 = i1) {  // more than 64 tasks, so no parts
+                        const int off = hg[i0].tok_offset;
+                        for (i1 = i0 + 1; i1 < plan.n_gpu_groups && (size_t)(hg[i1].tok_offset + hg[i1].count - off) <= cap; ++i1) {}
+                        nc_mxfp4_experts_gpu_cols_grouped(g.d_latent_in, dg_grps + i0, i1 - i0, plan.v_count, dg_toks, dg_wts, g.d_moe_inter - (int64_t)off * I, sums, L, I, cfg.clamp_scale, g.stream, false);
+                    }
+                }
+            } else if (plan.v_mode == 2) {
+                const GpuExpertGroup* hg = plan.use_group_pkt ? g.h_group_pkt[plan.grp_pkt_slot].groups : g.h_groups;
+                const size_t w1b = m.eb.w1_packed + m.eb.w1_scale, w2b = m.eb.w2_packed + m.eb.w2_scale;
+                for (size_t b = 0; b + 1 < plan.v_first.size(); ++b) {
+                    const int i0 = plan.v_first[b], n = plan.v_first[b + 1] - i0, s0 = (int)b * g.cold_stage_slots;
+                    if (n <= 0) continue;
+                    nc_mxfp4_w2_turn(g.d_w2_rows, w2b, m.gpu_slot_base(s0, m.eb) + w1b, m.eb.total(), std::min(g.cold_stage_slots, m.vram_slots - s0), L, I, false, g.stream);
+                    launch_grouped(g, hg + i0, dg_grps + i0, n, plan.n_gpu_tasks, dg_toks, dg_wts, L, I, cfg.clamp_scale, nc_expert_tc_ok(g.sm_version));
                 }
             } else if (!plan.use_grouped_gpu) {
                 nc_mxfp4_experts_gpu_batched(
@@ -3716,7 +3766,10 @@ struct NcEngine::Impl {
 
         g_prof.lap("experts on CPU (wait)", g.stream);
         uint8_t* lat_q8 = (T <= 6 && nc_qtype_is_kquant(m.up_proj.qtype)) ? g.d_act_q8 : nullptr;
-        if (h_add != nullptr && nc_rmsnorm_sum_from_host(g.d_latent_accum, h_add, m.latent_norm, g.d_latent_normed, T, L, cfg.norm_eps, g.stream, lat_q8)) {
+        if (n_parts > 0) {
+            nc_rmsnorm_parts(g.d_latent_accum, h_add, g.d_parts, GpuCtx::PARTS, parts_tok, n_parts, m.latent_norm, g.d_latent_normed, T, L, cfg.norm_eps, g.stream, lat_q8);
+            if (h_add != nullptr) { cudaEventRecord(g.cpu_ring_ev[plan.cpu_slot], g.stream); g.cpu_ring_busy[plan.cpu_slot] = true; }
+        } else if (h_add != nullptr && nc_rmsnorm_sum_from_host(g.d_latent_accum, h_add, m.latent_norm, g.d_latent_normed, T, L, cfg.norm_eps, g.stream, lat_q8)) {
             cudaEventRecord(g.cpu_ring_ev[plan.cpu_slot], g.stream);  // after the kernel: it reads h_add
             g.cpu_ring_busy[plan.cpu_slot] = true;
         } else {
@@ -4769,6 +4822,8 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
             if (ok_cold && want_w2_cols) {
                 g.d_w2_rows = g.dev_alloc<uint8_t>((size_t)cslots * impl_->max_eb_total / 2, err);
                 if (!g.d_w2_rows) err.clear();
+                g.d_parts = g.dev_alloc<float>((size_t)GpuGroupPacket::MAX_TASKS * cfg_.expert_latent_dim * GpuCtx::PARTS, err);
+                if (!g.d_parts) err.clear();
             }
             if (ok_cold) {
                 g.cold_stage_slots = cslots;
@@ -5077,6 +5132,28 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         for (auto& x : th) x.join();
         std::fprintf(stderr, "[nc]   %zu experts in RAM turned to column order in %.1f s: the CPU skips zero middle values\n", todo.size(),
                      std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+        // The same for the experts in VRAM. STRATA_VRAM_COLS=0 keeps rows there.
+        GpuCtx& g = impl_->gpus[0];
+        const int L = cfg_.expert_latent_dim, I = cfg_.expert_hidden_dim;
+        if (nc_env_int("STRATA_VRAM_COLS", 1) && g.cold_stage_slots > 0 && g.d_w2_rows && g.d_parts && L % 256 == 0 && I % 512 == 0) {
+            NC_CUDA_CHECK(cudaSetDevice(g.dev_id));
+            NC_CUDA_CHECK(cudaDeviceSynchronize());
+            int n_turned = 0;
+            for (auto& bw : impl_->blocks) {
+                MoeLayerWeights& m = bw.moe;
+                if (!m.w2_cols || m.vram_slots <= 0) continue;
+                const size_t w1b = m.eb.w1_packed + m.eb.w1_scale, w2b = m.eb.w2_packed + m.eb.w2_scale;
+                for (int s0 = 0; s0 < m.vram_slots; s0 += g.cold_stage_slots) {
+                    const int n = std::min(g.cold_stage_slots, m.vram_slots - s0);
+                    nc_mxfp4_w2_turn(g.d_w2_rows, w2b, m.gpu_slot_base(s0, m.eb) + w1b, m.eb.total(), n, L, I, true, g.stream);
+                    for (int i = 0; i < n; ++i) NC_CUDA_CHECK(cudaMemcpyAsync(m.gpu_slot_base(s0 + i, m.eb) + w1b, g.d_w2_rows + (size_t)i * w2b, w2b, cudaMemcpyDeviceToDevice, g.stream));
+                }
+                m.v_cols = true;
+                n_turned += m.vram_slots;
+            }
+            NC_CUDA_CHECK(cudaStreamSynchronize(g.stream));
+            std::fprintf(stderr, "[nc]   %d experts in VRAM turned too: writing skips them there as well\n", n_turned);
+        }
     }
 
     if (!impl_->gpus.empty() && impl_->gpus[0].cold_stage_slots > 0) {

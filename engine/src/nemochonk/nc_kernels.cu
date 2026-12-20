@@ -567,6 +567,71 @@ bool nc_rmsnorm_sum_from_host(const float* a, const float* h_b, const __nv_bfloa
     return true;
 }
 
+// k_rmsnorm_sum that also adds the experts' part sums: parts[task][row][part], G parts per task, n <= 64 tasks, at most 16 per token. h_b may be null.
+template <int G>
+__global__ void k_rmsnorm_parts(const float* __restrict__ a, const float* __restrict__ h_b, const float* __restrict__ parts, const int32_t* __restrict__ tok_idx, int n,
+                                const __nv_bfloat16* __restrict__ w, __nv_bfloat16* __restrict__ out, int H, float eps, uint8_t* __restrict__ out_act_q8, size_t cs, size_t dsz) {
+    const int t = blockIdx.x, tid = threadIdx.x, lane = tid & 31, wid = tid >> 5;
+    __shared__ float s_warp[8];
+    __shared__ uint32_t s_m[2];
+    if (wid < 2) {
+        const uint32_t m = __ballot_sync(0xFFFFFFFFu, tid < n && tok_idx[min(tid, n - 1)] == t);
+        if (lane == 0) s_m[wid] = m;
+    }
+    float x[4] = {0.f, 0.f, 0.f, 0.f};
+    for (int j = 0, h = tid; h < H; ++j, h += 256) { const int64_t i = (int64_t)t * H + h; x[j] = a[i] + (h_b ? h_b[i] : 0.0f); }
+    __syncthreads();
+    uint64_t left = (uint64_t)s_m[1] << 32 | s_m[0];
+    #pragma unroll 1
+    while (left) {
+        int task[4]; float on[4];
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) { on[k] = left ? 1.0f : 0.0f; task[k] = left ? __ffsll((unsigned long long)left) - 1 : task[0]; left &= left - 1; }
+        float4 v[4][3][G / 4];
+        #pragma unroll
+        for (int k = 0; k < 4; ++k)
+            #pragma unroll
+            for (int j = 0; j < 3; ++j)
+                #pragma unroll
+                for (int q = 0; q < G / 4; ++q) v[k][j][q] = *reinterpret_cast<const float4*>(parts + ((int64_t)task[k] * H + min(tid + 256 * j, H - 1)) * G + 4 * q);
+        #pragma unroll
+        for (int k = 0; k < 4; ++k)
+            #pragma unroll
+            for (int j = 0; j < 3; ++j)
+                #pragma unroll
+                for (int q = 0; q < G / 4; ++q) x[j] += on[k] * (v[k][j][q].x + v[k][j][q].y + v[k][j][q].z + v[k][j][q].w);
+    }
+    float sumsq = 0.0f;
+    for (int j = 0, h = tid; h < H; ++j, h += 256) sumsq = fmaf(x[j], x[j], sumsq);
+    sumsq = warp_reduce_sum(sumsq);
+    if (lane == 0) s_warp[wid] = sumsq;
+    __syncthreads();
+    float tot = (tid < 8) ? s_warp[tid] : 0.0f;
+    if (wid == 0) tot = warp_reduce_sum(tot);
+    if (tid == 0) s_warp[0] = rsqrtf(tot / (float)H + eps);
+    __syncthreads();
+    const float inv_rms = s_warp[0];
+    __nv_bfloat16* dst = out + (int64_t)t * H;
+    for (int j = 0, h = tid; h < H; ++j, h += 256) {
+        const __nv_bfloat16 ob = nc_f32_to_bf16_dev(x[j] * inv_rms * nc_bf16_to_f32_dev(w[h]));
+        dst[h] = ob;
+        if (out_act_q8 != nullptr) d_store_q8_block_32x1(nc_bf16_to_f32_dev(ob), h >> 5, h & 31, out_act_q8 + (size_t)t * cs, H, dsz);
+    }
+}
+
+bool nc_rmsnorm_parts(const float* a, const float* h_b, const float* parts, int G, const int32_t* tok_idx, int n, const __nv_bfloat16* w, __nv_bfloat16* out,
+                      int T, int H, float eps, cudaStream_t stream, uint8_t* out_act_q8) {
+    if (H > 768 || n > 64 || n < 1) return false;
+    const bool fuse_q8 = (out_act_q8 != nullptr && T <= 6 && (H & 31) == 0);
+    uint8_t* q = fuse_q8 ? out_act_q8 : nullptr;
+    const size_t cs = fuse_q8 ? nc_act_img_col_bytes(H) : 0, dsz = fuse_q8 ? nc_act_img_dsz(H) : 0;
+    if (G == 4) k_rmsnorm_parts<4><<<T, 256, 0, stream>>>(a, h_b, parts, tok_idx, n, w, out, H, eps, q, cs, dsz);
+    else if (G == 8) k_rmsnorm_parts<8><<<T, 256, 0, stream>>>(a, h_b, parts, tok_idx, n, w, out, H, eps, q, cs, dsz);
+    else if (G == 16) k_rmsnorm_parts<16><<<T, 256, 0, stream>>>(a, h_b, parts, tok_idx, n, w, out, H, eps, q, cs, dsz);
+    else return false;
+    return true;
+}
+
 __global__ void k_layernorm_bf16(const __nv_bfloat16* __restrict__ in,
                                  const __nv_bfloat16* __restrict__ w,
                                  const __nv_bfloat16* __restrict__ b,
@@ -684,13 +749,16 @@ __global__ void k_copy_u32(uint32_t* __restrict__ dst, const uint32_t* __restric
 
 // MXFP4 w2 (H rows, I columns) between row order and the CPU's column order (CpuMxfp4Pool::to_cols). One thread moves 8 rows x 32 columns.
 // Each of the n experts is H * I / 2 bytes of weights, then H * I / 32 scales.
-template <bool TO_COLS>
+// TILED: a group of 256 takes 256 rows x 256 columns, so it reads and writes whole 128-byte lines (H and I divisible by 256).
+template <bool TO_COLS, bool TILED>
 __global__ void k_w2_turn(uint8_t* __restrict__ dst, size_t dst_stride, const uint8_t* __restrict__ src, size_t src_stride, int n, int H, int I) {
     const int id = blockIdx.x * blockDim.x + threadIdx.x;
     const int nb = I >> 5, nw = H >> 3;  // blocks of 32 columns, 32-bit words per column
-    const int e = id / (nb * nw), at = id % (nb * nw);
+    const int tiles = (nb >> 3) * (nw >> 5), tl = blockIdx.x % tiles;
+    const int e = TILED ? blockIdx.x / tiles : id / (nb * nw), at = id % (nb * nw);
     if (e >= n) return;
-    const int b = at / nw, w = at % nw, r = (w >> 3) * 64 + (w & 7) * 4, rw = I >> 3;
+    const int b = TILED ? (tl % (nb >> 3)) * 8 + (threadIdx.x >> 5) : at / nw, w = TILED ? (tl / (nb >> 3)) * 32 + (threadIdx.x & 31) : at % nw;
+    const int r = (w >> 3) * 64 + (w & 7) * 4, rw = I >> 3;
     const uint8_t* s = src + (size_t)e * src_stride;
     uint8_t* d = dst + (size_t)e * dst_stride;
     const size_t wp = (size_t)H * I / 2;
@@ -724,8 +792,12 @@ __global__ void k_w2_turn(uint8_t* __restrict__ dst, size_t dst_stride, const ui
 
 void nc_mxfp4_w2_turn(uint8_t* dst, size_t dst_stride, const uint8_t* src, size_t src_stride, int n, int H, int I, bool to_cols, cudaStream_t stream) {
     const int blocks = (n * (I >> 5) * (H >> 3) + 255) / 256;
-    if (to_cols) k_w2_turn<true><<<blocks, 256, 0, stream>>>(dst, dst_stride, src, src_stride, n, H, I);
-    else k_w2_turn<false><<<blocks, 256, 0, stream>>>(dst, dst_stride, src, src_stride, n, H, I);
+    static const bool tiled_on = [] { const char* v = std::getenv("STRATA_TURN_TILED"); return !v || std::atoi(v) != 0; }();
+    if (tiled_on && H % 256 == 0 && I % 256 == 0) {
+        if (to_cols) k_w2_turn<true, true><<<blocks, 256, 0, stream>>>(dst, dst_stride, src, src_stride, n, H, I);
+        else k_w2_turn<false, true><<<blocks, 256, 0, stream>>>(dst, dst_stride, src, src_stride, n, H, I);
+    } else if (to_cols) k_w2_turn<true, false><<<blocks, 256, 0, stream>>>(dst, dst_stride, src, src_stride, n, H, I);
+    else k_w2_turn<false, false><<<blocks, 256, 0, stream>>>(dst, dst_stride, src, src_stride, n, H, I);
 }
 
 // Small uploads read by the shader, so they do not queue behind bulk copies on the copy engine. bytes % 4 == 0.
@@ -4097,6 +4169,99 @@ void nc_mxfp4_experts_gpu_batched(
         latent_dim, inter_dim);
 }
 
+// W2 stored by column (CpuMxfp4Pool::to_cols): only the columns whose middle value is not zero are read. A group takes COLS columns of one expert,
+// each thread 8 of the rows. The group's sums go to latent_accum at the end, or with PARTS to parts[task][row][group], for nc_rmsnorm_parts to add:
+// many groups adding into the same few sums is slower than the reading. latent_dim % 64 == 0, latent_dim <= 1024.
+// GROUPED: experts from groups[blockIdx.y], blockIdx.z is the token within the group.
+template <int COLS, bool PARTS, bool GROUPED>
+__global__ void __launch_bounds__(128) k_mxfp4_w2_cols(
+    const __nv_bfloat16* __restrict__ inter_in, const GpuExpertGroup* __restrict__ groups, const uint8_t* const* __restrict__ w2_ptrs, const uint8_t* const* __restrict__ s2_ptrs,
+    const int32_t* __restrict__ tok_idx, const float* __restrict__ weights, float* __restrict__ latent_accum, int latent_dim, int inter_dim) {
+    constexpr int NB = COLS / 32;
+    __shared__ float s_x[COLS];
+    __shared__ uint8_t s_c[COLS];
+    __shared__ int s_n[NB];
+    int task = blockIdx.y;
+    const uint8_t *w2, *s2;
+    if constexpr (GROUPED) {
+        const GpuExpertGroup grp = groups[blockIdx.y];
+        if ((int)blockIdx.z >= grp.count) return;
+        task = grp.tok_offset + blockIdx.z; w2 = grp.w2_packed; s2 = grp.w2_scale;
+    } else { w2 = w2_ptrs[task]; s2 = s2_ptrs[task]; }
+    const int tid = threadIdx.x, lane = tid & 31, waves = blockDim.x >> 5, c0 = blockIdx.x * COLS;
+    const __nv_bfloat16* xr = inter_in + (int64_t)task * inter_dim + c0;
+    for (int b = tid >> 5; b < NB; b += waves) {  // the columns in use, packed per block of 32
+        const float x = nc_bf16_to_f32_dev(xr[b * 32 + lane]);
+        const uint32_t m = __ballot_sync(0xFFFFFFFFu, x != 0.0f);
+        if (x != 0.0f) { const int at = b * 32 + __popc(m & ((1u << lane) - 1u)); s_x[at] = x; s_c[at] = (uint8_t)lane; }
+        if (lane == 0) s_n[b] = __popc(m);
+    }
+    __syncthreads();
+    const int nw = latent_dim >> 3, row = (tid >> 3) * 64 + (tid & 7) * 4;
+    const uint32_t* wp = reinterpret_cast<const uint32_t*>(w2) + (int64_t)c0 * nw + tid;
+    const uint8_t* sp = s2 + (int64_t)(c0 >> 5) * latent_dim + row;
+    float acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    for (int b = 0; b < NB; ++b) {
+        const int n = s_n[b];
+        if (n == 0) continue;
+        const uint32_t sl = *reinterpret_cast<const uint32_t*>(sp + b * latent_dim), sh = *reinterpret_cast<const uint32_t*>(sp + b * latent_dim + 32);
+        float t[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+        for (int i = 0; i < n; i += 4) {
+            uint32_t w[4]; float x[4];
+            #pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const bool on = i + k < n;
+                const int at = b * 32 + (on ? i + k : i);
+                x[k] = on ? s_x[at] : 0.0f;
+                w[k] = wp[(b * 32 + s_c[at]) * nw];
+            }
+            #pragma unroll
+            for (int k = 0; k < 4; ++k)
+                #pragma unroll
+                for (int r = 0; r < 4; ++r) {
+                    t[r]     = fmaf(d_e2m1_2x_reg(w[k] >> (8 * r)),     x[k], t[r]);
+                    t[r + 4] = fmaf(d_e2m1_2x_reg(w[k] >> (8 * r + 4)), x[k], t[r + 4]);
+                }
+        }
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            acc[r]     = fmaf(t[r],     0.5f * d_e8m0_to_f32((uint8_t)(sl >> (8 * r))), acc[r]);
+            acc[r + 4] = fmaf(t[r + 4], 0.5f * d_e8m0_to_f32((uint8_t)(sh >> (8 * r))), acc[r + 4]);
+        }
+    }
+    const float wt = weights[task];
+    if constexpr (PARTS) {
+        const int G = gridDim.x;
+        float* o = latent_accum + ((int64_t)task * latent_dim + row) * G + blockIdx.x;
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) { o[r * G] = acc[r] * wt; o[(32 + r) * G] = acc[r + 4] * wt; }
+        return;
+    }
+    float* out = latent_accum + (int64_t)tok_idx[task] * latent_dim + row;
+    #pragma unroll
+    for (int r = 0; r < 4; ++r) { atomicAdd(out + r, acc[r] * wt); atomicAdd(out + 32 + r, acc[r + 4] * wt); }
+}
+
+// nc_mxfp4_experts_gpu_batched with w2 by column. part: 1 w1 only, 2 w2 only, 3 both; +4: latent_accum is parts[n_tasks][latent_dim][inter_dim / cols].
+void nc_mxfp4_experts_gpu_cols(
+    const __nv_bfloat16* latent_in, const uint8_t* const* d_w1_ptrs, const uint8_t* const* d_s1_ptrs, const uint8_t* const* d_w2_ptrs,
+    const uint8_t* const* d_s2_ptrs, const int32_t* d_tok_idx, const float* d_weights, __nv_bfloat16* inter_scratch, float* latent_accum,
+    int n_tasks, int latent_dim, int inter_dim, float clamp_scale, cudaStream_t stream, int cols, int part) {
+    if (n_tasks <= 0) return;
+    if (part & 1) {
+        dim3 g1((inter_dim + 15) / 16, n_tasks);
+        k_mxfp4_w1_act_batched<<<g1, 128, 0, stream>>>(latent_in, d_w1_ptrs, d_s1_ptrs, d_tok_idx, inter_scratch, inter_dim, latent_dim, clamp_scale, 1.0f / clamp_scale);
+    }
+    if (part & 2) {
+        dim3 g2((inter_dim + cols - 1) / cols, n_tasks);
+#define NC_W2C(C, P) k_mxfp4_w2_cols<C, P, false><<<g2, latent_dim / 8, 0, stream>>>(inter_scratch, nullptr, d_w2_ptrs, d_s2_ptrs, d_tok_idx, d_weights, latent_accum, latent_dim, inter_dim)
+        if (part & 4) { if (cols == 256) NC_W2C(256, true); else if (cols == 512) NC_W2C(512, true); else NC_W2C(1024, true); }
+        else if (cols == 256) NC_W2C(256, false);
+        else NC_W2C(512, false);
+#undef NC_W2C
+    }
+}
+
 // Grouped Prefill W1: decodes each 8-weight word ONCE into 8 regs, multiplies across cnt<=8 tokens (low regs, 0 spills, 0B smem!)
 __global__ void __launch_bounds__(128, 4) k_mxfp4_w1_act_grouped(
     const __nv_bfloat16* __restrict__ latent_in,
@@ -4769,6 +4934,18 @@ __global__ void __launch_bounds__(64, 8) k_mxfp4_w2_tc_grouped(
 #if !defined(STRATA_USE_HIP)
 int nc_expert_group_size() { return 64; }
 #endif
+
+// Groups of up to max_count <= 8 tokens, w2 by column. parts: accum is parts[n_tasks][latent_dim][inter_dim / 256], else the sums are added to latent_accum.
+void nc_mxfp4_experts_gpu_cols_grouped(
+    const __nv_bfloat16* latent_in, const GpuExpertGroup* d_groups, int n_groups, int max_count, const int32_t* d_toks, const float* d_wts,
+    __nv_bfloat16* inter_scratch, float* accum, int latent_dim, int inter_dim, float clamp_scale, cudaStream_t stream, bool parts) {
+    if (n_groups <= 0) return;
+    dim3 g1((inter_dim + 15) / 16, n_groups);
+    k_mxfp4_w1_act_grouped<<<g1, 128, 0, stream>>>(latent_in, d_groups, d_toks, inter_scratch, inter_dim, latent_dim, clamp_scale, 1.0f / clamp_scale);
+    dim3 g2(parts ? inter_dim / 256 : inter_dim / 512, n_groups, max_count);
+    if (parts) k_mxfp4_w2_cols<256, true, true><<<g2, latent_dim / 8, 0, stream>>>(inter_scratch, d_groups, nullptr, nullptr, d_toks, d_wts, accum, latent_dim, inter_dim);
+    else k_mxfp4_w2_cols<512, false, true><<<g2, latent_dim / 8, 0, stream>>>(inter_scratch, d_groups, nullptr, nullptr, d_toks, d_wts, accum, latent_dim, inter_dim);
+}
 
 void nc_mxfp4_experts_gpu_grouped(
     const __nv_bfloat16* latent_in,

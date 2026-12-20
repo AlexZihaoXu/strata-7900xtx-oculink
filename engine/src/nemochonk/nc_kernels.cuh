@@ -77,6 +77,14 @@ void nc_add_f32(float* dst, const float* src, int64_t n, cudaStream_t stream);
 
 void nc_bf16_to_f32(const __nv_bfloat16* in, float* out, int64_t n, cudaStream_t stream,
                     uint8_t* out_act_q8 = nullptr, int K_per_tok = 0, float* zero = nullptr);  // zero: n floats cleared by the same launch
+// RMS norm of a + h_b (may be null) + the part sums of n tasks, parts[task][H][G]; false if the shape does not fit
+bool nc_rmsnorm_parts(const float* a, const float* h_b, const float* parts, int G, const int32_t* tok_idx, int n, const __nv_bfloat16* w, __nv_bfloat16* out,
+                      int T, int H, float eps, cudaStream_t stream, uint8_t* out_act_q8);
+// Experts with w2 by column; cols = columns per group (256, 512, with parts also 1024), part: 1 w1, 2 w2, 3 both, +4: write part sums
+void nc_mxfp4_experts_gpu_cols(
+    const __nv_bfloat16* latent_in, const uint8_t* const* d_w1_ptrs, const uint8_t* const* d_s1_ptrs, const uint8_t* const* d_w2_ptrs,
+    const uint8_t* const* d_s2_ptrs, const int32_t* d_tok_idx, const float* d_weights, __nv_bfloat16* inter_scratch, float* latent_accum,
+    int n_tasks, int latent_dim, int inter_dim, float clamp_scale, cudaStream_t stream, int cols = 256, int part = 3);
 // RMS norm of a + h_b (pinned host memory) in one launch; false if H is too large for it
 bool nc_rmsnorm_sum_from_host(const float* a, const float* h_b, const __nv_bfloat16* w, __nv_bfloat16* out, int T, int H, float eps,
                               cudaStream_t stream, uint8_t* out_act_q8);
@@ -326,6 +334,10 @@ void nc_mxfp4_experts_gpu_grouped(
     float* latent_accum,
     int latent_dim, int inter_dim, float clamp_scale,
     cudaStream_t stream, bool use_tc = false);
+// The same with w2 by column, groups of up to max_count <= 8 tokens. parts: accum holds part sums per task for nc_rmsnorm_parts.
+void nc_mxfp4_experts_gpu_cols_grouped(
+    const __nv_bfloat16* latent_in, const GpuExpertGroup* d_groups, int n_groups, int max_count, const int32_t* d_toks, const float* d_wts,
+    __nv_bfloat16* inter_scratch, float* accum, int latent_dim, int inter_dim, float clamp_scale, cudaStream_t stream, bool parts);
 
 void nc_kquant_experts_gpu_batched(
     NcQuantType w1_qt, NcQuantType w2_qt,
