@@ -3059,7 +3059,8 @@ void nc_dsa_indexer_topk(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx,
             q_idx, w_idx, idx_k_cache, score_scratch, pos_start, T, max_kv, idx_heads, w_scale);
     } else
 #else
-    const bool wmma = use_tc && T >= 16 && idx_dim == 128 && idx_heads <= 8 && nc_device_sm_version(0) >= 110 && nc_device_sm_version(0) < 120;
+    static const bool tc_off = [] { const char* e = getenv("STRATA_DSA_TC"); return e && e[0] == '0'; }();
+    const bool wmma = !tc_off && use_tc && T >= 16 && idx_dim == 128 && idx_heads <= 8 && nc_device_sm_version(0) >= 110 && nc_device_sm_version(0) < 120;
     if (wmma) {
         dim3 grid_w((max_kv + NCI_J - 1) / NCI_J, (T + NCI_T - 1) / NCI_T);
         k_idx_scores_wmma<<<grid_w, 256, 0, stream>>>(
