@@ -7,6 +7,9 @@
 #include "nc_mmproj.hpp"
 #include "strata/spec/suffix_drafter.hpp"
 
+#if defined(__linux__)
+#include <sys/mman.h>
+#endif
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -243,6 +246,52 @@ struct HostExpertSlice {
     size_t nbytes = 0;
 };
 
+// Host memory in 2 MB pages (STRATA_HUGE_PAGES=1; off by default: shorter pauses, but no faster overall and slower on short prompts). Linux moves 4 KB pages around to defragment RAM; when the GPU has them
+// mapped, the AMD driver stops all GPU queues for up to a second to map them again. 2 MB pages stay put, and need fewer address lookups.
+static bool nc_huge_pages() {
+    static const bool on = [] { const char* e = std::getenv("STRATA_HUGE_PAGES"); return e && std::atoi(e) != 0; }();
+    return on;
+}
+static constexpr size_t NC_HUGE = 2u << 20;
+struct NcHostFree { void operator()(uint8_t* p) const { std::free(p); } };
+static uint8_t* nc_alloc_arena(size_t n) {
+    const size_t r = (n + NC_HUGE - 1) / NC_HUGE * NC_HUGE;
+    void* p = nc_huge_pages() ? std::aligned_alloc(NC_HUGE, r) : std::malloc(n);
+    if (!p) throw std::bad_alloc();
+#if defined(__linux__)
+    if (nc_huge_pages()) (void)madvise(p, r, MADV_HUGEPAGE);
+#endif
+    return (uint8_t*)p;
+}
+template <class P>
+static cudaError_t nc_malloc_host(P** p, size_t n) {
+    const bool big = nc_huge_pages() && n >= (256u << 10);
+    if (big) n = (n + NC_HUGE - 1) / NC_HUGE * NC_HUGE;
+    const cudaError_t e = cudaMallocHost((void**)p, n);
+#if defined(__linux__)
+#ifndef MADV_COLLAPSE
+#define MADV_COLLAPSE 25
+#endif
+    if (e == cudaSuccess && big) {  // best effort: whole 2 MB pieces inside the buffer
+        const uintptr_t b = ((uintptr_t)*p + NC_HUGE - 1) / NC_HUGE * NC_HUGE, t = ((uintptr_t)*p + n) / NC_HUGE * NC_HUGE;
+        if (t > b) { (void)madvise((void*)b, t - b, MADV_HUGEPAGE); (void)madvise((void*)b, t - b, MADV_COLLAPSE); }
+    }
+#endif
+    return e;
+}
+static void nc_print_huge_pages() {
+#if defined(__linux__)
+    std::ifstream f("/proc/self/smaps_rollup");
+    std::string l; double rss = 0, huge = 0;
+    while (std::getline(f, l)) {
+        if (l.rfind("Anonymous:", 0) == 0) rss = std::atof(l.c_str() + 10);
+        if (l.rfind("AnonHugePages:", 0) == 0) huge = std::atof(l.c_str() + 14);
+    }
+    std::fprintf(stderr, "[nc]   Host memory: %.2f GiB, of which %.2f GiB in 2 MB pages\n", rss / 1048576.0, huge / 1048576.0);
+#endif
+}
+
+
 struct MoeLayerWeights {
     float*         d_shortcut_read_logit = nullptr;
     __nv_bfloat16* shortcut_pre_norm = nullptr;
@@ -262,7 +311,7 @@ struct MoeLayerWeights {
     const NcGgufDir* gguf_src = nullptr;
 
     // Variable-size contiguous host RAM arena holding experts (MXFP4, K-quant, or S4_K/S3_K/S2_K)
-    std::unique_ptr<uint8_t[]> host_arena;
+    std::unique_ptr<uint8_t[], NcHostFree> host_arena;
     size_t host_arena_bytes = 0;
     bool arena_pinned = false;  // registered with the driver: the GPU copies straight from it
     std::string ckpt_prefix;
@@ -859,6 +908,15 @@ struct ColdPump {
     }
 };
 
+// Length of the next piece of a prompt. Even pieces avoid a short last one, whose experts serve few tokens each and leave the GPU waiting.
+// Cuts stay at multiples of 1,024 tokens, so the recurrence blocks line up as before.
+static int nc_next_chunk(int rest, int max_chunk) {
+    static const bool even = nc_env_int("STRATA_EVEN_CHUNKS", 0) != 0;
+    if (!even || rest <= max_chunk || max_chunk < 2048) return std::min(rest, max_chunk);
+    const int n = (rest + max_chunk - 1) / max_chunk, c = (rest + n - 1) / n;
+    return std::min((c + 1023) / 1024 * 1024, max_chunk);
+}
+
 struct NcEngine::Impl {
     ColdPump pump;
     // CPU cost model: each group of up to cpu_grp tokens reads the expert once. cpu_scale follows the measured times.
@@ -895,7 +953,7 @@ struct NcEngine::Impl {
         return out;
     }
     static double cpu_free_us(const MoeLayerWeights& m, int T) {
-        static const double share = nc_env_int("STRATA_CPU_FREE_PCT", 90) * 0.01;
+        static const double share = nc_env_int("STRATA_CPU_FREE_PCT", 75) * 0.01;
         return share * (m.mix_us + SHARED_US + EXPERTS_US) * T;
     }
 
@@ -1717,7 +1775,7 @@ struct NcEngine::Impl {
             cur_off = (cur_off + sl.nbytes + 63u) & ~size_t(63);
         }
         m.host_arena_bytes = cur_off;
-        if (cur_off > 0) m.host_arena.reset(new uint8_t[cur_off]);
+        if (cur_off > 0) m.host_arena.reset(nc_alloc_arena(cur_off));
 
         // Load host-resident experts in parallel
         const int n_thr = std::min(16, nc_usable_cpu_count());   // the affinity mask, not every online CPU
@@ -2261,7 +2319,7 @@ struct NcEngine::Impl {
             cur_off = (cur_off + m.eb.total() + 63u) & ~size_t(63);
         }
         m.host_arena_bytes = cur_off;
-        if (cur_off > 0) m.host_arena.reset(new uint8_t[cur_off]);
+        if (cur_off > 0) m.host_arena.reset(nc_alloc_arena(cur_off));
 
         const int n_thr = std::min(16, nc_usable_cpu_count());   // the affinity mask, not every online CPU
         if (cur_off > 0) {
@@ -3702,7 +3760,7 @@ NcHostLink nc_probe_host_link(int dev) {
     void* d = nullptr;
     cudaStream_t s = nullptr;
     cudaEvent_t e0 = nullptr, e1 = nullptr;
-    bool ok = cudaMallocHost(&h, kBig) == cudaSuccess && cudaMalloc(&d, kBig) == cudaSuccess &&
+    bool ok = nc_malloc_host(&h, kBig) == cudaSuccess && cudaMalloc(&d, kBig) == cudaSuccess &&
               cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking) == cudaSuccess &&
               cudaEventCreate(&e0) == cudaSuccess && cudaEventCreate(&e1) == cudaSuccess;
     if (ok) {
@@ -4026,8 +4084,8 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
     const int I = cfg_.expert_hidden_dim;
     const int K = cfg_.num_experts_per_tok;
 
-    NC_CUDA_CHECK(cudaMallocHost(&impl_->h_emb_stage, (size_t)Tmax * H * sizeof(uint16_t)));
-    NC_CUDA_CHECK(cudaMallocHost(&impl_->h_streams_bridge, (size_t)Tmax * R * H * sizeof(float)));
+    NC_CUDA_CHECK(nc_malloc_host(&impl_->h_emb_stage, (size_t)Tmax * H * sizeof(uint16_t)));
+    NC_CUDA_CHECK(nc_malloc_host(&impl_->h_streams_bridge, (size_t)Tmax * R * H * sizeof(float)));
 
     for (int gi = 0; gi < n_gpus; ++gi) {
         auto& g = impl_->gpus[(size_t)gi];
@@ -4158,30 +4216,30 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
             if (!(g.d_moe_inter_q8 = g.dev_alloc<uint8_t>((size_t)(mx_only ? 8 : Tmax) * K * nc_act_img_col_bytes(I), err))) return false;
         }
 
-        NC_CUDA_CHECK(cudaMallocHost(&g.h_topk_ids, (size_t)Tmax * K * sizeof(int32_t)));
-        NC_CUDA_CHECK(cudaMallocHost(&g.h_topk_wts, (size_t)Tmax * K * sizeof(float)));
-        NC_CUDA_CHECK(cudaMallocHost(&g.h_latent_in, (size_t)Tmax * L * sizeof(float)));
-        NC_CUDA_CHECK(cudaMallocHost(&g.h_latent_cpu, (size_t)Tmax * L * sizeof(float)));
-        NC_CUDA_CHECK(cudaMallocHost(&g.h_w1_ptrs, (size_t)Tmax * K * sizeof(void*)));
-        NC_CUDA_CHECK(cudaMallocHost(&g.h_s1_ptrs, (size_t)Tmax * K * sizeof(void*)));
-        NC_CUDA_CHECK(cudaMallocHost(&g.h_w2_ptrs, (size_t)Tmax * K * sizeof(void*)));
-        NC_CUDA_CHECK(cudaMallocHost(&g.h_s2_ptrs, (size_t)Tmax * K * sizeof(void*)));
-        NC_CUDA_CHECK(cudaMallocHost(&g.h_task_tok, (size_t)Tmax * K * sizeof(int32_t)));
-        NC_CUDA_CHECK(cudaMallocHost(&g.h_task_wt, (size_t)Tmax * K * sizeof(float)));
-        NC_CUDA_CHECK(cudaMallocHost(&g.h_groups, (size_t)Tmax * K * sizeof(GpuExpertGroup)));
+        NC_CUDA_CHECK(nc_malloc_host(&g.h_topk_ids, (size_t)Tmax * K * sizeof(int32_t)));
+        NC_CUDA_CHECK(nc_malloc_host(&g.h_topk_wts, (size_t)Tmax * K * sizeof(float)));
+        NC_CUDA_CHECK(nc_malloc_host(&g.h_latent_in, (size_t)Tmax * L * sizeof(float)));
+        NC_CUDA_CHECK(nc_malloc_host(&g.h_latent_cpu, (size_t)Tmax * L * sizeof(float)));
+        NC_CUDA_CHECK(nc_malloc_host(&g.h_w1_ptrs, (size_t)Tmax * K * sizeof(void*)));
+        NC_CUDA_CHECK(nc_malloc_host(&g.h_s1_ptrs, (size_t)Tmax * K * sizeof(void*)));
+        NC_CUDA_CHECK(nc_malloc_host(&g.h_w2_ptrs, (size_t)Tmax * K * sizeof(void*)));
+        NC_CUDA_CHECK(nc_malloc_host(&g.h_s2_ptrs, (size_t)Tmax * K * sizeof(void*)));
+        NC_CUDA_CHECK(nc_malloc_host(&g.h_task_tok, (size_t)Tmax * K * sizeof(int32_t)));
+        NC_CUDA_CHECK(nc_malloc_host(&g.h_task_wt, (size_t)Tmax * K * sizeof(float)));
+        NC_CUDA_CHECK(nc_malloc_host(&g.h_groups, (size_t)Tmax * K * sizeof(GpuExpertGroup)));
         const size_t sd2h_cap = Impl::single_d2h_ids_bytes(GpuCtx::SINGLE_D2H_MAX_T, std::max(K, GpuTaskPacket::MAX_K))
                               + Impl::single_d2h_wts_bytes(GpuCtx::SINGLE_D2H_MAX_T, std::max(K, GpuTaskPacket::MAX_K))
                               + (size_t)GpuCtx::SINGLE_D2H_MAX_T * (size_t)L * sizeof(float);
         if (!(g.d_router_d2h = g.dev_alloc<uint8_t>(sd2h_cap, err))) return false;
-        NC_CUDA_CHECK(cudaMallocHost(&g.h_router_d2h, sd2h_cap));
+        NC_CUDA_CHECK(nc_malloc_host(&g.h_router_d2h, sd2h_cap));
         if (!(g.d_task_pkt = g.dev_alloc<GpuTaskPacket>(GpuCtx::TASK_PKT_RING, err))) return false;
-        NC_CUDA_CHECK(cudaMallocHost(&g.h_task_pkt, (size_t)GpuCtx::TASK_PKT_RING * sizeof(GpuTaskPacket)));
+        NC_CUDA_CHECK(nc_malloc_host(&g.h_task_pkt, (size_t)GpuCtx::TASK_PKT_RING * sizeof(GpuTaskPacket)));
         if (!(g.d_group_pkt = g.dev_alloc<GpuGroupPacket>(GpuCtx::GROUP_PKT_RING, err))) return false;
-        NC_CUDA_CHECK(cudaMallocHost(&g.h_group_pkt, (size_t)GpuCtx::GROUP_PKT_RING * sizeof(GpuGroupPacket)));
+        NC_CUDA_CHECK(nc_malloc_host(&g.h_group_pkt, (size_t)GpuCtx::GROUP_PKT_RING * sizeof(GpuGroupPacket)));
         NC_CUDA_CHECK(cudaEventCreateWithFlags(&g.ev_router, cudaEventDisableTiming));
         NC_CUDA_CHECK(cudaEventCreateWithFlags(&g.ev_h2d_groups, cudaEventDisableTiming));
         for (int ri = 0; ri < GpuCtx::CPU_OUT_RING; ++ri) {
-            NC_CUDA_CHECK(cudaMallocHost(&g.h_latent_cpu_ring[ri], (size_t)Tmax * L * sizeof(float)));
+            NC_CUDA_CHECK(nc_malloc_host(&g.h_latent_cpu_ring[ri], (size_t)Tmax * L * sizeof(float)));
             NC_CUDA_CHECK(cudaEventCreateWithFlags(&g.cpu_ring_ev[ri], cudaEventDisableTiming));
             g.cpu_ring_busy[ri] = false;
         }
@@ -4434,7 +4492,7 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         }
         if (opts.promote_thresh > 0 && impl_->max_eb_total > 0) {
             for (int ri = 0; ri < GpuCtx::PROMO_RING; ++ri) {
-                NC_CUDA_CHECK(cudaMallocHost(&g.h_promo_ring[ri], impl_->max_eb_total));
+                NC_CUDA_CHECK(nc_malloc_host(&g.h_promo_ring[ri], impl_->max_eb_total));
                 NC_CUDA_CHECK(cudaEventCreateWithFlags(&g.promo_ring_ev[ri], cudaEventDisableTiming));
                 NC_CUDA_CHECK(cudaEventRecord(g.promo_ring_ev[ri], g.copy_stream));
             }
@@ -4452,7 +4510,7 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
                 // PCIe Gen3 / x8 (<22 GB/s) or Peer multi-GPU stays on 3-way CPU AVX2 with 0 MiB staging VRAM.
                 constexpr size_t PROBE_B = 16ULL << 20;
                 void *h_pr = nullptr, *d_pr = nullptr;
-                if (cudaMallocHost(&h_pr, PROBE_B) == cudaSuccess && cudaMalloc(&d_pr, PROBE_B) == cudaSuccess) {
+                if (nc_malloc_host(&h_pr, PROBE_B) == cudaSuccess && cudaMalloc(&d_pr, PROBE_B) == cudaSuccess) {
                     std::memset(h_pr, 0, PROBE_B);
                     cudaEvent_t pe0 = nullptr, pe1 = nullptr;
                     cudaEventCreate(&pe0);
@@ -4500,10 +4558,10 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
             const size_t max_tk = (size_t)Tmax * (size_t)cfg_.num_experts_per_tok;
             bool ok_cold = true;
             for (int bi = 0; bi < GpuCtx::COLD_STAGE_BUFS && ok_cold; ++bi) {
-                if (cudaMallocHost(&g.h_cold_stage[bi], (size_t)cslots * impl_->max_eb_total) != cudaSuccess ||
-                    cudaMallocHost(&g.h_cold_groups[bi], max_tk * sizeof(GpuExpertGroup)) != cudaSuccess ||
-                    cudaMallocHost(&g.h_cold_tok[bi], max_tk * sizeof(int32_t)) != cudaSuccess ||
-                    cudaMallocHost(&g.h_cold_wt[bi], max_tk * sizeof(float)) != cudaSuccess ||
+                if (nc_malloc_host(&g.h_cold_stage[bi], (size_t)cslots * impl_->max_eb_total) != cudaSuccess ||
+                    nc_malloc_host(&g.h_cold_groups[bi], max_tk * sizeof(GpuExpertGroup)) != cudaSuccess ||
+                    nc_malloc_host(&g.h_cold_tok[bi], max_tk * sizeof(int32_t)) != cudaSuccess ||
+                    nc_malloc_host(&g.h_cold_wt[bi], max_tk * sizeof(float)) != cudaSuccess ||
                     !(g.d_cold_stage[bi]  = g.dev_alloc<uint8_t>((size_t)cslots * impl_->max_eb_total, err)) ||
                     !(g.d_cold_groups[bi] = g.dev_alloc<GpuExpertGroup>(max_tk, err)) ||
                     !(g.d_cold_tok[bi]    = g.dev_alloc<int32_t>(max_tk, err)) ||
@@ -4577,18 +4635,18 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
             if (!(p.d_moe_inter_q8 = p.dev_alloc<uint8_t>((size_t)Tmax * K * nc_act_img_col_bytes(I), err))) return false;
         }
 
-        NC_CUDA_CHECK(cudaMallocHost(&p.h_w1_ptrs, (size_t)Tmax * K * sizeof(void*)));
-        NC_CUDA_CHECK(cudaMallocHost(&p.h_s1_ptrs, (size_t)Tmax * K * sizeof(void*)));
-        NC_CUDA_CHECK(cudaMallocHost(&p.h_w2_ptrs, (size_t)Tmax * K * sizeof(void*)));
-        NC_CUDA_CHECK(cudaMallocHost(&p.h_s2_ptrs, (size_t)Tmax * K * sizeof(void*)));
-        NC_CUDA_CHECK(cudaMallocHost(&p.h_task_tok, (size_t)Tmax * K * sizeof(int32_t)));
-        NC_CUDA_CHECK(cudaMallocHost(&p.h_task_wt, (size_t)Tmax * K * sizeof(float)));
-        NC_CUDA_CHECK(cudaMallocHost(&p.h_groups, (size_t)Tmax * K * sizeof(GpuExpertGroup)));
-        NC_CUDA_CHECK(cudaMallocHost(&p.h_task_pkt, (size_t)PeerCtx::TASK_PKT_RING * sizeof(GpuTaskPacket)));
-        NC_CUDA_CHECK(cudaMallocHost(&p.h_group_pkt, (size_t)PeerCtx::GROUP_PKT_RING * sizeof(GpuGroupPacket)));
+        NC_CUDA_CHECK(nc_malloc_host(&p.h_w1_ptrs, (size_t)Tmax * K * sizeof(void*)));
+        NC_CUDA_CHECK(nc_malloc_host(&p.h_s1_ptrs, (size_t)Tmax * K * sizeof(void*)));
+        NC_CUDA_CHECK(nc_malloc_host(&p.h_w2_ptrs, (size_t)Tmax * K * sizeof(void*)));
+        NC_CUDA_CHECK(nc_malloc_host(&p.h_s2_ptrs, (size_t)Tmax * K * sizeof(void*)));
+        NC_CUDA_CHECK(nc_malloc_host(&p.h_task_tok, (size_t)Tmax * K * sizeof(int32_t)));
+        NC_CUDA_CHECK(nc_malloc_host(&p.h_task_wt, (size_t)Tmax * K * sizeof(float)));
+        NC_CUDA_CHECK(nc_malloc_host(&p.h_groups, (size_t)Tmax * K * sizeof(GpuExpertGroup)));
+        NC_CUDA_CHECK(nc_malloc_host(&p.h_task_pkt, (size_t)PeerCtx::TASK_PKT_RING * sizeof(GpuTaskPacket)));
+        NC_CUDA_CHECK(nc_malloc_host(&p.h_group_pkt, (size_t)PeerCtx::GROUP_PKT_RING * sizeof(GpuGroupPacket)));
 
         for (int ri = 0; ri < PeerCtx::RING; ++ri) {
-            NC_CUDA_CHECK(cudaMallocHost(&p.h_latent_in_ring[ri], (size_t)Tmax * L * sizeof(__nv_bfloat16)));
+            NC_CUDA_CHECK(nc_malloc_host(&p.h_latent_in_ring[ri], (size_t)Tmax * L * sizeof(__nv_bfloat16)));
             NC_CUDA_CHECK(cudaEventCreateWithFlags(&p.in_h2d_ev[ri], cudaEventDisableTiming));
             NC_CUDA_CHECK(cudaHostAlloc((void**)&p.h_latent_out_ring[ri], (size_t)Tmax * L * sizeof(float),
                                         cudaHostAllocPortable | cudaHostAllocMapped));
@@ -4818,6 +4876,7 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         }
         std::fprintf(stderr, "[nc]   Bulk expert copy ON: %d of %d layers pinned (%.1f GiB), %d experts per batch, CPU keeps experts with < %d tokens\n",
                      n_pin, n_moe, (double)pinned / (1ULL << 30), impl_->gpus[0].cold_stage_slots, (int)impl_->gpus[0].cold_min_tok);
+        nc_print_huge_pages();
     }
 
     if (nc_env_int("STRATA_MXFP4_ONLY", 0) && impl_->kquant_expert_count > 0) {
@@ -5193,7 +5252,7 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
     const bool do_dump = !opts_.dump_taps_dir.empty() && !impl_->taps_dumped;
     int done = 0;
     while (done < T) {
-        int chunk = std::min(T - done, opts_.max_chunk);
+        int chunk = nc_next_chunk(T - done, opts_.max_chunk);
         if (!impl_->ensure_kv_mapped(cur_pos_ + chunk, cfg_, opts_, stats_, err)) return false;
         bool is_last_chunk = (done + chunk == T);
         const int H = cfg_.dim;
@@ -5214,7 +5273,7 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
         // Placement changes need an idle pump, so nothing is copied ahead across them.
         const bool adapt_here = impl_->adapt_on && n_gpus == 1 && (is_last_chunk ? T >= 256 : done == 0);
         impl_->heat_begin(chunk);
-        const int next_chunk = is_last_chunk || adapt_here || impl_->mtp.loaded ? 0 : std::min(T - done - chunk, opts_.max_chunk);
+        const int next_chunk = is_last_chunk || adapt_here || impl_->mtp.loaded ? 0 : nc_next_chunk(T - done - chunk, opts_.max_chunk);
         // Copy-ahead targets: the next MoE blocks, continuing into the next chunk.
         auto coming_moes = [&](int b0) {
             auto& v = impl_->pump_next;
