@@ -1688,15 +1688,11 @@ static bool test_gpu_sampling() {
 }
 
 static bool test_mxfp4_tc_grouped_parity() {
-#if defined(STRATA_USE_HIP)
-    std::printf("[PASS/CHECK] MXFP4 Grouped WMMA TC: skipped on HIP (nvcuda::wmma kernels are CUDA-only)\n");
-    return true;
-#endif
     if (!nc_device_has_bf16_tc(0)) {
         std::printf("[PASS/CHECK] MXFP4 Grouped WMMA TC: skipped on sm_%d (< sm_80)\n", nc_device_sm_version(0));
         return true;
     }
-    const int T = 32, L = 768, I = 768;
+    const int T = 40, L = 768, I = 768;   // 40: more than two 16-token tiles, the last one partial
     const float clamp_s = 16.0f;
     std::mt19937 rng(4242);
     std::uniform_real_distribution<float> dist(-1.0f, 1.0f);

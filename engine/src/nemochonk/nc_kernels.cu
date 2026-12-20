@@ -4618,6 +4618,8 @@ __global__ void __launch_bounds__(64, 8) k_mxfp4_w2_tc_grouped(
 #endif
 }
 
+#include "nc_hip_tc.inc"
+
 void nc_mxfp4_experts_gpu_grouped(
     const __nv_bfloat16* latent_in,
     const GpuExpertGroup* d_groups, int n_groups,
@@ -4627,7 +4629,12 @@ void nc_mxfp4_experts_gpu_grouped(
     bool use_tc) {
     if (n_groups <= 0) return;
 #if defined(STRATA_USE_HIP)
-    use_tc = false;  // the WMMA grouped kernels are compiled out (empty) on HIP
+    if (use_tc && nc_hip_tc_shape(latent_dim, inter_dim)) {
+        nc_mxfp4_experts_wmma_hip(latent_in, d_groups, n_groups, d_group_tok_ids, d_group_weights,
+                                  inter_scratch, latent_accum, latent_dim, inter_dim, clamp_scale, stream);
+        return;
+    }
+    use_tc = false;  // the nvcuda::wmma kernels are compiled out (empty) on HIP
 #endif
     if (use_tc && (latent_dim & 31) == 0 && (inter_dim & 31) == 0) {
         dim3 g1((inter_dim + 31) / 32, n_groups);

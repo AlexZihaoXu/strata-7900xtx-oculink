@@ -8,6 +8,7 @@
 #include "strata/spec/suffix_drafter.hpp"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -32,6 +33,61 @@ static inline bool nc_tc_ok(int sm) {
 #endif
 }
 
+
+// Grouped MXFP4 expert kernels: NVIDIA tensor cores, or the RDNA3 version in nc_hip_tc.inc.
+static inline bool nc_expert_tc_ok(int sm) {
+#if defined(STRATA_USE_HIP)
+    static const bool off = [] { const char* e = std::getenv("STRATA_HIP_TC"); return e && *e == '0'; }();
+    return !off && sm >= 110 && sm < 120;
+#else
+    return nc_tc_ok(sm);
+#endif
+}
+
+static int nc_env_int(const char* name, int dflt) {
+    const char* e = std::getenv(name);
+    return (e && *e) ? std::atoi(e) : dflt;
+}
+
+// STRATA_NC_PROF=1: host time per stage. =2: waits for the GPU after each stage, so times are per stage but nothing overlaps.
+struct NcProf {
+    int mode = nc_env_int("STRATA_NC_PROF", 0);
+    int ph = 0;  // 0 = prompt chunks, 1 = single tokens
+    std::chrono::steady_clock::time_point last;
+    std::vector<std::pair<const char*, double>> acc[2];
+    long toks[2] = {0, 0};
+    void begin(int T) { if (mode) { ph = T >= 32 ? 0 : 1; toks[ph] += T; last = std::chrono::steady_clock::now(); } }
+    void lap(const char* name, cudaStream_t s) {
+        if (!mode) return;
+        if (mode == 2) cudaStreamSynchronize(s);
+        const auto now = std::chrono::steady_clock::now();
+        const double d = std::chrono::duration<double>(now - last).count();
+        last = now;
+        for (auto& a : acc[ph]) if (a.first == name) { a.second += d; return; }
+        acc[ph].push_back({name, d});
+    }
+    void report() {
+        for (int p = 0; mode && p < 2; ++p) {
+            if (!toks[p]) continue;
+            double tot = 0;
+            for (auto& a : acc[p]) tot += a.second;
+            std::fprintf(stderr, "[prof] mode %d, %s: %ld tokens, %.3f s\n", mode, p ? "decode" : "prefill", toks[p], tot);
+            for (auto& a : acc[p]) std::fprintf(stderr, "[prof]   %-22s %8.3f s  %5.1f%%  %8.3f ms/1k tok\n", a.first, a.second, 100 * a.second / tot, 1e6 * a.second / toks[p]);
+            acc[p].clear(); toks[p] = 0;
+        }
+    }
+};
+static NcProf g_prof;
+
+// Parallel memcpy into pinned staging, for host experts the driver could not pin.
+static void nc_par_memcpy(const std::vector<std::array<size_t, 3>>& jobs) {  // {dst, src, bytes}
+    const int n = std::min<int>(4, (int)jobs.size());
+    auto run = [&](int t) { for (size_t i = t; i < jobs.size(); i += n) std::memcpy((void*)jobs[i][0], (const void*)jobs[i][1], jobs[i][2]); };
+    std::vector<std::thread> th;
+    for (int t = 1; t < n; ++t) th.emplace_back(run, t);
+    if (n > 0) run(0);
+    for (auto& x : th) x.join();
+}
 
 #define NC_CUDA_CHECK(call)                                                     \
     do {                                                                        \
@@ -154,6 +210,7 @@ struct MoeLayerWeights {
     // Variable-size contiguous host RAM arena holding experts (MXFP4, K-quant, or S4_K/S3_K/S2_K)
     std::unique_ptr<uint8_t[]> host_arena;
     size_t host_arena_bytes = 0;
+    bool arena_pinned = false;  // registered with the driver: the GPU copies straight from it
     std::string ckpt_prefix;
     std::vector<HostExpertSlice> slices; // size 512
     bool pinned_mxfp4_no_host = false;
@@ -307,10 +364,11 @@ struct GpuCtx {
     int         promo_ring_cur = 0;
 
     // Ping-pong PCIe staging buffers for GPU prefill of cold host-RAM experts (sm_80+, auto-gated by H2D BW)
-    static constexpr int COLD_STAGE_BUFS = 2;
+    static constexpr int COLD_STAGE_BUFS = 3;
     int             cold_stage_slots = 0;
     int             cold_stage_cur = 0;
     int             cold_stage_min_t = 512;
+    size_t          cold_min_tok = 1;   // experts with fewer tokens in the chunk stay on the CPU
     uint8_t*        h_cold_stage[COLD_STAGE_BUFS] = {};
     uint8_t*        d_cold_stage[COLD_STAGE_BUFS] = {};
     GpuExpertGroup* h_cold_groups[COLD_STAGE_BUFS] = {};
@@ -2545,7 +2603,7 @@ struct NcEngine::Impl {
             const bool mxfp4_tc_shape = (!m.slices.empty() && m.slices[0].fmt == ExpertFmt::MXFP4 &&
                                          (cfg.expert_latent_dim & 31) == 0 && (cfg.expert_hidden_dim & 31) == 0);
             const size_t base_gpu_g = (cfg.expert_latent_dim > 1024) ? 4 : 8;
-            const size_t max_gpu_g  = (T >= 32 && nc_tc_ok(g.sm_version) && mxfp4_tc_shape) ? 64 : base_gpu_g;
+            const size_t max_gpu_g  = (T >= 32 && nc_expert_tc_ok(g.sm_version) && mxfp4_tc_shape) ? 64 : base_gpu_g;
             const size_t max_peer_g = (T >= 32 && peer.active() && nc_tc_ok(peer.sm_version) && mxfp4_tc_shape) ? 64 : base_gpu_g;
 
             GpuGroupPacket* hgp = nullptr;
@@ -2574,8 +2632,8 @@ struct NcEngine::Impl {
             int tok_off = 0, grp_cnt = 0;
             int p_tok_off = 0, p_grp_cnt = 0;
             const bool use_pcie_cold =
-                (T >= g.cold_stage_min_t) && g.cold_stage_slots > 0 && nc_tc_ok(g.sm_version) &&
-                !m.pinned_mxfp4_no_host && !m.slices.empty() &&
+                (T >= g.cold_stage_min_t) && g.cold_stage_slots > 0 && nc_expert_tc_ok(g.sm_version) &&
+                !m.slices.empty() &&
                 (m.slices[0].fmt == ExpertFmt::MXFP4 || m.slices[0].fmt == ExpertFmt::KQUANT);
             for (int e = 0; e < E; ++e) {
                 const auto& gb = gpu_buckets[(size_t)e];
@@ -2622,7 +2680,7 @@ struct NcEngine::Impl {
                 }
                 auto& cb = cpu_buckets[(size_t)e];
                 if (!cb.empty()) {
-                    if (use_pcie_cold && (m.slices[(size_t)e].fmt == ExpertFmt::MXFP4 || m.slices[(size_t)e].fmt == ExpertFmt::KQUANT)) {
+                    if (use_pcie_cold && cb.size() >= g.cold_min_tok && (m.slices[(size_t)e].fmt == ExpertFmt::MXFP4 || m.slices[(size_t)e].fmt == ExpertFmt::KQUANT)) {
                         plan.cold_pcie.push_back({e, std::move(cb)});
                     } else {
                         for (size_t i = 0; i < cb.size(); i += 8) {
@@ -2840,10 +2898,11 @@ struct NcEngine::Impl {
                     g.d_latent_in, dg_grps, plan.n_gpu_groups,
                     dg_toks, dg_wts, g.d_moe_inter, g.d_latent_accum,
                     L, I, cfg.clamp_scale, g.stream,
-                    (T >= 32 && nc_tc_ok(g.sm_version) && !m.slices.empty() && m.slices[0].fmt == ExpertFmt::MXFP4));
+                    (T >= 32 && nc_expert_tc_ok(g.sm_version) && !m.slices.empty() && m.slices[0].fmt == ExpertFmt::MXFP4));
             }
         }
 
+        g_prof.lap("experts in VRAM", g.stream);
         // Stream cold host-RAM experts over PCIe into ping-pong GPU staging and run on WMMA TC (overlaps with Peer GPU!)
         if (!plan.cold_pcie.empty()) {
             const bool mxfp4_tc_shape = (!m.is_kquant && (L & 31) == 0 && (I & 31) == 0);
@@ -2851,18 +2910,22 @@ struct NcEngine::Impl {
             const int n_total = (int)plan.cold_pcie.size();
             for (int base = 0; base < n_total; base += g.cold_stage_slots) {
                 const int buf = g.cold_stage_cur;
-                g.cold_stage_cur ^= 1;
+                g.cold_stage_cur = (buf + 1) % GpuCtx::COLD_STAGE_BUFS;
                 const int n_exp = std::min(g.cold_stage_slots, n_total - base);
                 cudaEventSynchronize(g.ev_cold_compute[buf]);
 
                 int c_grps = 0, c_toks = 0;
                 uint8_t* h_stage_base = g.h_cold_stage[buf];
+                std::vector<std::array<size_t, 3>> copies;  // direct: contiguous arena runs; staged: memcpy jobs
                 uint8_t* d_stage_base = g.d_cold_stage[buf];
                 for (int si = 0; si < n_exp; ++si) {
                     const int e = plan.cold_pcie[(size_t)(base + si)].first;
                     const auto& toks = plan.cold_pcie[(size_t)(base + si)].second;
                     const size_t off = (size_t)si * m.eb.total();
-                    std::memcpy(h_stage_base + off, m.host_w1_p(e), m.eb.total());
+                    const size_t src = (size_t)m.host_w1_p(e);
+                    if (!m.arena_pinned) copies.push_back({(size_t)(h_stage_base + off), src, m.eb.total()});
+                    else if (!copies.empty() && copies.back()[1] + copies.back()[2] == src) copies.back()[2] += m.eb.total();
+                    else copies.push_back({(size_t)(d_stage_base + off), src, m.eb.total()});
                     const uint8_t* dw1_p = d_stage_base + off;
                     const uint8_t* dw1_s = dw1_p + m.eb.w1_packed;
                     const uint8_t* dw2_p = dw1_s + m.eb.w1_scale;
@@ -2884,8 +2947,13 @@ struct NcEngine::Impl {
                         c_toks += c;
                     }
                 }
-                cudaMemcpyAsync(g.d_cold_stage[buf], g.h_cold_stage[buf], (size_t)n_exp * m.eb.total(),
-                                cudaMemcpyHostToDevice, g.copy_stream);
+                if (m.arena_pinned) {
+                    for (const auto& c : copies) cudaMemcpyAsync((void*)c[0], (const void*)c[1], c[2], cudaMemcpyHostToDevice, g.copy_stream);
+                } else {
+                    nc_par_memcpy(copies);
+                    cudaMemcpyAsync(g.d_cold_stage[buf], g.h_cold_stage[buf], (size_t)n_exp * m.eb.total(),
+                                    cudaMemcpyHostToDevice, g.copy_stream);
+                }
                 cudaMemcpyAsync(g.d_cold_groups[buf], g.h_cold_groups[buf], (size_t)c_grps * sizeof(GpuExpertGroup),
                                 cudaMemcpyHostToDevice, g.copy_stream);
                 cudaMemcpyAsync(g.d_cold_tok[buf], g.h_cold_tok[buf], (size_t)c_toks * sizeof(int32_t),
@@ -2913,6 +2981,7 @@ struct NcEngine::Impl {
             }
         }
 
+        g_prof.lap("experts copied over", g.stream);
         // PR #4: join Peer GPU output EXACTLY ONCE here after primary GPU experts launch (true 3-way GPU0 + GPU1 + CPU overlap!)
         if (plan.n_peer_tasks > 0 && peer.active()) {
             const int n_lat = T * L;
@@ -2949,6 +3018,7 @@ struct NcEngine::Impl {
             nc_add_f32(g.d_latent_accum, g.d_latent_cpu_in, (int64_t)T * L, g.stream);
         }
 
+        g_prof.lap("experts on CPU (wait)", g.stream);
         uint8_t* lat_q8 = (T <= 6 && nc_qtype_is_kquant(m.up_proj.qtype)) ? g.d_act_q8 : nullptr;
         nc_rmsnorm_f32_to_bf16(g.d_latent_accum, m.latent_norm, g.d_latent_normed, T, L, cfg.norm_eps, g.stream, lat_q8);
         nc_linear(g.cublas, g.d_latent_normed, m.up_proj, routed_out, T, g.d_fp8_deq, g.stream, lat_q8, g.d_act_q8, g.fp8_deq_elems);
@@ -3062,6 +3132,10 @@ NcEngine::~NcEngine() { unload(); }
 
 void NcEngine::unload() {
     if (!impl_) return;
+    g_prof.report();
+    for (auto& bw : impl_->blocks) {
+        if (bw.moe.arena_pinned) { cudaHostUnregister(bw.moe.host_arena.get()); bw.moe.arena_pinned = false; }
+    }
     if (!impl_->eprof_path.empty() && cfg_.num_moe_layers > 0 && cfg_.num_experts > 0) {
         std::vector<uint64_t> merged((size_t)cfg_.num_moe_layers * cfg_.num_experts, 0);
         Impl::read_eprof_file(impl_->eprof_path, cfg_.num_moe_layers, cfg_.num_experts, merged);
@@ -3822,7 +3896,7 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         const int pcie_cold_mode = pcie_cold_env ? std::atoi(pcie_cold_env) : -1; // -1=auto, 0=off, 1=force
         bool enable_cold_stage = false;
         int cold_min_t = 32;
-        if (Tmax >= 32 && nc_tc_ok(g.sm_version) && impl_->max_eb_total > 0 && !impl_->blocks.empty()) {
+        if (Tmax >= 32 && nc_expert_tc_ok(g.sm_version) && impl_->max_eb_total > 0 && !impl_->blocks.empty()) {
             if (pcie_cold_mode > 0) {
                 enable_cold_stage = true;
                 cold_min_t = 32;
@@ -3875,7 +3949,7 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
             }
         }
         if (enable_cold_stage) {
-            const int cslots = std::clamp((int)((32ULL << 20) / impl_->max_eb_total), 4, 32);
+            const int cslots = std::clamp((int)(((size_t)nc_env_int("STRATA_COLD_STAGE_MB", 64) << 20) / impl_->max_eb_total), 4, 128);
             const size_t max_tk = (size_t)Tmax * (size_t)cfg_.num_experts_per_tok;
             bool ok_cold = true;
             for (int bi = 0; bi < GpuCtx::COLD_STAGE_BUFS && ok_cold; ++bi) {
@@ -3898,6 +3972,7 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
             if (ok_cold) {
                 g.cold_stage_slots = cslots;
                 g.cold_stage_min_t = cold_min_t;
+                g.cold_min_tok = (size_t)std::max(1, nc_env_int("STRATA_COLD_MIN_TOK", 3));
             }
         }
     }
@@ -4143,6 +4218,26 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
                              g.dev_id, cached_cnt, (double)cached_bytes / (1024.0 * 1024.0 * 1024.0));
             }
         }
+    }
+
+    if (!impl_->gpus.empty() && impl_->gpus[0].cold_stage_slots > 0) {
+        // The driver pins at most its GTT size (half of RAM by default), so some layers may stay unpinned and go through staging.
+        const size_t cap = (size_t)nc_env_int("STRATA_PIN_GIB", 20) << 30;
+        size_t pinned = 0;
+        int n_pin = 0, n_moe = 0;
+        NC_CUDA_CHECK(cudaSetDevice(impl_->gpus[0].dev_id));
+        for (auto& bw : impl_->blocks) {
+            MoeLayerWeights& m = bw.moe;
+            if (bw.spec.ffn != FfnKind::MOE || !m.host_arena) continue;
+            ++n_moe;
+            if (pinned + m.host_arena_bytes > cap) continue;
+            if (cudaHostRegister(m.host_arena.get(), m.host_arena_bytes, 0) != cudaSuccess) { (void)cudaGetLastError(); break; }
+            m.arena_pinned = true;
+            pinned += m.host_arena_bytes;
+            ++n_pin;
+        }
+        std::fprintf(stderr, "[nc]   Bulk expert copy ON: %d of %d layers pinned (%.1f GiB), %d experts per batch, CPU keeps experts with < %d tokens\n",
+                     n_pin, n_moe, (double)pinned / (1ULL << 30), impl_->gpus[0].cold_stage_slots, (int)impl_->gpus[0].cold_min_tok);
     }
 
     impl_->cpu_pool = std::make_unique<CpuMxfp4Pool>(opts.cpu_threads);
@@ -4529,6 +4624,7 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
             std::memcpy(impl_->h_emb_stage, emb_bf16 + (size_t)done * H, (size_t)chunk * H * sizeof(uint16_t));
         }
         auto& g0 = impl_->gpus[0];
+        g_prof.begin(chunk);
         NC_CUDA_CHECK(cudaSetDevice(g0.dev_id));
         NC_CUDA_CHECK(cudaMemcpyAsync(g0.d_emb_in, impl_->h_emb_stage,
                                       (size_t)chunk * H * 2, cudaMemcpyHostToDevice, g0.stream));
@@ -4597,6 +4693,7 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
                                              bw.moe.shortcut_pre_norm, g.d_shortcut,
                                              chunk, H, R, cfg_.norm_eps, g.stream, pb, sc_q8);
                         impl_->queue_moe_router(g, bw.moe, cfg_, g.d_shortcut, chunk, sc_q8);
+                        g_prof.lap("router + latent", g.stream);
                     }
 
                     uint8_t* attn_q8 = dec_q8 ? g.d_act_q8 : nullptr;
@@ -4614,6 +4711,7 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
                     nc_wide_write(g.d_streams, g.d_mixer_out, nullptr,
                                   bw.attn_conn.d_write_logit, bw.attn_conn.d_ret_logit,
                                   cfg_.wide_max_forget, chunk, H, R, g.stream, pb);
+                    g_prof.lap(spec.mixer == MixerKind::GDP ? "GDP mixer" : "DSA attention", g.stream);
 
                     if (spec.ffn == FfnKind::DENSE) {
                         uint8_t* ffn_q8 = (dec_q8 && nc_qtype_is_kquant(bw.dense.w1.qtype)) ? g.d_act_q8 : nullptr;
@@ -4634,6 +4732,7 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
                                              chunk, H, R, cfg_.norm_eps, g.stream, pb, ffn_q8);
                         impl_->queue_moe_shared(g, bw.moe, cfg_, g.d_ffn_in, g.d_shared_out, chunk, ffn_q8);
                     }
+                    g_prof.lap("dense / shared FFN", g.stream);
                 };
                 // GDP blocks do not depend on the position, so their decode / verify segment is the same work every
                 // step: with --cuda-graph it is one graph launch instead of ~20 kernel launches.
@@ -4650,6 +4749,7 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
                     impl_->sync_and_dispatch_moe(g, bw.moe, cfg_, chunk,
                                                  opts_.shortcut_overlap, opts_.promote_thresh,
                                                  stats_, moe_plan);
+                    g_prof.lap("router wait + plan", g.stream);
                     impl_->finish_moe_routed(g, bw.moe, cfg_, g.d_routed_out, chunk, stats_, moe_plan);
                     nc_wide_write(g.d_streams, g.d_routed_out, g.d_shared_out,
                                   bw.ffn_conn.d_write_logit, bw.ffn_conn.d_ret_logit,
@@ -4694,6 +4794,7 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
         const __nv_bfloat16* last_h = gl.d_final_h + (size_t)(chunk - 1) * H;
         cudaMemcpyAsync(gl.d_saved_last_h, last_h, (size_t)H * 2, cudaMemcpyDeviceToDevice, gl.stream);
 
+        g_prof.lap("rest", gl.stream);
         done += chunk;
         for (int ci = 0; ci < chunk; ++ci) {
             active_tokens_.push_back(token_ids ? token_ids[done - chunk + ci] : -1);
