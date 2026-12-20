@@ -2918,6 +2918,49 @@ static bool test_cpu_merge() {
     return ok;
 }
 
+// GDP input convolution for long chunks: straight from the fused rows against split plus convolution, bit for bit, two chunks in a row.
+static bool test_gdp_conv_rows() {
+    const int dq = 3072, dk = 9216, dv = 4608, dg = 1536, dd = 24, db = 72, F = dq + dk + dv + dg + dd + db;
+    std::mt19937 rng(4242); std::normal_distribution<float> nd(0.f, 1.5f);
+    std::vector<uint16_t> pool(1 << 20); for (auto& v : pool) v = f32_to_bf16(nd(rng));
+    auto make = [&](size_t n, size_t off) { std::vector<uint16_t> h(n); for (size_t i = 0; i < n; ++i) h[i] = pool[(i + off + (i >> 20) * 7919) & (pool.size() - 1)];
+        __nv_bfloat16* d; cudaMalloc(&d, n * 2); cudaMemcpy(d, h.data(), n * 2, cudaMemcpyHostToDevice); return d; };
+    auto raw = [](size_t n) { __nv_bfloat16* d; cudaMalloc(&d, n * 2); return d; };
+    bool ok = true;
+    for (int T : {8192, 1001}) {
+        const size_t t = (size_t)T; const int C[3] = {dq, dk, dv}, D[3] = {dg, dd, db};
+        auto* fused = make(t * F, 5);
+        __nv_bfloat16 *sp[3], *co[3], *cn[3], *w[3], *so[3], *sn[3], *to[3], *tn[3];
+        for (int i = 0; i < 3; ++i) { sp[i] = raw(t * C[i]); co[i] = raw(t * C[i]); cn[i] = raw(t * C[i]); w[i] = make((size_t)C[i] * 4, 31 + i); so[i] = make((size_t)C[i] * 3, 77 + i); sn[i] = make((size_t)C[i] * 3, 77 + i); to[i] = raw(t * D[i]); tn[i] = raw(t * D[i]); }
+        cudaEvent_t e[4]; for (auto& x : e) cudaEventCreate(&x);
+        std::vector<float> ms[3];
+        size_t differ = 0;
+        const bool on = nc_gdp_conv_rows_ok(dq, dk, dv, dg, dd, db, T);
+        for (int it = 0; it < 7 && on; ++it) {
+            cudaEventRecord(e[0]);
+            nc_split_6_bf16(fused, sp[0], dq, sp[1], dk, sp[2], dv, to[0], dg, to[1], dd, to[2], db, T, nullptr);
+            cudaEventRecord(e[1]);
+            nc_gdp_conv1d_silu_qkv(sp[0], co[0], so[0], w[0], dq, sp[1], co[1], so[1], w[1], dk, sp[2], co[2], so[2], w[2], dv, T, nullptr, nullptr, nullptr, nullptr);
+            cudaEventRecord(e[2]);
+            nc_gdp_tail_cols(fused + dq + dk + dv, F, tn[0], dg, tn[1], dd, tn[2], db, T, nullptr);
+            nc_gdp_conv_rows(fused, cn[0], sn[0], w[0], dq, F, fused + dq, cn[1], sn[1], w[1], dk, F, fused + dq + dk, cn[2], sn[2], w[2], dv, F, T, nullptr);
+            cudaEventRecord(e[3]); cudaEventSynchronize(e[3]);
+            for (int i = 0; i < 3; ++i) { float x = 0; cudaEventElapsedTime(&x, e[i], e[i + 1]); ms[i].push_back(x); }
+            if (it > 1) continue;
+            auto cmp = [&](__nv_bfloat16* a, __nv_bfloat16* b, size_t n) { std::vector<uint16_t> x(n), y(n); cudaMemcpy(x.data(), a, n * 2, cudaMemcpyDeviceToHost); cudaMemcpy(y.data(), b, n * 2, cudaMemcpyDeviceToHost); for (size_t i = 0; i < n; ++i) differ += x[i] != y[i]; };
+            for (int i = 0; i < 3; ++i) { cmp(co[i], cn[i], t * C[i]); cmp(so[i], sn[i], (size_t)C[i] * 3); cmp(to[i], tn[i], t * D[i]); }
+        }
+        if (on) {
+            for (auto& m : ms) std::sort(m.begin(), m.end());
+            ok &= differ == 0;
+            std::printf("[%s] GDP split and convolution, %d tokens: split %.3f ms + convolution %.3f ms, in one step %.3f ms, %zu values differ\n", differ == 0 ? "PASS/CHECK" : "FAIL", T, ms[0][3], ms[1][3], ms[2][3], differ);
+        }
+        for (auto& x : e) cudaEventDestroy(x);
+        cudaFree(fused); for (int i = 0; i < 3; ++i) for (auto* p : {sp[i], co[i], cn[i], w[i], so[i], sn[i], to[i], tn[i]}) cudaFree(p);
+    }
+    return ok;
+}
+
 #if defined(STRATA_USE_HIP)
 namespace strata::nemochonk { extern int nc_hip_expert_decode; void nc_hip_expert_decode_table(uint32_t*, uint32_t*); }
 // The model's expert shape (768 -> 4096 -> 768), many experts per launch: both weight decoders must agree, and how long each takes.
@@ -3228,6 +3271,7 @@ static bool test_decode_serve_path() {
 }
 
 int main() {
+    if (const char* only = std::getenv("NC_TEST_ONLY"); only && !std::strcmp(only, "conv")) return test_gdp_conv_rows() ? 0 : 1;
     if (const char* only = std::getenv("NC_TEST_ONLY"); only && !std::strcmp(only, "cpu")) return test_cpu_merge() ? 0 : 1;
     if (const char* only = std::getenv("NC_TEST_ONLY"); only && !std::strcmp(only, "wy")) return (test_gdp_wy_large(0, 8192, true) & test_gdp_wy_large(1, 8192, true) & test_gdp_wy_large(1, 8192, false) & test_gdp_wy_large(1, 4097, true) & test_gdp_wy_large(1, 555, false)) ? 0 : 1;
     std::setvbuf(stdout, nullptr, _IONBF, 0);
@@ -3239,6 +3283,7 @@ int main() {
     ok &= test_gdp_recurrence_parity();
     ok &= test_gdp_warp_fast_paths();
     ok &= test_gdp_wy_prefill_parity();
+    ok &= test_gdp_conv_rows();
     ok &= test_cpu_merge();
     ok &= test_gdp_wy_large(0, 8192, true) & test_gdp_wy_large(1, 8192, true) & test_gdp_wy_large(1, 8192, false) & test_gdp_wy_large(1, 4097, true) & test_gdp_wy_large(1, 555, false);
 #if defined(STRATA_USE_HIP)

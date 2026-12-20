@@ -1619,6 +1619,7 @@ void nc_gdp_conv1d_silu_qkv(const __nv_bfloat16* q_in, __nv_bfloat16* q_out, __n
         T, q_hist, k_hist, v_hist);
 }
 
+#include "nc_hip_conv.inc"
 
 // High-occupancy register-resident GDP recurrence (dv_tile=8 -> 192 blocks Nano / 320 Flash, 2x SM wave balance, ~36 regs, 0 spills!)
 __global__ void k_gdp_recurrence_128x8(

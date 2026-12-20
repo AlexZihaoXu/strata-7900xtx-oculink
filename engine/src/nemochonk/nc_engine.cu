@@ -2452,6 +2452,11 @@ struct NcEngine::Impl {
         const __nv_bfloat16* p_d = g.d_gdp_decay;
         const __nv_bfloat16* p_b = g.d_gdp_beta;
 
+        const bool rec = record_gdp_hist && (T <= 6) && (st.ssm_hist != nullptr);
+        const bool rows = !rec && nc_gdp_conv_rows_ok(dq, dk, dv, dg, dd, db, T);  // long chunks: convolve straight from the fused rows
+        int sq = dq, sk = dk, sv = dv;
+        __nv_bfloat16 *q_c = g.d_gdp_q_c, *k_c = g.d_gdp_k_c, *v_c = g.d_gdp_v_c;
+
         const uint8_t* x_q8 = x_q8_pre;
         if (!x_q8 && T <= 6 && (w.fused_in_mode == 5 || w.fused_in_mode == 0) &&
             (nc_qtype_is_kquant(w.w_fused_in.qtype) || nc_qtype_is_kquant(w.wv.qtype) || nc_qtype_is_kquant(w.wq.qtype))) {
@@ -2468,6 +2473,15 @@ struct NcEngine::Impl {
                 p_g = p_v + dv;
                 p_d = p_g + dg;
                 p_b = p_d + dd;
+            } else if (rows) {
+                p_q = g.d_gdp_fused;
+                p_k = p_q + dq;
+                p_v = p_k + dk;
+                sq = sk = sv = dq + dk + dv + dg + dd + db;
+                q_c = g.d_gdp_q;  // unused without the split, and clear of the fused rows in the shared work area
+                k_c = g.d_gdp_k;
+                v_c = g.d_gdp_v;
+                nc_gdp_tail_cols(p_v + dv, sq, g.d_gdp_gate, dg, g.d_gdp_decay, dd, g.d_gdp_beta, db, T, g.stream);
             } else {
                 nc_split_6_bf16(g.d_gdp_fused,
                                 g.d_gdp_q, dq, g.d_gdp_k, dk, g.d_gdp_v, dv,
@@ -2497,8 +2511,8 @@ struct NcEngine::Impl {
         }
 
         g_prof.mark("GDP: linear in", g.stream);
-        const bool rec = record_gdp_hist && (T <= 6) && (st.ssm_hist != nullptr);
-        nc_gdp_conv1d_silu_qkv(p_q, g.d_gdp_q_c, st.q_conv, w.q_conv1d, dq,
+        if (rows) nc_gdp_conv_rows(p_q, q_c, st.q_conv, w.q_conv1d, dq, sq, p_k, k_c, st.k_conv, w.k_conv1d, dk, sk, p_v, v_c, st.v_conv, w.v_conv1d, dv, sv, T, g.stream);
+        else nc_gdp_conv1d_silu_qkv(p_q, g.d_gdp_q_c, st.q_conv, w.q_conv1d, dq,
                                p_k, g.d_gdp_k_c, st.k_conv, w.k_conv1d, dk,
                                p_v, g.d_gdp_v_c, st.v_conv, w.v_conv1d, dv,
                                T, g.stream,
@@ -2519,11 +2533,11 @@ struct NcEngine::Impl {
                              cfg.gdp_num_householder == 3);
         if (!use_wy ||
             !nc_gdp_wy_prefill(g.cublas, g.d_gdp_wy, g.gdp_wy_bytes,
-                               g.d_gdp_q_c, g.d_gdp_k_c, g.d_gdp_v_c,
+                               q_c, k_c, v_c,
                                p_d, p_b, w.A_log, w.dt_bias, st.ssm, g.d_gdp_o,
                                T, cfg.gdp_n_v_heads, cfg.gdp_decay_lower_bound, g.stream,
                                cfg.is_gguf, cfg.gdp_hh_outer)) {
-            nc_gdp_recurrence(g.d_gdp_q_c, g.d_gdp_k_c, g.d_gdp_v_c,
+            nc_gdp_recurrence(q_c, k_c, v_c,
                               p_d, p_b,
                               w.A_log, w.dt_bias, st.ssm, g.d_gdp_o,
                               T, cfg.gdp_n_v_heads, cfg.gdp_qk_head_dim, cfg.gdp_v_head_dim,

@@ -184,6 +184,12 @@ void nc_gdp_conv1d_silu(const __nv_bfloat16* in, __nv_bfloat16* out,
                         int T, int C, cudaStream_t stream,
                         __nv_bfloat16* conv_hist = nullptr);
 
+// Long chunks: inputs may be columns of a wider row (stride s*); gate, decay and beta columns are copied by nc_gdp_tail_cols.
+bool nc_gdp_conv_rows_ok(int dq, int dk, int dv, int dg, int dd, int db, int T);
+void nc_gdp_conv_rows(const __nv_bfloat16* q_in, __nv_bfloat16* q_out, __nv_bfloat16* q_st, const __nv_bfloat16* q_w, int dq, int sq,
+                      const __nv_bfloat16* k_in, __nv_bfloat16* k_out, __nv_bfloat16* k_st, const __nv_bfloat16* k_w, int dk, int sk,
+                      const __nv_bfloat16* v_in, __nv_bfloat16* v_out, __nv_bfloat16* v_st, const __nv_bfloat16* v_w, int dv, int sv, int T, cudaStream_t stream);
+void nc_gdp_tail_cols(const __nv_bfloat16* in, int S, __nv_bfloat16* g, int dg, __nv_bfloat16* d, int dd, __nv_bfloat16* b, int db, int T, cudaStream_t stream);
 void nc_gdp_conv1d_silu_qkv(const __nv_bfloat16* q_in, __nv_bfloat16* q_out, __nv_bfloat16* q_st, const __nv_bfloat16* q_w, int dq,
                             const __nv_bfloat16* k_in, __nv_bfloat16* k_out, __nv_bfloat16* k_st, const __nv_bfloat16* k_w, int dk,
                             const __nv_bfloat16* v_in, __nv_bfloat16* v_out, __nv_bfloat16* v_st, const __nv_bfloat16* v_w, int dv,
