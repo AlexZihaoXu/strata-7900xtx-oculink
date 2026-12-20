@@ -4632,6 +4632,29 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
             }
         }
         placement_.vram_slots_per_moe[(size_t)gi] = slots_per_layer;
+        // STRATA_SLOT_PLAN="7:95,5:60": extra GPU experts for some blocks, taken evenly from the others, so the total stays the same.
+        std::unordered_map<const MoeLayerWeights*, int> slot_plan;
+        if (const char* sp = std::getenv("STRATA_SLOT_PLAN"); sp && *sp && slots_per_layer > 0 && !opts.elastic && n_gpus == 1) {
+            std::vector<const MoeLayerWeights*> rest;
+            int extra = 0;
+            for (size_t b = 0; b < impl_->blocks.size(); ++b) {
+                auto& bw = impl_->blocks[b];
+                if (bw.spec.ffn != FfnKind::MOE) continue;
+                int add = 0;
+                for (const char* q = sp; q && *q; q = std::strchr(q, ','), q = q ? q + 1 : nullptr) {
+                    int pb = -1, pa = 0;
+                    if (std::sscanf(q, "%d:%d", &pb, &pa) == 2 && pb == (int)b) add = pa;
+                }
+                if (add > 0) { add = std::min(add, cfg_.num_experts - slots_per_layer); slot_plan[&bw.moe] = slots_per_layer + add; extra += add; }
+                else rest.push_back(&bw.moe);
+            }
+            const int nr = (int)rest.size();
+            if (nr > 0 && extra < nr * slots_per_layer / 2) {
+                for (int i = 0; i < nr; ++i) slot_plan[rest[(size_t)i]] = slots_per_layer - (extra * (i + 1) / nr - extra * i / nr);
+                std::fprintf(stderr, "[nc]   Slot plan: %d extra GPU experts for %d blocks, %d to %d fewer in the others\n", extra, (int)slot_plan.size() - nr, extra / nr, (extra + nr - 1) / nr);
+            } else slot_plan.clear();
+        }
+        auto slots_of = [&](const MoeLayerWeights* m) { const auto it = slot_plan.find(m); return it == slot_plan.end() ? slots_per_layer : it->second; };
         for (auto& pr : gpu_moes) {
             MoeLayerWeights* mp = pr.first;
             const int mi = pr.second;
@@ -4641,8 +4664,8 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
             PeerCtx* peer_arg = (gi == 0 && impl_->peer.active()) ? &impl_->peer : nullptr;
             int peer_sl_arg   = (gi == 0 && impl_->peer.active()) ? peer_slots_per_layer : 0;
             bool ok = use_gguf_exp
-                ? impl_->gguf_load_moe_experts_placed(g, *mp, cfg_, slots_per_layer, opts.promote_thresh, err, peer_arg, peer_sl_arg, hot_ptr)
-                : impl_->load_moe_experts_placed(g, *mp, cfg_, slots_per_layer, opts.promote_thresh, err, peer_arg, peer_sl_arg, hot_ptr);
+                ? impl_->gguf_load_moe_experts_placed(g, *mp, cfg_, slots_of(mp), opts.promote_thresh, err, peer_arg, peer_sl_arg, hot_ptr)
+                : impl_->load_moe_experts_placed(g, *mp, cfg_, slots_of(mp), opts.promote_thresh, err, peer_arg, peer_sl_arg, hot_ptr);
             if (!ok) return false;
             if (opts.promote_thresh > 0 && !mp->pinned_mxfp4_no_host) {
                 NC_CUDA_CHECK(cudaEventCreateWithFlags(&mp->promo_ev, cudaEventDisableTiming));
