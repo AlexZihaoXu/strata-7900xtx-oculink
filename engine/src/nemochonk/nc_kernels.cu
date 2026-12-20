@@ -3513,6 +3513,8 @@ __global__ void k_mqa_attn_tiled_tc(const __nv_bfloat16* __restrict__ q,
 #endif
 }
 
+#include "nc_hip_mqa.inc"
+
 void nc_mqa_attention(const __nv_bfloat16* q,
                       const void* k_cache, const void* v_cache,
                       const int32_t* sparse_idx, int topk,
@@ -3551,7 +3553,12 @@ void nc_mqa_attention(const __nv_bfloat16* q,
         }
     }
 #else
-    (void)use_tc;
+    static const bool tc_off = [] { const char* e = getenv("STRATA_MQA_TC"); return e && e[0] == '0'; }();
+    if (!tc_off && use_tc && kv_type == NcKvType::Q8_0 && sparse_idx != nullptr && head_dim == 256 && n_heads == 16 && T > 16 &&
+        out_act_q8 == nullptr && nc_device_sm_version(0) >= 110 && nc_device_sm_version(0) < 120) {
+        k_mqa_wmma_q8<<<T, 256, 0, stream>>>(q, static_cast<const uint8_t*>(k_cache), static_cast<const uint8_t*>(v_cache), sparse_idx, topk, out);
+        return;
+    }
 #endif
     if (head_dim == 256 && (n_heads & 15) == 0) {
         int n_splits = 1;

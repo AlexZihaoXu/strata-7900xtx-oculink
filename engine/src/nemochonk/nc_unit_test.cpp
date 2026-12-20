@@ -2681,11 +2681,14 @@ static bool test_mqa_tiled_tc_parity() {
 
     bool ok = true;
     const int D = 256, topk = 2048;
-    struct Case { int T; int pos_start; int H; bool sparse; const char* tag; };
+    struct Case { int T; int pos_start; int H; bool sparse; const char* tag; NcKvType ty = NcKvType::BF16; float qs = 0.6f; bool holes = false; };
     const Case cases[] = {
         {64,  2048, 16, false, "dense-H16"},
         {64,  1024, 32, false, "dense-H32"},
         {64,  4096, 16, true,  "sparse-H16"},
+        {256, 32768, 16, true, "sparse-H16-int8", NcKvType::Q8_0},
+        {256, 32768, 16, true, "sparse-H16-int8-peaked", NcKvType::Q8_0, 12.0f},
+        {100, 4096, 16, true,  "sparse-H16-int8-holes", NcKvType::Q8_0, 4.0f, true},
     };
     for (const auto& tc : cases) {
         const int kv_len = tc.pos_start + tc.T;
@@ -2694,7 +2697,7 @@ static bool test_mqa_tiled_tc_parity() {
         std::vector<uint16_t> hq((size_t)tc.T * tc.H * D);
         std::vector<uint16_t> hk((size_t)kv_len * D);
         std::vector<uint16_t> hv((size_t)kv_len * D);
-        for (auto& x : hq) x = f32_to_bf16(dist(rng));
+        for (auto& x : hq) x = f32_to_bf16(dist(rng) * (tc.qs / 0.6f));
         for (auto& x : hk) x = f32_to_bf16(dist(rng));
         for (auto& x : hv) x = f32_to_bf16(dist(rng));
         std::vector<int32_t> hsp;
@@ -2703,7 +2706,8 @@ static bool test_mqa_tiled_tc_parity() {
             for (int t = 0; t < tc.T; ++t) {
                 const int max_p = tc.pos_start + t;
                 for (int i = 0; i < topk; ++i) {
-                    hsp[(size_t)t * topk + i] = (i * 2) % (max_p + 1);
+                    hsp[(size_t)t * topk + i] = tc.ty == NcKvType::Q8_0 ? (int32_t)(((int64_t)i * 7919 + t * 31) % (max_p + 1)) : (i * 2) % (max_p + 1);
+                    if (tc.holes && (i % 5 == 3 || i > 1500 + t)) hsp[(size_t)t * topk + i] = -1;
                 }
             }
         }
@@ -2725,9 +2729,14 @@ static bool test_mqa_tiled_tc_parity() {
         cudaMemcpy(dq, hq.data(), hq.size() * 2, cudaMemcpyHostToDevice);
         cudaMemcpy(dk, hk.data(), hk.size() * 2, cudaMemcpyHostToDevice);
         cudaMemcpy(dv, hv.data(), hv.size() * 2, cudaMemcpyHostToDevice);
+        void *ck = dk, *cv = dv;
+        if (tc.ty == NcKvType::Q8_0) {
+            cudaMalloc(&ck, (size_t)kv_len * 272); cudaMalloc(&cv, (size_t)kv_len * 272);
+            nc_kv_cache_append(dk, dv, ck, cv, 0, kv_len, D, nullptr, tc.ty);
+        }
 
-        nc_mqa_attention(dq, dk, dv, dsp, topk, do_ref, dso, dsml, tc.pos_start, tc.T, tc.H, D, nullptr, nullptr, NcKvType::BF16, false);
-        nc_mqa_attention(dq, dk, dv, dsp, topk, do_tc,  dso, dsml, tc.pos_start, tc.T, tc.H, D, nullptr, nullptr, NcKvType::BF16, true);
+        nc_mqa_attention(dq, ck, cv, dsp, topk, do_ref, dso, dsml, tc.pos_start, tc.T, tc.H, D, nullptr, nullptr, tc.ty, false);
+        nc_mqa_attention(dq, ck, cv, dsp, topk, do_tc,  dso, dsml, tc.pos_start, tc.T, tc.H, D, nullptr, nullptr, tc.ty, true);
         cudaDeviceSynchronize();
 
         std::vector<uint16_t> ho_ref(hq.size()), ho_tc(hq.size());
@@ -2746,10 +2755,10 @@ static bool test_mqa_tiled_tc_parity() {
         cudaEventCreate(&e0); cudaEventCreate(&e1); cudaEventCreate(&e2);
         cudaEventRecord(e0);
         for (int it = 0; it < 5; ++it)
-            nc_mqa_attention(dq, dk, dv, dsp, topk, do_ref, dso, dsml, tc.pos_start, tc.T, tc.H, D, nullptr, nullptr, NcKvType::BF16, false);
+            nc_mqa_attention(dq, ck, cv, dsp, topk, do_ref, dso, dsml, tc.pos_start, tc.T, tc.H, D, nullptr, nullptr, tc.ty, false);
         cudaEventRecord(e1);
         for (int it = 0; it < 5; ++it)
-            nc_mqa_attention(dq, dk, dv, dsp, topk, do_tc,  dso, dsml, tc.pos_start, tc.T, tc.H, D, nullptr, nullptr, NcKvType::BF16, true);
+            nc_mqa_attention(dq, ck, cv, dsp, topk, do_tc,  dso, dsml, tc.pos_start, tc.T, tc.H, D, nullptr, nullptr, tc.ty, true);
         cudaEventRecord(e2);
         cudaEventSynchronize(e2);
         float ms_ref = 0.0f, ms_tc = 0.0f;
@@ -2763,6 +2772,7 @@ static bool test_mqa_tiled_tc_parity() {
                     ms_ref * 0.2f, ms_tc * 0.2f, ms_ref / (ms_tc + 1e-6f));
         ok &= pass;
 
+        if (ck != dk) { cudaFree(ck); cudaFree(cv); }
         cudaFree(dq); cudaFree(dk); cudaFree(dv); cudaFree(do_ref); cudaFree(do_tc);
         cudaFree(dso); cudaFree(dsml);
         if (dsp) cudaFree(dsp);
