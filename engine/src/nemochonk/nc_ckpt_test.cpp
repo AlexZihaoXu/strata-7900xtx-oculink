@@ -510,6 +510,155 @@ static void test_rows(const std::string& root) {
     s.close();
 }
 
+// The background writer: save points in order, branches share their prefix, thinning, eviction, buffers.
+static void test_saver(const std::string& root) {
+    const Geometry g = small_geo();
+    const Identity id = ident("all:6", g);
+    StoreOptions so;
+    so.min_free_bytes = 0;
+    so.durable = false;
+    std::string err;
+    Store s;
+    CHECK(s.open(root, id, g, so, err));
+    const int P = (int)g.kv_parts.size();
+    const int64_t N = 1000;
+    // one "slot": KV rows by position; row content depends on the token and position, like a real cache
+    std::vector<int32_t> conv = toks((int)N, 7);
+    auto row_byte = [&](const std::vector<int32_t>& t, int l, int p, int64_t pos, uint64_t i) {
+        return (uint8_t)(t[(size_t)pos] * 31 + l * 7 + p * 3 + (int)i + pos);
+    };
+    std::vector<int32_t> held;   // what the slot holds now
+    auto rows_of = [&](std::vector<int32_t> t) {
+        return RowSource([&g, t, row_byte](int l, int p, int64_t r0, int64_t n, void* dst, std::string& e) {
+            const uint64_t row = g.kv_parts[(size_t)p];
+            if (r0 < 0 || r0 + n > (int64_t)t.size()) { e = "rows past the slot"; return false; }
+            uint8_t* d = static_cast<uint8_t*>(dst);
+            for (int64_t r = r0; r < r0 + n; ++r)
+                for (uint64_t i = 0; i < row; ++i) *d++ = row_byte(t, l, p, r, i);
+            return true;
+        });
+    };
+    const uint64_t sb = g.state_bytes();
+    std::vector<std::vector<uint8_t>> mem(2, std::vector<uint8_t>(sb));
+    SaverOptions o;
+    o.pool_bytes = 1ull << 40;
+    o.keep_turn = 2;
+    o.keep_chunk = 1;
+    o.bucket = 0;
+    auto state_of = [&](const std::vector<int32_t>& t) {   // a state that depends on every token
+        std::vector<uint8_t> st(sb);
+        const Id128 h = prefix_hash(t.data(), t.size());
+        for (uint64_t i = 0; i < sb; ++i) st[i] = (uint8_t)((h.lo >> (8 * (i % 8))) + i);
+        return st;
+    };
+    int readies = 0;
+    {
+        Saver sv(s, g, o, {mem[0].data(), mem[1].data()});
+        auto point = [&](std::vector<int32_t> t, NodeKind k) {
+            const int b = sv.take_buffer();
+            if (b < 0) { sv.skip(); return false; }
+            const auto st = state_of(t);
+            std::memcpy(sv.buffer(b), st.data(), sb);
+            SaveJob j;
+            j.slot = 0; j.kind = k; j.buf = b;
+            j.ready = [&](std::string&) { ++readies; return true; };
+            j.rows = rows_of(t);
+            j.tokens = std::move(t);
+            sv.submit(std::move(j));
+            return true;
+        };
+        auto pre = [&](int64_t n) { return std::vector<int32_t>(conv.begin(), conv.begin() + n); };
+        CHECK(point(pre(100), NodeKind::turn));
+        CHECK(point(pre(250), NodeKind::chunk));
+        sv.wait_slot(0);
+        CHECK(point(pre(400), NodeKind::chunk));
+        sv.wait_slot(0);
+        CHECK(point(pre(450), NodeKind::turn));
+        sv.wait_idle();
+        // a third buffer request while both are taken is skipped, not queued
+        const int b0 = sv.take_buffer(), b1 = sv.take_buffer();
+        CHECK(b0 >= 0 && b1 >= 0 && sv.take_buffer() < 0);
+        sv.skip();
+        CHECK(sv.stats().skipped == 1);
+        // give them back by saving two more points (a branch from 250 and the same point again)
+        std::vector<int32_t> br = pre(250);
+        for (int i = 0; i < 80; ++i) br.push_back(5000 + i);
+        {
+            const auto st = state_of(br);
+            std::memcpy(sv.buffer(b0), st.data(), sb);
+            SaveJob j; j.slot = 1; j.kind = NodeKind::turn; j.buf = b0; j.rows = rows_of(br); j.tokens = br;
+            sv.submit(std::move(j));
+            const auto st2 = state_of(pre(450));
+            std::memcpy(sv.buffer(b1), st2.data(), sb);
+            SaveJob j2; j2.slot = 0; j2.kind = NodeKind::turn; j2.buf = b1; j2.rows = rows_of(pre(450)); j2.tokens = pre(450);
+            sv.submit(std::move(j2));
+        }
+        sv.wait_idle();
+        const SaverStats st = sv.stats();
+        CHECK(st.failed == 0 && st.points == 6 && st.nodes == 5 && readies == 4);
+        // chain 100 -> 250 -> 400 -> 450, branch 250 -> 330
+        CHECK(s.node_count() == 5);
+        Match m = s.find(conv.data(), N, N);
+        CHECK(m.pos == 450 && m.state_pos == 450);
+        m = s.find(br.data(), (int64_t)br.size(), (int64_t)br.size());
+        CHECK(m.pos == 330 && m.state_pos == 330);
+        // thinning on the main chain: keep 450 (own), turn 100 (2 newest turns: 450, 100), chunk 400; drop chunk 250
+        auto has_state_at = [&](const std::vector<int32_t>& t, int64_t pos) {
+            const Match x = s.find(t.data(), pos, pos);
+            return x.pos == pos && x.state_pos == pos;
+        };
+        CHECK(has_state_at(conv, 100) && has_state_at(conv, 400) && !has_state_at(conv, 250));
+        CHECK(st.thinned == 1);
+        // restore 330 on the branch: rows and state come back exactly
+        bool rows_ok = true;
+        RowSink sink = [&](int l, int p, int64_t r0, int64_t n, const void* src, std::string&) {
+            const uint8_t* q = static_cast<const uint8_t*>(src);
+            for (int64_t r = r0; r < r0 + n; ++r)
+                for (uint64_t i = 0; i < g.kv_parts[(size_t)p]; ++i) rows_ok &= *q++ == row_byte(br, l, p, r, i);
+            return true;
+        };
+        CHECK(load_kv_rows(s, g, m.node, 0, sink, err) && rows_ok);
+        std::vector<uint8_t> back(sb);
+        CHECK(load_state(s, m.state_node, [&](uint64_t off, const void* src, size_t n, std::string&) {
+            std::memcpy(back.data() + off, src, n); return true; }, err));
+        CHECK(back == state_of(br));
+        (void)held;
+        (void)P;
+    }
+    // eviction down to a small pool: the leaves go first, the shared prefix stays while a child needs it
+    {
+        o.pool_bytes = s.total_bytes() - 1;
+        Saver sv(s, g, o, {mem[0].data()});
+        std::vector<int32_t> t(conv.begin(), conv.begin() + 450);
+        const int b = sv.take_buffer();
+        const auto st = state_of(t);
+        std::memcpy(sv.buffer(b), st.data(), sb);
+        SaveJob j; j.slot = 0; j.kind = NodeKind::answer; j.buf = b; j.rows = rows_of(t); j.tokens = t;
+        sv.submit(std::move(j));
+        sv.wait_idle();
+        CHECK(sv.stats().evicted_bytes > 0 && s.total_bytes() <= o.pool_bytes);
+        for (const Id128& n : s.nodes()) {
+            NodeInfo ni;
+            CHECK(s.get(n, ni) && (ni.meta.pos0 == 0 || s.get(ni.meta.parent, ni)));   // no orphan
+        }
+    }
+    // a failing row source fails the job and leaves no node; the buffer comes back
+    {
+        o.pool_bytes = 1ull << 40;
+        Saver sv(s, g, o, {mem[0].data()});
+        std::vector<int32_t> t(conv.begin(), conv.begin() + 900);
+        const size_t before = s.node_count();
+        const int b = sv.take_buffer();
+        SaveJob j; j.slot = 3; j.kind = NodeKind::chunk; j.buf = b; j.tokens = t;
+        j.rows = [](int, int, int64_t, int64_t, void*, std::string& e) { e = "gpu copy failed"; return false; };
+        sv.submit(std::move(j));
+        sv.wait_slot(3);
+        CHECK(sv.stats().failed == 1 && sv.stats().last_error.find("gpu copy failed") != std::string::npos);
+        CHECK(s.node_count() == before && sv.take_buffer() == b);
+        CHECK(count_suffix(s.dir(), ".tmp") == 0);
+    }
+}
+
 int main(int argc, char** argv) {
     std::string base = argc > 1 ? argv[1] : (std::getenv("TMPDIR") ? std::getenv("TMPDIR") : "/tmp");
     std::string tmpl = base + "/nc_ckpt_test.XXXXXX";
@@ -520,6 +669,7 @@ int main(int argc, char** argv) {
     test_store(dir + "/store");
     test_real_sizes(dir + "/real");
     test_rows(dir + "/rows");
+    test_saver(dir + "/saver");
     std::error_code ec;
     fs::remove_all(dir, ec);
     std::printf("nc_ckpt_test: %d passed, %d failed\n", g_pass, g_fail);

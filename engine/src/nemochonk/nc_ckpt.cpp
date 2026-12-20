@@ -341,7 +341,7 @@ bool decode_node_meta(const std::vector<uint8_t>& b, NodeMeta& m, std::string& e
     r.created_unix = c.i64();
     const uint64_t n = c.u64();
     if (!c.ok) { err = "node metadata too short"; return false; }
-    if (kind > (uint32_t)NodeKind::answer) { err = "unknown node kind"; return false; }
+    if (kind > (uint32_t)NodeKind::chunk) { err = "unknown node kind"; return false; }
     r.kind = (NodeKind)kind;
     if (r.pos0 < 0 || r.pos1 <= r.pos0 || (uint64_t)(r.pos1 - r.pos0) != n) { err = "node token range does not match its count"; return false; }
     if (n > (b.size() - c.at) / 4 || c.at + n * 4 != b.size()) { err = "node token list does not match the metadata size"; return false; }
@@ -1046,6 +1046,39 @@ uint64_t Store::evict(uint64_t max_bytes) {
     return freed;
 }
 
+int Store::thin_states(const Id128& node, int keep_turn, int keep_chunk, int64_t bucket) {
+    std::lock_guard<std::mutex> l(mu_);
+    std::vector<Id128> with_state;   // deepest first
+    for (Id128 c = node; !c.zero();) {
+        auto it = nodes_.find(c);
+        if (it == nodes_.end()) break;
+        if (it->second.has_state) with_state.push_back(c);
+        c = it->second.meta.parent;
+    }
+    int turns = 0, chunks = 0, dropped = 0;
+    std::set<int64_t> buckets;
+    for (size_t i = 0; i < with_state.size(); ++i) {
+        NodeInfo& ni = nodes_.at(with_state[i]);
+        const int64_t b = bucket > 0 ? ni.meta.pos1 / bucket : 0;
+        bool keep = i == 0 || ni.pinned;
+        if (ni.meta.kind == NodeKind::chunk) keep |= chunks++ < keep_chunk;
+        else keep |= turns++ < keep_turn;
+        if (!keep && bucket > 0 && !buckets.count(b)) keep = true;   // the deepest one of its bucket
+        if (bucket > 0) buckets.insert(b);
+        if (keep) continue;
+        if (::unlink(path_of(with_state[i], ".st").c_str()) != 0 && errno != ENOENT) continue;
+        ni.has_state = false;
+        ni.state_bytes = 0;
+        ++dropped;
+    }
+    return dropped;
+}
+
+size_t Store::node_count() const {
+    std::lock_guard<std::mutex> l(mu_);
+    return nodes_.size();
+}
+
 std::vector<std::string> Store::invalid_files() const {
     std::lock_guard<std::mutex> l(mu_);
     return invalid_;
@@ -1124,6 +1157,146 @@ bool load_state(const Store& s, const Id128& node,
         const size_t n = (size_t)std::min<uint64_t>(kBlockBytes, total - off);
         if (!r.read_payload(off, buf.data(), n, err) || !sink(off, buf.data(), n, err)) return false;
     }
+    return true;
+}
+
+// ---- Saver
+
+Saver::Saver(Store& store, const Geometry& g, const SaverOptions& o, std::vector<uint8_t*> buffers)
+    : store_(store), geo_(g), opt_(o), bufs_(std::move(buffers)), buf_free_(bufs_.size(), true) {
+    th_ = std::thread([this] { run(); });
+}
+
+Saver::~Saver() {
+    {
+        std::lock_guard<std::mutex> l(m_);
+        stop_ = true;
+    }
+    cv_.notify_all();
+    if (th_.joinable()) th_.join();
+}
+
+int Saver::take_buffer() {
+    std::lock_guard<std::mutex> l(m_);
+    for (size_t i = 0; i < buf_free_.size(); ++i)
+        if (buf_free_[i]) { buf_free_[i] = false; return (int)i; }
+    return -1;
+}
+
+void Saver::skip() {
+    std::lock_guard<std::mutex> l(m_);
+    ++st_.skipped;
+}
+
+void Saver::submit(SaveJob j) {
+    {
+        std::lock_guard<std::mutex> l(m_);
+        ++pending_[j.slot];
+        ++st_.points;
+        q_.push_back(std::move(j));
+    }
+    cv_.notify_all();
+}
+
+void Saver::wait_slot(int slot) {
+    std::unique_lock<std::mutex> l(m_);
+    cv_.wait(l, [&] { auto it = pending_.find(slot); return it == pending_.end() || it->second == 0; });
+}
+
+void Saver::wait_idle() {
+    std::unique_lock<std::mutex> l(m_);
+    cv_.wait(l, [&] { for (const auto& [s, n] : pending_) if (n) return false; return true; });
+}
+
+SaverStats Saver::stats() const {
+    std::lock_guard<std::mutex> l(m_);
+    return st_;
+}
+
+void Saver::count_restore(int64_t tokens) {
+    std::lock_guard<std::mutex> l(m_);
+    ++st_.restores;
+    st_.restored_tokens += (uint64_t)tokens;
+}
+
+void Saver::run() {
+    for (;;) {
+        SaveJob j;
+        {
+            std::unique_lock<std::mutex> l(m_);
+            cv_.wait(l, [&] { return stop_ || !q_.empty(); });
+            if (q_.empty()) return;   // stop_ and nothing left
+            j = std::move(q_.front());
+            q_.pop_front();
+        }
+        std::string err;
+        const auto t0 = std::chrono::steady_clock::now();
+        bool ok;
+        {
+            std::lock_guard<std::mutex> io(io_);
+            ok = save(j, err);
+        }
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        {
+            std::lock_guard<std::mutex> l(m_);
+            if (j.buf >= 0) buf_free_[(size_t)j.buf] = true;
+            --pending_[j.slot];
+            st_.write_ms += ms;
+            if (!ok) { ++st_.failed; st_.last_error = err; }
+        }
+        if (!ok) std::fprintf(stderr, "[ckpt] save at %zu failed: %s\n", j.tokens.size(), err.c_str());
+        cv_.notify_all();
+    }
+}
+
+bool Saver::save(SaveJob& j, std::string& err) {
+    const int64_t pos = (int64_t)j.tokens.size();
+    if (pos <= 0 || j.buf < 0) { err = "empty save point"; return false; }
+    if (j.ready && !j.ready(err)) return false;
+    const uint8_t* src = bufs_[(size_t)j.buf];
+    const uint64_t sb = geo_.state_bytes();
+    PayloadFn state = [src, sb](uint64_t off, void* dst, size_t n, std::string& e) {
+        if (off + n > sb) { e = "state offset out of range"; return false; }
+        std::memcpy(dst, src + off, n);
+        return true;
+    };
+    Error e = Error::none;
+    bool ok = false;
+    bool wrote_node = false, wrote_state = false;
+    int64_t rows = 0;
+    Id128 out;
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        const Match m = store_.find(j.tokens.data(), pos, pos);
+        if (m.pos == pos) {
+            out = m.node;
+            if (m.state_pos == pos) { ok = true; break; }
+            ok = store_.add_state(m.node, state, err, &e);
+            wrote_state = ok;
+        } else {
+            ok = store_.add_node(m.node, m.pos, j.tokens.data(), pos, j.kind,
+                                 kv_payload_from_rows(geo_, m.pos, pos, j.rows), &state, out, err, &e);
+            wrote_node = wrote_state = ok;
+            rows = pos - m.pos;
+        }
+        if (ok || e != Error::storage || attempt) break;
+        // disk full or below the free-space floor: make room (a quarter of the pool) and try once more
+        const uint64_t total = store_.total_bytes();
+        const uint64_t freed = store_.evict(total - total / 4);
+        std::lock_guard<std::mutex> l(m_);
+        st_.evicted_bytes += freed;
+        if (!freed) break;
+    }
+    if (!ok) return false;
+    store_.touch(out);
+    const int thinned = store_.thin_states(out, opt_.keep_turn, opt_.keep_chunk, opt_.bucket);
+    const uint64_t freed = store_.evict(opt_.pool_bytes);
+    std::lock_guard<std::mutex> l(m_);
+    st_.nodes += wrote_node;
+    st_.states += wrote_state;
+    if (wrote_node) st_.bytes += geo_.kv_payload_bytes(rows);
+    if (wrote_state) st_.bytes += sb;
+    st_.thinned += (uint64_t)thinned;
+    st_.evicted_bytes += freed;
     return true;
 }
 

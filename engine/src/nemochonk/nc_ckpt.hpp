@@ -13,7 +13,9 @@
 // The hashes (core SessionHasher) find accidental damage; they do not authenticate. Load only files this engine wrote.
 #pragma once
 
+#include <condition_variable>
 #include <cstddef>
+#include <deque>
 #include <cstdint>
 #include <functional>
 #include <map>
@@ -21,6 +23,7 @@
 #include <mutex>
 #include <set>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace strata::nemochonk::ckpt {
@@ -103,7 +106,9 @@ struct Identity {
 Identity make_identity(const IdentityFields& f);
 
 // Kind of checkpoint (why it was made).
-enum class NodeKind : uint32_t { turn = 0, prompt = 1, manual = 2, answer = 3 };
+// turn: a message starts here; prompt: end of a prompt; answer: end of a written answer; chunk: every --ckpt-chunk
+// tokens inside a long prompt or answer.
+enum class NodeKind : uint32_t { turn = 0, prompt = 1, manual = 2, answer = 3, chunk = 4 };
 
 struct NodeMeta {
     Id128 id, parent;                 // parent zero <=> root (pos0 == 0)
@@ -242,7 +247,12 @@ public:
     bool drop_state(const Id128& node, std::string& err);
     // Removes least recently used unpinned leaves until the store is at most `max_bytes`. Returns bytes freed.
     uint64_t evict(uint64_t max_bytes);
+    // Thins out the recurrent states along `node`'s chain (KV files stay): keeps the node's own state, the newest
+    // `keep_turn` states of message/prompt/answer points, the newest `keep_chunk` chunk states, and the deepest state
+    // in each `bucket` tokens. Returns states dropped.
+    int thin_states(const Id128& node, int keep_turn, int keep_chunk, int64_t bucket);
     uint64_t total_bytes() const;
+    size_t node_count() const;
     std::vector<std::string> invalid_files() const;
 
 private:
@@ -283,5 +293,71 @@ bool load_kv_rows(const Store& s, const Geometry& g, const Id128& node, int64_t 
 bool load_state(const Store& s, const Id128& node,
                 const std::function<bool(uint64_t off, const void* src, size_t n, std::string& err)>& sink,
                 std::string& err);
+
+// ---- automatic saving: a background writer thread
+
+struct SaverOptions {
+    uint64_t pool_bytes = 64ull << 30;  // evict down to this after each save
+    int keep_turn = 32, keep_chunk = 4;  // thin_states
+    int64_t bucket = 16384;
+};
+
+// One save point. The engine fills it on its own thread; the writer thread saves it.
+struct SaveJob {
+    int slot = 0;
+    NodeKind kind = NodeKind::chunk;
+    std::vector<int32_t> tokens;        // the conversation [0, pos): pos = tokens.size()
+    int buf = -1;                       // state buffer (Saver::take_buffer), holds Geometry::state_bytes()
+    std::function<bool(std::string& err)> ready;   // waits until `buf` holds the state and the KV rows are final
+    RowSource rows;                     // KV rows [0, pos) of the slot (any range the writer asks for)
+};
+
+struct SaverStats {
+    uint64_t points = 0, skipped = 0, failed = 0;   // save points taken, dropped (no free buffer), failed
+    uint64_t nodes = 0, states = 0, bytes = 0;     // files written by the saver
+    uint64_t thinned = 0, evicted_bytes = 0;
+    uint64_t restores = 0, restored_tokens = 0;    // filled in by the engine
+    double write_ms = 0;
+    std::string last_error;
+};
+
+// Saves jobs in order on one thread: the deepest saved prefix of the job's tokens becomes the parent, the rest of the
+// rows become a new node with the state; then thins the chain and evicts down to the pool size.
+class Saver {
+public:
+    Saver(Store& store, const Geometry& g, const SaverOptions& o, std::vector<uint8_t*> buffers);
+    ~Saver();                            // finishes the queued jobs, then stops
+    Saver(const Saver&) = delete;
+    Saver& operator=(const Saver&) = delete;
+
+    int take_buffer();                   // a free state buffer, -1 when all are in use (the point is skipped)
+    uint8_t* buffer(int i) const { return bufs_[(size_t)i]; }
+    void submit(SaveJob j);
+    void skip();                         // counts a skipped point
+    void wait_slot(int slot);            // until no job of `slot` is queued or running (its rows may change after)
+    void wait_idle();
+    // Holds the writer between jobs (no save, thinning or eviction runs while the lock is held): for restores.
+    std::unique_lock<std::mutex> hold() { return std::unique_lock<std::mutex>(io_); }
+    SaverStats stats() const;
+    void count_restore(int64_t tokens);
+
+private:
+    void run();
+    bool save(SaveJob& j, std::string& err);
+
+    Store& store_;
+    Geometry geo_;
+    SaverOptions opt_;
+    std::vector<uint8_t*> bufs_;
+    std::vector<bool> buf_free_;
+    mutable std::mutex m_;
+    std::condition_variable cv_;
+    std::mutex io_;
+    std::deque<SaveJob> q_;
+    std::map<int, int> pending_;         // slot -> queued + running jobs
+    bool stop_ = false;
+    SaverStats st_;
+    std::thread th_;
+};
 
 }  // namespace strata::nemochonk::ckpt
