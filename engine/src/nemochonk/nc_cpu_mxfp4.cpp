@@ -608,6 +608,9 @@ int nc_auto_cpu_threads() {
 CpuMxfp4Pool::CpuMxfp4Pool(int num_threads) {
     use_avx2_ = nc_cpu_has_avx2();
     if (const char* v = std::getenv("STRATA_CPU_I16")) i16_enabled_ = std::atoi(v) != 0;
+    if (const char* v = std::getenv("STRATA_CPU_MERGE")) merge_enabled_ = std::atoi(v) != 0;
+    merge_stats_ = std::getenv("STRATA_CPU_STATS") != nullptr;
+    tok_locks_.reset(new std::atomic<uint8_t>[4096]());
     if (num_threads <= 0) {
         num_threads_ = nc_auto_cpu_threads();
     } else {
@@ -635,6 +638,8 @@ CpuMxfp4Pool::~CpuMxfp4Pool() {
     async_cv_.notify_all();
     if (async_thread_.joinable()) async_thread_.join();
     for (auto& w : workers_) if (w.joinable()) w.join();
+    if (merge_stats_ && stat_[0].load()) std::fprintf(stderr, "[cpu] middle layer: %.1f%% of values are zero, %.1f%% of blocks of 32 are all zero\n",
+                                                      100.0 * stat_[1].load() / stat_[0].load(), 100.0 * stat_[3].load() / stat_[2].load());
 }
 
 void CpuMxfp4Pool::async_loop() {
@@ -769,8 +774,56 @@ void CpuMxfp4Pool::reduce_token(int tk, int c0, int c1) {
     }
 }
 
+void CpuMxfp4Pool::run_unit(const Unit& u) {
+#if defined(NC_HAVE_AVX2_TU)
+    const size_t H = static_cast<size_t>(cur_latent_dim_), I = static_cast<size_t>(cur_inter_dim_);
+    thread_local NcAlignedVec<float> inter, out;
+    thread_local NcAlignedVec<int16_t> inter_q;
+    if (inter.size() < 32 * I) { inter.resize(32 * I); inter_q.resize(32 * I); }
+    if (out.size() < 32 * H) out.resize(32 * H);
+    const int16_t* xp[33]; float xs[32], wt[32]; int tok[32];
+    int n = 0;
+    for (int g = u.g0; g < u.g0 + u.ng; ++g) for (int m = 0; m < cur_groups_[g].count; ++m, ++n) {
+        tok[n] = cur_groups_[g].token_idx[m];
+        wt[n] = cur_groups_[g].weight[m];
+        xp[n] = lat_i16_.data() + static_cast<size_t>(tok[n]) * H;
+        xs[n] = lat_scale_[static_cast<size_t>(tok[n])];
+    }
+    const auto& g = cur_groups_[u.g0];
+    uint64_t st[4] = {};
+    nc_mxfp4_expert_avx2_impl(g.w1_packed, g.w1_scale, g.w2_packed, g.w2_scale, xp, xs, n, cur_latent_dim_, cur_inter_dim_, cur_clamp_,
+                              inter.data(), inter_q.data(), out.data(), merge_stats_ ? st : nullptr);
+    if (merge_stats_) for (int i = 0; i < 4; ++i) stat_[i].fetch_add(st[i], std::memory_order_relaxed);
+    for (int m = 0; m < n; ++m) {
+        auto& lock = tok_locks_[static_cast<size_t>(tok[m] & 4095)];
+        while (lock.exchange(1, std::memory_order_acquire)) cpu_relax();
+        float* dst = cur_out_ + static_cast<size_t>(tok[m]) * H;
+        const float* src = out.data() + static_cast<size_t>(m) * H;
+        for (size_t i = 0; i < H; ++i) dst[i] += wt[m] * src[i];
+        lock.store(0, std::memory_order_release);
+    }
+#else
+    (void)u;
+#endif
+}
+
 void CpuMxfp4Pool::run_single_range(int tid) {
     const int p = phase_.load(std::memory_order_relaxed);
+#if defined(NC_HAVE_AVX2_TU)
+    if (p == 4) {
+        const int n = static_cast<int>(lat_list_.size());
+        for (int b; (b = next_work_.fetch_add(32, std::memory_order_relaxed)) < n;)
+            for (int i = b; i < std::min(b + 32, n); ++i) {
+                const size_t t = static_cast<size_t>(lat_list_[static_cast<size_t>(i)]), L = static_cast<size_t>(cur_latent_dim_);
+                nc_mxfp4_quant_i16_avx2_impl(cur_latent_all_ + t * L, lat_i16_.data() + t * L, &lat_scale_[t], cur_latent_dim_);
+            }
+        return;
+    }
+    if (p == 5) {
+        for (int i; (i = next_work_.fetch_add(1, std::memory_order_relaxed)) < static_cast<int>(units_.size());) run_unit(units_[static_cast<size_t>(i)]);
+        return;
+    }
+#endif
     const int n_groups = cur_n_groups_;
     const int H = cur_latent_dim_;
     const int I = cur_inter_dim_;
@@ -1077,6 +1130,52 @@ void CpuMxfp4Pool::run_groups(const CpuExpertGroup* groups, int n_groups,
     }
     cur_total_group_toks_ = total_toks;
 
+    auto run_phase = [&](int ph) {
+        phase_.store(ph, std::memory_order_relaxed);
+        next_work_.store(0, std::memory_order_relaxed);
+        done_count_.store(0, std::memory_order_release);
+        if (num_threads_ > 1) {
+            epoch_.fetch_add(1, std::memory_order_seq_cst);
+            if (sleeping_workers_.load(std::memory_order_seq_cst) > 0) {
+                std::lock_guard<std::mutex> lk(worker_mu_);
+                worker_cv_.notify_all();
+            }
+        }
+        run_single_range(0);
+        while (done_count_.load(std::memory_order_acquire) < num_threads_ - 1) {
+            cpu_relax();
+        }
+    };
+
+#if defined(NC_HAVE_AVX2_TU)
+    if (merge_enabled_ && use_avx2_ && i16_enabled_ && num_threads_ > 1 && !has_kq_groups_ && !has_sk_groups_ &&
+        (latent_dim & 255) == 0 && latent_dim <= 1024 && (inter_dim & 255) == 0) {
+        units_.clear();
+        for (int g = 0; g < n_groups; ++g) {
+            if (!units_.empty()) {
+                Unit& u = units_.back();
+                if (groups[u.g0].w1_packed == groups[g].w1_packed && u.cnt + groups[g].count <= 32) { ++u.ng; u.cnt += groups[g].count; continue; }
+            }
+            units_.push_back({g, 1, groups[g].count});
+        }
+        if (static_cast<int>(units_.size()) >= 4 * num_threads_) {  // enough whole experts to keep every thread busy
+            std::stable_sort(units_.begin(), units_.end(), [](const Unit& a, const Unit& b) { return a.cnt > b.cnt; });
+            const size_t need_lat = static_cast<size_t>(n_tokens) * static_cast<size_t>(latent_dim);
+            if (lat_i16_.size() < need_lat) lat_i16_.resize(need_lat);
+            lat_scale_.assign(static_cast<size_t>(n_tokens), -1.0f);
+            lat_list_.clear();
+            for (int g = 0; g < n_groups; ++g) for (int m = 0; m < groups[g].count; ++m) {
+                float& seen = lat_scale_[static_cast<size_t>(groups[g].token_idx[m])];
+                if (seen < 0.0f) { seen = 0.0f; lat_list_.push_back(groups[g].token_idx[m]); }
+            }
+            run_phase(4);
+            run_phase(5);
+            last_run_us_ = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t_start).count();
+            return;
+        }
+    }
+#endif
+
     if (has_sk_groups_) {
         const size_t q8_per_H = static_cast<size_t>(latent_dim >> 6);
         sk_x_q8_.resize(static_cast<size_t>(n_tokens) * q8_per_H);
@@ -1119,23 +1218,6 @@ void CpuMxfp4Pool::run_groups(const CpuExpertGroup* groups, int n_groups,
         }
     }
 #endif
-
-    auto run_phase = [&](int ph) {
-        phase_.store(ph, std::memory_order_relaxed);
-        next_work_.store(0, std::memory_order_relaxed);
-        done_count_.store(0, std::memory_order_release);
-        if (num_threads_ > 1) {
-            epoch_.fetch_add(1, std::memory_order_seq_cst);
-            if (sleeping_workers_.load(std::memory_order_seq_cst) > 0) {
-                std::lock_guard<std::mutex> lk(worker_mu_);
-                worker_cv_.notify_all();
-            }
-        }
-        run_single_range(0);
-        while (done_count_.load(std::memory_order_acquire) < num_threads_ - 1) {
-            cpu_relax();
-        }
-    };
 
     run_phase(0);
 #if defined(NC_HAVE_AVX2_TU)

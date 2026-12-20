@@ -861,12 +861,14 @@ struct ColdPump {
 
 struct NcEngine::Impl {
     ColdPump pump;
-    // CPU cost model: each group of up to 8 tokens reads the expert once. cpu_scale follows the measured times.
-    double cpu_exp_us = nc_env_int("STRATA_CPU_EXPERT_NS", 65000) * 1e-3;
-    double cpu_tok_us = nc_env_int("STRATA_CPU_TOKEN_NS", 16000) * 1e-3;
+    // CPU cost model: each group of up to cpu_grp tokens reads the expert once. cpu_scale follows the measured times.
+    const bool cpu_merge = nc_env_int("STRATA_CPU_MERGE", 1) != 0;  // whole experts per thread, up to 32 tokens each
+    const uint32_t cpu_grp = cpu_merge ? 32 : 8;
+    double cpu_exp_us = nc_env_int("STRATA_CPU_EXPERT_NS", cpu_merge ? 40000 : 65000) * 1e-3;
+    double cpu_tok_us = nc_env_int("STRATA_CPU_TOKEN_NS", cpu_merge ? 14300 : 16000) * 1e-3;
     double cpu_scale = 1.3;
     double cpu_pred_us = 0.0;  // unscaled estimate for the work just handed to the CPU
-    double cpu_cost(uint32_t c) const { return c ? cpu_exp_us * ((c + 7) / 8) + cpu_tok_us * c : 0.0; }
+    double cpu_cost(uint32_t c) const { return c ? cpu_exp_us * ((c + cpu_grp - 1) / cpu_grp) + cpu_tok_us * c : 0.0; }
     void learn_cpu_cost(double measured_us) {
         if (cpu_pred_us > 2000.0 && measured_us > 0.0) cpu_scale = std::clamp(0.8 * cpu_scale + 0.2 * measured_us / cpu_pred_us, 0.3, 6.0);
         cpu_pred_us = 0.0;

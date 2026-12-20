@@ -2828,6 +2828,96 @@ static bool test_gdp_wy_large(int mode, int T, bool outer, int heads = 24) {
     return pass;
 }
 
+// CPU experts: whole experts per thread against the tiled version, with a double precision reference, then timings on weights larger than the caches.
+static bool test_cpu_merge() {
+    const int L = 768, I = 4096, EX = 128;
+    const size_t w1 = (size_t)I * L / 2, s1 = (size_t)I * L / 32, total = 2 * (w1 + s1);
+    std::mt19937_64 rng(77);
+    std::vector<uint8_t> W(total * EX);
+    for (size_t i = 0; i + 8 <= W.size(); i += 8) { const uint64_t r = rng(); std::memcpy(&W[i], &r, 8); }
+    auto ptr = [&](int e, int part) { const size_t off[4] = {0, w1, w1 + s1, 2 * w1 + s1}; return W.data() + e * total + off[part]; };
+    for (int e = 0; e < EX; ++e) for (int part = 1; part < 4; part += 2) for (size_t i = 0; i < s1; ++i) {
+        const uint32_t r = (uint32_t)rng();
+        ptr(e, part)[i] = (r & 127) == 0 ? (uint8_t)(r >> 8) % 114 : (uint8_t)(117 + (r >> 8) % 7);
+    }
+    const int T = 8192;
+    std::normal_distribution<float> nd(0.f, 1.f);
+    std::vector<float> lat((size_t)T * L);
+    for (auto& v : lat) v = nd(rng);
+    auto groups = [&](int ex, int per, int nt) {
+        std::vector<CpuExpertGroup> g;
+        for (int e = 0; e < ex; ++e) for (int i = 0; i < per; i += 8) {
+            CpuExpertGroup c;
+            c.w1_packed = ptr(e, 0); c.w1_scale = ptr(e, 1); c.w2_packed = ptr(e, 2); c.w2_scale = ptr(e, 3);
+            c.count = std::min(8, per - i);
+            for (int m = 0; m < c.count; ++m) { c.token_idx[m] = (e * 61 + (i + m) * 127) % nt; c.weight[m] = 0.05f + 0.01f * (float)((e + m) % 10); }
+            g.push_back(c);
+        }
+        return g;
+    };
+    const char* te = std::getenv("NC_CPU_THREADS");
+    const int nth = te ? std::atoi(te) : 8;
+    setenv("STRATA_CPU_MERGE", "0", 1); CpuMxfp4Pool tiled(nth);
+    setenv("STRATA_CPU_MERGE", "1", 1); CpuMxfp4Pool whole(nth);
+    unsetenv("STRATA_CPU_MERGE");
+    bool ok = true;
+    {
+        const int ex = std::max(40, 4 * nth), per = 3, nt = 64;
+        const auto g = groups(ex, per, nt);
+        std::vector<double> ref((size_t)nt * L, 0.0);
+        static const double lut[16] = {0, .5, 1, 1.5, 2, 3, 4, 6, 0, -.5, -1, -1.5, -2, -3, -4, -6};
+        auto dec = [&](const uint8_t* p, const uint8_t* s, size_t i) { const uint8_t e = s[i / 32]; return e ? lut[(p[i / 2] >> ((i & 1) * 4)) & 15] * std::ldexp(1.0, (int)e - 127) : 0.0; };
+        auto rnd = [](float x) { uint32_t u; std::memcpy(&u, &x, 4); u += 0x7FFFu + ((u >> 16) & 1u); u &= 0xFFFF0000u; std::memcpy(&x, &u, 4); return x; };
+        std::vector<double> mid(I);
+        for (const auto& c : g) for (int m = 0; m < c.count; ++m) {
+            for (int r = 0; r < I; ++r) {
+                double a = 0;
+                for (int k = 0; k < L; ++k) a += dec(c.w1_packed + (size_t)r * L / 2, c.w1_scale + (size_t)r * L / 32, k) * lat[(size_t)c.token_idx[m] * L + k];
+                const float q = a > 0 ? rnd((float)(16.0 * std::tanh(a / 16.0))) : 0.f;
+                mid[r] = rnd(q * q);
+            }
+            for (int r = 0; r < L; ++r) {
+                double a = 0;
+                for (int k = 0; k < I; ++k) if (mid[k] != 0) a += dec(c.w2_packed + (size_t)r * I / 2, c.w2_scale + (size_t)r * I / 32, k) * mid[k];
+                ref[(size_t)c.token_idx[m] * L + r] += a * c.weight[m];
+            }
+        }
+        double err[2], norm = 0;
+        for (double v : ref) norm += v * v;
+        for (int w = 0; w < 2; ++w) {
+            std::vector<float> o((size_t)nt * L, 0.f);
+            (w ? whole : tiled).run_groups(g.data(), (int)g.size(), lat.data(), o.data(), nt, L, I, 16.f);
+            double e = 0;
+            for (size_t i = 0; i < o.size(); ++i) e += (o[i] - ref[i]) * (o[i] - ref[i]);
+            err[w] = std::sqrt(e / norm);
+        }
+        ok = norm > 0 && err[1] < 1e-3 && err[1] <= 1.2 * err[0] + 1e-6;
+        std::printf("[%s] CPU experts against double precision: relative error %.3g tiled, %.3g whole experts\n", ok ? "PASS/CHECK" : "FAIL", err[0], err[1]);
+    }
+    for (int per : {1, 2, 4, 8, 16, 32, 48, 96}) {
+        const auto g = groups(EX, per, T);
+        double ms[2], d2 = 0, n2 = 0;
+        std::vector<float> o[2];
+        for (int w = 0; w < 2; ++w) {
+            std::vector<double> v;
+            for (int it = 0; it < 5; ++it) {
+                o[w].assign((size_t)T * L, 0.f);
+                (w ? whole : tiled).run_groups(g.data(), (int)g.size(), lat.data(), o[w].data(), T, L, I, 16.f);
+                v.push_back((w ? whole : tiled).last_run_us() * 1e-3);
+            }
+            std::sort(v.begin(), v.end());
+            ms[w] = v[2];
+        }
+        for (size_t i = 0; i < o[0].size(); ++i) { const double d = (double)o[0][i] - o[1][i]; d2 += d * d; n2 += (double)o[0][i] * o[0][i]; }
+        const double rel = std::sqrt(d2 / n2);
+        const bool same = rel < 1e-3;
+        ok &= same;
+        std::printf("[%s]   %3d tokens for each of %d experts, %d threads: tiled %7.2f ms, whole %7.2f ms (%.2fx), %.1f us per expert, relative difference %.2g\n",
+                    same ? "PASS/CHECK" : "FAIL", per, EX, nth, ms[0], ms[1], ms[0] / ms[1], 1e3 * ms[1] / EX, rel);
+    }
+    return ok;
+}
+
 #if defined(STRATA_USE_HIP)
 namespace strata::nemochonk { extern int nc_hip_expert_decode; void nc_hip_expert_decode_table(uint32_t*, uint32_t*); }
 // The model's expert shape (768 -> 4096 -> 768), many experts per launch: both weight decoders must agree, and how long each takes.
@@ -3138,6 +3228,7 @@ static bool test_decode_serve_path() {
 }
 
 int main() {
+    if (const char* only = std::getenv("NC_TEST_ONLY"); only && !std::strcmp(only, "cpu")) return test_cpu_merge() ? 0 : 1;
     if (const char* only = std::getenv("NC_TEST_ONLY"); only && !std::strcmp(only, "wy")) return (test_gdp_wy_large(0, 8192, true) & test_gdp_wy_large(1, 8192, true) & test_gdp_wy_large(1, 8192, false) & test_gdp_wy_large(1, 4097, true) & test_gdp_wy_large(1, 555, false)) ? 0 : 1;
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     bool ok = true;
@@ -3148,6 +3239,7 @@ int main() {
     ok &= test_gdp_recurrence_parity();
     ok &= test_gdp_warp_fast_paths();
     ok &= test_gdp_wy_prefill_parity();
+    ok &= test_cpu_merge();
     ok &= test_gdp_wy_large(0, 8192, true) & test_gdp_wy_large(1, 8192, true) & test_gdp_wy_large(1, 8192, false) & test_gdp_wy_large(1, 4097, true) & test_gdp_wy_large(1, 555, false);
 #if defined(STRATA_USE_HIP)
     ok &= test_expert_decode_bench();

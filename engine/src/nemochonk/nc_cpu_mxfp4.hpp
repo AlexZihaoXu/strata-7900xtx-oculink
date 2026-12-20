@@ -7,7 +7,9 @@
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
+#include <memory>
 #include <mutex>
+#include <new>
 #include <thread>
 #include <vector>
 
@@ -70,6 +72,19 @@ void nc_f32_to_bf16_cpu(const float* src, uint16_t* dst, size_t n) noexcept;
 float nc_kquant_dot_q8_1_cpu(NcQuantType qt, const uint8_t* row, const NcCpuActQ8_1* act, int K) noexcept;
 void nc_kquant_row_multi_tok_cpu(NcQuantType qt, const uint8_t* row,
                                  const NcCpuActQ8_1* const* act_ptrs, int cnt, int K, float* out_m) noexcept;
+
+// Cache-line aligned vector storage, so 32-byte loads never straddle two lines.
+template <class T>
+struct NcAlign64 {
+    using value_type = T;
+    NcAlign64() = default;
+    template <class U> NcAlign64(const NcAlign64<U>&) noexcept {}
+    T* allocate(size_t n) { return static_cast<T*>(::operator new(n * sizeof(T), std::align_val_t(64))); }
+    void deallocate(T* p, size_t) noexcept { ::operator delete(p, std::align_val_t(64)); }
+    template <class U> bool operator==(const NcAlign64<U>&) const noexcept { return true; }
+    template <class U> bool operator!=(const NcAlign64<U>&) const noexcept { return false; }
+};
+template <class T> using NcAlignedVec = std::vector<T, NcAlign64<T>>;
 
 class CpuMxfp4Pool {
 public:
@@ -136,9 +151,17 @@ private:
     std::vector<uint8_t> tls_touched_;   // [thread][token]: rows of tls_out_ in use, the rest are never cleared or summed
     bool use_i16_ = false;               // 16-bit MXFP4 path for the current run (STRATA_CPU_I16=0 turns it off)
     bool i16_enabled_ = true;
-    std::vector<int16_t> lat_i16_, inter_i16_;
+    NcAlignedVec<int16_t> lat_i16_, inter_i16_;
     std::vector<float> lat_scale_, inter_scale_;
     double last_run_us_ = 0.0;
+    // Whole experts per thread, up to 32 tokens each, for large batches (STRATA_CPU_MERGE=0 turns it off)
+    struct Unit { int g0, ng, cnt; };
+    bool merge_enabled_ = true, merge_stats_ = false;
+    std::vector<Unit> units_;
+    std::vector<int> lat_list_;
+    std::unique_ptr<std::atomic<uint8_t>[]> tok_locks_;
+    std::atomic<uint64_t> stat_[4] = {};
+    void run_unit(const Unit& u);
     std::atomic<int> phase_{0};
     std::atomic<int> next_work_{0};
 
@@ -176,6 +199,9 @@ void nc_mxfp4_row_multi_tok_avx2_impl(const uint8_t* packed_row, const uint8_t* 
 void nc_mxfp4_quant_i16_avx2_impl(const float* x, int16_t* out, float* scale, int K) noexcept;
 void nc_mxfp4_rows_i16_avx2_impl(const uint8_t* packed, size_t pstride, const uint8_t* scale, size_t sstride, int rows,
                                  const int16_t* const* x, const float* x_scale, int cnt, int K, float* out) noexcept;
+void nc_mxfp4_expert_avx2_impl(const uint8_t* w1p, const uint8_t* w1s, const uint8_t* w2p, const uint8_t* w2s,
+                               const int16_t* const* x, const float* x_scale, int M, int H, int I, float clamp,
+                               float* inter, int16_t* inter_q, float* out, uint64_t* stats) noexcept;
 void nc_quant_f32_to_q8_1_avx2_impl(const float* x, NcCpuActQ8_1* out, int K) noexcept;
 void nc_q4k_row_multi_tok_avx2_impl(const uint8_t* row, const NcCpuActQ8_1* const* act_ptrs,
                                     int cnt, int K, float* out_m) noexcept;
