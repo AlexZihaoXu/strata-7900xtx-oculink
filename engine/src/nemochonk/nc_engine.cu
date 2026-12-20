@@ -471,6 +471,7 @@ struct GpuCtx {
     size_t max_deq_elems = 0;
     size_t max_linear_elems = 0;
     size_t max_linear_io = 0;
+    size_t max_float_io = 0;  // largest N + K of the F32 / F16 weights: only these convert inputs and outputs in the scratch area
 
     // Pinned host staging ring for truly non-blocking PCIe H2D LRU promotions on copy_stream
     uint8_t*    h_promo_ring[PROMO_RING] = {};
@@ -622,9 +623,12 @@ struct GpuCtx {
     std::vector<int> elastic_moe_max_slots;
     std::vector<DsaCache*> elastic_dsas;
     int kv_mapped_tokens = 0;
+    std::unordered_map<int, std::pair<size_t, int>> alloc_by_line;  // bytes and count per source line, shown with STRATA_VRAM_LOG=1
 
     template <typename T>
-    T* dev_alloc(size_t count, std::string& err) {
+    T* dev_alloc(size_t count, std::string& err, int line = __builtin_LINE()) {
+        alloc_by_line[line].first += count * sizeof(T);
+        ++alloc_by_line[line].second;
         void* p = nullptr;
         cudaError_t e = cudaMalloc(&p, count * sizeof(T));
         if (e != cudaSuccess) {
@@ -2012,6 +2016,7 @@ struct NcEngine::Impl {
         if (track_prefill_deq) {
             g.max_linear_elems = std::max(g.max_linear_elems, (size_t)N * (size_t)K);
             g.max_linear_io    = std::max(g.max_linear_io, (size_t)(N + K));
+            if (qt == NcQuantType::F32 || qt == NcQuantType::F16) g.max_float_io = std::max(g.max_float_io, (size_t)(N + K));
         }
 
         if (qt == NcQuantType::BF16) {
@@ -2092,6 +2097,7 @@ struct NcEngine::Impl {
         out.K = K;
         g.max_linear_elems = std::max(g.max_linear_elems, (size_t)total_N * (size_t)K);
         g.max_linear_io    = std::max(g.max_linear_io, (size_t)(total_N + K));
+        if (qt == NcQuantType::F32 || qt == NcQuantType::F16) g.max_float_io = std::max(g.max_float_io, (size_t)(total_N + K));
 
         if (qt == NcQuantType::BF16) {
             out.bf16 = g.dev_alloc<__nv_bfloat16>((size_t)total_N * (size_t)K, err);
@@ -4607,7 +4613,10 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         } else if (!g.has_bf16_tc) {
             need = std::max(std::max(g.max_linear_elems, max_q) + (size_t)Tmax * g.max_linear_io, f32_io_need);
         } else if (max_q > 0) {
-            need = std::max(max_q, f32_io_need);
+            // Sized by the weights that use it, not by the largest weight of any type; also enough for a whole chunk's recurrence blocks.
+            need = !cfg_.is_gguf || nc_env_int("STRATA_BIG_SCRATCH", 0) ? std::max(max_q, f32_io_need)
+                 : std::max({max_q, (size_t)2 * (size_t)Tmax * g.max_float_io, nc_gdp_wy_chunk_bytes(Tmax, cfg_.gdp_n_v_heads) / sizeof(__nv_bfloat16)});
+            std::fprintf(stderr, "[nc]   Scratch area: %.0f MiB\n", (double)need * sizeof(__nv_bfloat16) / (1 << 20));
         }
         if (need > 0) {
             if (!(g.d_fp8_deq = g.dev_alloc<__nv_bfloat16>(need, err))) return false;
@@ -5110,6 +5119,9 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
             const auto& g = impl_->gpus[(size_t)gi];
             const char* pf_tag = nc_use_fp32_prefill(g.dev_id) ? "FP32-SIMT"
                                : (g.has_bf16_tc ? "BF16-TC" : "FP16-TC");
+            if (nc_env_int("STRATA_VRAM_LOG", 0))
+                for (const auto& kv : g.alloc_by_line)
+                    if (kv.second.first >= (8u << 20)) std::fprintf(stderr, "[vram] line %d: %.1f MiB in %d parts\n", kv.first, (double)kv.second.first / (1 << 20), kv.second.second);
             std::fprintf(stderr, "[nc]   GPU %d (%s, sm_%d %s, blocks %d..%d): dense=%.2f GiB, kv+scratch=%.2f GiB, experts=%.2f GiB (%d/%d slots/MoE = %.1f%%)\n",
                          opts.gpu_ids[(size_t)gi], g.dev_name.c_str(), g.sm_version, pf_tag,
                          placement_.block_start[(size_t)gi], placement_.block_end[(size_t)gi] - 1,

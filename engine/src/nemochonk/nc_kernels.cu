@@ -2244,6 +2244,16 @@ size_t nc_gdp_wy_workspace_bytes(int max_sub_T, int n_heads) {
     return (size_t)chunks * (size_t)n_heads * sizeof(GdpWyBlock);
 }
 
+// Enough for a chunk of T tokens in one go. The fallback version needs far more per block and works in smaller pieces instead.
+size_t nc_gdp_wy_chunk_bytes(int T, int n_heads) {
+#if defined(STRATA_USE_HIP)
+    const size_t b = sizeof(GdpWyTc);
+#else
+    const size_t b = sizeof(GdpWyBlock);
+#endif
+    return (size_t)((T + 31) / 32) * (size_t)n_heads * b;
+}
+
 bool nc_gdp_wy_prefill(cublasHandle_t cublas, void* workspace, size_t workspace_bytes,
                        const __nv_bfloat16* q, const __nv_bfloat16* k, const __nv_bfloat16* v,
                        const __nv_bfloat16* decay_raw, const __nv_bfloat16* beta_raw,

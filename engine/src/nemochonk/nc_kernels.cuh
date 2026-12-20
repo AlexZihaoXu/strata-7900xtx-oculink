@@ -213,6 +213,7 @@ void nc_gdp_t1_fused(const __nv_bfloat16* q_in, __nv_bfloat16* q_st, const __nv_
                      int n_heads, float decay_lower_bound, float eps, cudaStream_t stream);
 
 size_t nc_gdp_wy_workspace_bytes(int max_sub_T, int n_heads);
+size_t nc_gdp_wy_chunk_bytes(int T, int n_heads);
 bool nc_gdp_wy_prefill(cublasHandle_t cublas, void* workspace, size_t workspace_bytes,
                        const __nv_bfloat16* q, const __nv_bfloat16* k, const __nv_bfloat16* v,
                        const __nv_bfloat16* decay_raw, const __nv_bfloat16* beta_raw,
