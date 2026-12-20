@@ -12,6 +12,9 @@ namespace strata::nemochonk {
 
 // STRATA_Q8_WHOLE=0: the Q8_0 GEMV with two lanes per block
 int nc_q8_whole = [] { const char* v = std::getenv("STRATA_Q8_WHOLE"); return v ? std::atoi(v) : 1; }();
+// STRATA_Q6_WIDE: Q6_K GEMV for 1 to 6 tokens. 0 = the old one (16 weights per lane), 1 = 32 weights per lane with the row groups
+// chosen by the layer's shape (default), 2 / 3 / 4 = always 1 / 2 / 4 row groups per wave (for timing)
+int nc_q6_wide = [] { const char* v = std::getenv("STRATA_Q6_WIDE"); return v ? std::atoi(v) : 1; }();
 
 
 #if defined(STRATA_USE_HIP)
@@ -832,6 +835,137 @@ k_kquant_gemv(const uint8_t* __restrict__ W,
     }
 }
 
+// Q6_K for 1 to 6 tokens. 8 lanes share a superblock: lane (h, c) takes bytes 8c..8c+7 of half h, which are 8 weights in each of
+// the half's 4 groups of 32 (one input block each), all under one of the 16 scales. A wave holds P row groups of 32/P lanes; a
+// lane does R rows, and its row group moves (32/P)/8 superblocks per round. Each weight is unpacked once and used for all tokens.
+// The weights stay unsigned (0..63); the -32 goes in once per token as -32 * (sum of the inputs), the start of each integer sum.
+// The group sums are exact integers; the order of sums depends on P only, never on the number of tokens, so a token gets the
+// same bits alone or with others as long as P is chosen from the shape. The next round's weights load while this one is used.
+struct Q6Raw { uint2 a, b, t, s; uint32_t d; };
+__device__ __forceinline__ uint2 ld_u64_a2(const uint8_t* p) { return make_uint2(ld_u32_a2(p), ld_u32_a2(p + 4)); }
+__device__ __forceinline__ void q6_load(Q6Raw& w, const uint8_t* p, int h, int c) {
+    w.a = ld_u64_a2(p + 64 * h + 8 * c); w.b = ld_u64_a2(p + 64 * h + 32 + 8 * c); w.t = ld_u64_a2(p + 128 + 32 * h + 8 * c);
+    w.s = ld_u64_a2(p + 192 + 8 * h); w.d = ld_u16(p + 208);
+}
+template <int NC, int R, int P, typename OutT, int WPB>
+__global__ void __launch_bounds__(WPB * 32, 4)
+k_q6k_gemv(const uint8_t* __restrict__ W, const uint8_t* __restrict__ act_img, OutT* __restrict__ C, int M, int N, int K, size_t cs) {
+    constexpr int LPR = 32 / P, S = LPR / 8;
+    const int lane = threadIdx.x & 31, lg = lane % LPR;
+    const int row0 = ((blockIdx.x * WPB + (threadIdx.x >> 5)) * P + lane / LPR) * R;
+    const int nsb = K >> 8;
+    const uint8_t* wr[R];
+    #pragma unroll
+    for (int r = 0; r < R; ++r) wr[r] = W + (size_t)min(row0 + r, N - 1) * (size_t)(210 * nsb);
+    const int h = (lg >> 2) & 1, c = lg & 3, sub = c >> 1;
+    float acc[R][NC];
+    #pragma unroll
+    for (int r = 0; r < R; ++r)
+        #pragma unroll
+        for (int j = 0; j < NC; ++j) acc[r][j] = 0.0f;
+    int sb = lg >> 3;
+    Q6Raw cur[R];
+    if (sb < nsb) {
+        #pragma unroll
+        for (int r = 0; r < R; ++r) q6_load(cur[r], wr[r] + (size_t)210 * sb, h, c);
+    }
+    #pragma unroll 1
+    for (; sb < nsb; sb += S) {
+        // the inputs first (cache hits): the load counter is in order, so waiting for them must not wait for the next weights
+        const size_t blk = (size_t)8 * sb + 4 * h;
+        float4 dv[NC];
+        int2 x[NC][4];
+        #pragma unroll
+        for (int j = 0; j < NC; ++j) {
+            if (j < M) {
+                const uint8_t* xc = act_img + (size_t)j * cs;
+                dv[j] = __ldg(reinterpret_cast<const float4*>(xc + K + 4 * blk));
+                #pragma unroll
+                for (int k = 0; k < 4; ++k) x[j][k] = __ldg(reinterpret_cast<const int2*>(xc + 32 * (blk + k) + 8 * c));
+            }
+        }
+        Q6Raw nxt[R];
+        const int sn = min(sb + S, nsb - 1);  // the last round loads its own superblock again, unused
+        #pragma unroll
+        for (int r = 0; r < R; ++r) q6_load(nxt[r], wr[r] + (size_t)210 * sn, h, c);
+        int q[R][4][2];
+        float ws[R][4];
+        #pragma unroll
+        for (int r = 0; r < R; ++r) {
+            #pragma unroll
+            for (int i = 0; i < 2; ++i) {
+                const uint32_t a = i ? cur[r].a.y : cur[r].a.x, b = i ? cur[r].b.y : cur[r].b.x, t = i ? cur[r].t.y : cur[r].t.x;
+                q[r][0][i] = (int)((a & 0x0F0F0F0Fu) | ((t & 0x03030303u) << 4));
+                q[r][1][i] = (int)((b & 0x0F0F0F0Fu) | ((t & 0x0C0C0C0Cu) << 2));
+                q[r][2][i] = (int)(((a >> 4) & 0x0F0F0F0Fu) | (t & 0x30303030u));
+                q[r][3][i] = (int)(((b >> 4) & 0x0F0F0F0Fu) | ((t >> 2) & 0x30303030u));
+            }
+            // scales of group k: byte 8h + sub + 2k
+            const uint32_t s0 = cur[r].s.x >> (8 * sub), s1 = cur[r].s.y >> (8 * sub);
+            const float d = __half2float(__ushort_as_half((unsigned short)cur[r].d));
+            ws[r][0] = d * (float)(int8_t)(s0 & 0xFFu); ws[r][1] = d * (float)(int8_t)((s0 >> 16) & 0xFFu);
+            ws[r][2] = d * (float)(int8_t)(s1 & 0xFFu); ws[r][3] = d * (float)(int8_t)((s1 >> 16) & 0xFFu);
+        }
+        #pragma unroll
+        for (int j = 0; j < NC; ++j) {
+            if (j < M) {
+                const float dk[4] = {dv[j].x, dv[j].y, dv[j].z, dv[j].w};
+                int z[4];
+                #pragma unroll
+                for (int k = 0; k < 4; ++k) z[k] = STRATA_DP4A((int)0xE0E0E0E0u, x[j][k].y, STRATA_DP4A((int)0xE0E0E0E0u, x[j][k].x, 0));  // -32 * sum of the 8 inputs
+                #pragma unroll
+                for (int r = 0; r < R; ++r) {
+                    float v = acc[r][j];
+                    #pragma unroll
+                    for (int k = 0; k < 4; ++k) v = fmaf((float)STRATA_DP4A(q[r][k][1], x[j][k].y, STRATA_DP4A(q[r][k][0], x[j][k].x, z[k])), ws[r][k] * dk[k], v);
+                    acc[r][j] = v;
+                }
+            }
+        }
+        #pragma unroll
+        for (int r = 0; r < R; ++r) cur[r] = nxt[r];
+    }
+    #pragma unroll
+    for (int r = 0; r < R; ++r)
+        #pragma unroll
+        for (int j = 0; j < NC; ++j)
+            if (j < M) {
+                #pragma unroll
+                for (int o = LPR / 2; o >= 1; o >>= 1) acc[r][j] += __shfl_xor_sync(0xFFFFFFFFu, acc[r][j], o);
+            }
+    if (lg == 0) {
+        #pragma unroll
+        for (int r = 0; r < R; ++r) {
+            if (row0 + r < N) {
+                #pragma unroll
+                for (int j = 0; j < NC; ++j) {
+                    if (j < M) {
+                        if constexpr (sizeof(OutT) == 4) C[(int64_t)j * N + row0 + r] = acc[r][j];
+                        else C[(int64_t)j * N + row0 + r] = kq_f32_to_bf16(acc[r][j]);
+                    }
+                }
+            }
+        }
+    }
+}
+
+template <int P, typename OutT>
+void launch_q6k_gemv_p(const uint8_t* W, const uint8_t* act_img, OutT* C, int M, int N, int K, size_t cs, cudaStream_t stream) {
+    // one kernel per token count, so no registers or branches go to tokens that are not there. Two rows per lane from 2 tokens:
+    // one row was 1 to 9% slower there (round 55), one row 1 to 2% faster for 1 token
+    const int g8 = (N + 8 * P - 1) / (8 * P);
+    switch (M) {
+        case 1: if (N < 1024) k_q6k_gemv<1, 1, P, OutT, 2><<<(N + 2 * P - 1) / (2 * P), 64, 0, stream>>>(W, act_img, C, 1, N, K, cs);
+                else k_q6k_gemv<1, 1, P, OutT, 4><<<(N + 4 * P - 1) / (4 * P), 128, 0, stream>>>(W, act_img, C, 1, N, K, cs);
+                break;
+        case 2: k_q6k_gemv<2, 2, P, OutT, 4><<<g8, 128, 0, stream>>>(W, act_img, C, 2, N, K, cs); break;
+        case 3: k_q6k_gemv<3, 2, P, OutT, 4><<<g8, 128, 0, stream>>>(W, act_img, C, 3, N, K, cs); break;
+        case 4: k_q6k_gemv<4, 2, P, OutT, 4><<<g8, 128, 0, stream>>>(W, act_img, C, 4, N, K, cs); break;
+        case 5: k_q6k_gemv<5, 2, P, OutT, 4><<<g8, 128, 0, stream>>>(W, act_img, C, 5, N, K, cs); break;
+        default: k_q6k_gemv<6, 2, P, OutT, 4><<<g8, 128, 0, stream>>>(W, act_img, C, M, N, K, cs); break;
+    }
+}
+
 // Vectorized F16 / F32 GEMV for M <= 4 (e.g. ffn_gate_inp F32 [512, 3072] or F16 weights)
 template <typename OutT>
 __global__ void __launch_bounds__(128, 4)
@@ -1422,11 +1556,27 @@ k_kquant_moe_w2_grouped(const uint8_t* __restrict__ inter_act_img,
     }
 }
 
+// Row groups per wave for the Q6_K GEMV (round 55, timed on every layer shape): 2 for all but the small layers. More groups give
+// fewer, longer waves with a shorter sum at the end; one group keeps enough waves when there are few rows.
+inline int nc_q6_groups(int N, int K) {
+    (void)K;
+    return N >= 1024 ? 2 : 1;
+}
+
 template <NcQuantType QT, typename OutT>
 void launch_kquant_gemv_t(const uint8_t* W, const uint8_t* act_img, OutT* C,
                           int M, int N, int K, cudaStream_t stream) {
     const size_t dsz = nc_act_img_dsz(K);
     const size_t cs  = nc_act_img_col_bytes(K);
+    if constexpr (QT == NcQuantType::Q6_K) {
+        if (nc_q6_wide != 0) {  // P from the shape only, so a token gets the same bits alone or with others
+            const int P = nc_q6_wide == 2 ? 1 : nc_q6_wide == 3 ? 2 : nc_q6_wide == 4 ? 4 : nc_q6_groups(N, K);
+            if (P == 4) launch_q6k_gemv_p<4>(W, act_img, C, M, N, K, cs, stream);
+            else if (P == 2) launch_q6k_gemv_p<2>(W, act_img, C, M, N, K, cs, stream);
+            else launch_q6k_gemv_p<1>(W, act_img, C, M, N, K, cs, stream);
+            return;
+        }
+    }
     if constexpr (QT == NcQuantType::Q8_0) {
         if (nc_q8_whole != 0) {  // the same order of sums for every M, so a token gets the same bits alone or with others
             if (M == 1 && N < 1024) k_kquant_gemv<QT, 1, 1, OutT, 2, true><<<(N + 1) / 2, 64, 0, stream>>>(W, act_img, C, 1, N, K, cs, dsz);

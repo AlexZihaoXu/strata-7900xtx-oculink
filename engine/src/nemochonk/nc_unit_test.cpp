@@ -2967,13 +2967,27 @@ static bool test_q8_whole() {
     return ok;
 }
 // Always-used layers with 8, 6 and 5 bits: packing from Q8_0, the GPU result against a plain sum over the unpacked weights on the CPU, and time. NC_TEST_ONLY=layerbits.
+// Every group's real shapes; 6 bits with the wide kernel (STRATA_Q6_WIDE=1, default) and the old one (0). NC_LB_PART=check or speed runs one part only.
+// NC_LB_Q6="0,1" lists the 6-bit kernels timed on the largest layer.
+namespace strata::nemochonk { extern int nc_q6_wide; }
 static bool test_layer_bits() {
     std::mt19937 rng(1357); std::normal_distribution<float> nd(0.f, 1.f); bool ok = true;
+    const char* part = std::getenv("NC_LB_PART"); const bool do_check = !part || !std::strcmp(part, "check"), do_speed = !part || !std::strcmp(part, "speed");
+    const int wide0 = strata::nemochonk::nc_q6_wide; double worst6 = 0;
     {   // numbers the half-precision rounding must keep, small ones included
         for (uint32_t h = 0; h < 0x7C00u; ++h) if (nc_rq::f32_to_fp16_rn(nc_dq::fp16_to_f32((uint16_t)h)) != h) { ok = false; std::printf("  half precision %04x not kept\n", h); break; }
     }
     cublasHandle_t bl; cublasCreate(&bl); cudaStream_t st; cudaStreamCreate(&st);
-    for (auto [N, K] : {std::array<int, 2>{4632, 3072}, {3072, 4096}, {3072, 1536}, {3072, 768}, {768, 3072}, {1025, 12288}, {24, 3072}}) {
+    struct Shape { int N, K; nc_rq::Group g; const char* name; };
+    const Shape shapes[] = {{18528, 3072, nc_rq::GDP_IN, "gdpin"}, {24, 3072, nc_rq::GDP_IN, "gdpin"}, {3072, 1536, nc_rq::GDP_OUT, "gdpout"},
+                            {4096, 3072, nc_rq::SHARED, "shared"}, {3072, 4096, nc_rq::SHARED, "shared"}, {12288, 3072, nc_rq::DENSE, "dense"},
+                            {3072, 12288, nc_rq::DENSE, "dense"}, {1025, 12288, nc_rq::DENSE, "dense"}, {768, 3072, nc_rq::LATENT, "latent"},
+                            {3072, 768, nc_rq::LATENT, "latent"}, {4096, 3072, nc_rq::ATTN, "attn"}, {256, 3072, nc_rq::ATTN, "attn"},
+                            {512, 3072, nc_rq::ATTN, "attn"}, {128, 3072, nc_rq::ATTN, "attn"}, {4, 3072, nc_rq::ATTN, "attn"},
+                            {3072, 4096, nc_rq::ATTN, "attn"}, {262144, 3072, nc_rq::OUT, "out"}};
+    for (const Shape& sh : shapes) {
+        if (!do_check) break;
+        const int N = sh.N, K = sh.K;
         std::vector<uint8_t> w8((size_t)N * (K / 32) * 34); std::vector<float> x((size_t)K);
         for (int n = 0; n < N; ++n) {
             const float sz = 0.004f * std::exp(nd(rng));  // rows of different size, a few weights far outside
@@ -2985,24 +2999,30 @@ static bool test_layer_bits() {
             }
         }
         std::vector<uint16_t> a((size_t)40 * K); std::vector<float> af(a.size()); for (size_t i = 0; i < a.size(); ++i) { a[i] = f32_to_bf16(nd(rng)); af[i] = bf16_to_f32(a[i]); }
-        for (int bits : {8, 6, 5}) {
+        // 8 bits, 6 bits with the wide kernel, 6 bits with the old kernel, 5 bits (the largest table: 8 and 6 only)
+        for (int v = 0; v < 4; ++v) {
+            const int bits = v == 0 ? 8 : v == 3 ? 5 : 6;
+            if (N > 100000 && bits == 5) continue;
+            strata::nemochonk::nc_q6_wide = v == 2 ? 0 : 1;
             nc_rq::Plan plan; std::string err; plan.parse(("all:" + std::to_string(bits)).c_str(), err);
             std::vector<uint8_t> w = w8; NcQuantType qt = NcQuantType::Q8_0;
-            if (!plan.convert(nc_rq::DENSE, w, N, K, qt, "test", err)) { ok = false; std::printf("  %s\n", err.c_str()); continue; }
-            const double lost = bits == 8 ? 0 : std::sqrt(plan.err2[nc_rq::DENSE] / plan.sum2[nc_rq::DENSE]);
+            if (!plan.convert(sh.g, w, N, K, qt, "test", err)) { ok = false; std::printf("  %s\n", err.c_str()); continue; }
+            const double lost = bits == 8 ? 0 : std::sqrt(plan.err2[sh.g] / plan.sum2[sh.g]);
             const size_t rb = nc_qtype_row_bytes(qt, K); std::vector<float> wf((size_t)N * K);
             for (int n = 0; n < N; ++n) nc_dq::dequant_row_f32(qt, w.data() + n * rb, wf.data() + (size_t)n * K, K);
             uint8_t *dw, *img; __nv_bfloat16 *da, *db, *dq; float* df; const size_t dqn = (size_t)N * K + (size_t)40 * (N + K);
-            cudaMalloc(&dw, w.size()); cudaMalloc(&img, 6 * nc_act_img_col_bytes(K)); cudaMalloc(&da, a.size() * 2); cudaMalloc(&db, (size_t)40 * N * 2); cudaMalloc(&df, (size_t)6 * N * 4); cudaMalloc(&dq, dqn * 2);
+            cudaMalloc(&dw, w.size()); cudaMalloc(&img, 6 * nc_act_img_col_bytes(K)); cudaMalloc(&da, a.size() * 2); cudaMalloc(&db, (size_t)40 * N * 2); cudaMalloc(&df, (size_t)6 * N * 4 + 64); cudaMalloc(&dq, dqn * 2);
             cudaMemcpy(dw, w.data(), w.size(), cudaMemcpyHostToDevice); cudaMemcpy(da, a.data(), a.size() * 2, cudaMemcpyHostToDevice);
             NcLinearWeight lw{}; lw.N = N; lw.K = K; lw.qtype = qt; lw.raw = (decltype(lw.raw))dw;
-            std::printf("  %5d x %5d, %d bits: weights changed %.3f%%; GPU against CPU", N, K, bits, 100 * lost);
-            for (int M : {1, 4, 6, 40}) {
+            std::printf("  %-6s %6d x %5d, %d bits%s: weights changed %.3f%%; GPU against CPU", sh.name, N, K, bits, v == 2 ? " old kernel" : v == 1 ? " wide      " : "           ", 100 * lost);
+            std::vector<float> alone;
+            for (int M : {1, 2, 3, 4, 5, 6, 40}) {
                 // the writing kernels round the inputs to 8 bits per 32: do the same here, so only the weights' arithmetic is compared
                 std::vector<float> ar(af.begin(), af.begin() + (size_t)M * K);
                 if (M <= 6) for (size_t b = 0; b < ar.size(); b += 32) { float m = 0; for (int i = 0; i < 32; ++i) m = std::max(m, std::fabs(ar[b + i])); for (int i = 0; i < 32; ++i) ar[b + i] = std::nearbyint(ar[b + i] * (127.f / m)) * (m / 127.f); }
-                std::vector<float> got((size_t)M * N);
-                if (M <= 6) { nc_kquant_linear_f32(bl, da, nullptr, lw, df, M, nullptr, img, st, 0); cudaStreamSynchronize(st); cudaMemcpy(got.data(), df, got.size() * 4, cudaMemcpyDeviceToHost); }
+                std::vector<float> got((size_t)M * N); bool tail = true;
+                if (M <= 6) { cudaMemset(df, 0x55, (size_t)6 * N * 4 + 64); nc_kquant_linear_f32(bl, da, nullptr, lw, df, M, nullptr, img, st, 0); cudaStreamSynchronize(st); cudaMemcpy(got.data(), df, got.size() * 4, cudaMemcpyDeviceToHost);
+                              uint32_t t; cudaMemcpy(&t, df + (size_t)M * N, 4, cudaMemcpyDeviceToHost); tail = t == 0x55555555u; }  // nothing written past the end
                 else { nc_kquant_linear(bl, da, nullptr, lw, db, M, dq, img, st, dqn); cudaStreamSynchronize(st); std::vector<uint16_t> g(got.size()); cudaMemcpy(g.data(), db, g.size() * 2, cudaMemcpyDeviceToHost); for (size_t i = 0; i < g.size(); ++i) got[i] = bf16_to_f32(g[i]); }
                 std::vector<double> e2(16, 0), s2(16, 0); std::vector<std::thread> th;
                 for (int t = 0; t < 16; ++t) th.emplace_back([&, t] { for (int n = t; n < N; n += 16) for (int m = 0; m < M; ++m) {
@@ -3010,24 +3030,44 @@ static bool test_layer_bits() {
                     const double d = got[(size_t)m * N + n] - r; e2[t] += d * d; s2[t] += r * r; } });
                 for (auto& t : th) t.join();
                 double e = 0, s = 0; for (int t = 0; t < 16; ++t) { e += e2[t]; s += s2[t]; }
-                const double rel = std::sqrt(e / s); const bool good = rel < (M <= 6 ? 2e-5 : 6e-3); ok &= good;  // 40 tokens: weights and results are bf16 there
-                std::printf(" %d:%.1e%s", M, rel, good ? "" : "(!)");
+                if (M == 1) alone = got;
+                // a token's bits do not depend on the others in the pass (the wide 6-bit kernel and 8 bits)
+                const bool same = M > 6 || bits == 5 || v == 2 || !std::memcmp(alone.data(), got.data(), (size_t)N * 4);
+                const double rel = std::sqrt(e / s); const bool good = same && tail && rel < (M <= 6 ? 2e-5 : 6e-3); ok &= good;  // 40 tokens: weights and results are bf16 there
+                if (v == 1 && M <= 6) worst6 = std::max(worst6, rel);
+                std::printf(" %d:%.1e%s", M, rel, good ? "" : same ? (tail ? "(!)" : "(! past the end)") : "(! not the same bits as alone)");
             }
             std::printf("\n"); cudaFree(dw); cudaFree(img); cudaFree(da); cudaFree(db); cudaFree(df); cudaFree(dq);
         }
     }
+    strata::nemochonk::nc_q6_wide = wide0;
+    if (do_check) std::printf("  largest difference from the CPU, wide 6-bit kernel, 1 to 6 tokens: %.1e\n", worst6);
     // time on the largest layer, card kept busy so its clocks are up
-    { const int N = 18528, K = 3072; std::vector<uint8_t> w8((size_t)N * 96 * 34); for (size_t i = 0; i < w8.size(); i += 34) { const uint16_t h = (uint16_t)(0x0400 + rng() % 0x400); std::memcpy(&w8[i], &h, 2); for (int k = 0; k < 32; ++k) w8[i + 2 + k] = (uint8_t)(int8_t)std::clamp((int)(40 * nd(rng)), -127, 127); }
+    if (do_speed) { int N = 18528, K = 3072; if (const char* e = std::getenv("NC_LB_SHAPE")) std::sscanf(e, "%d,%d", &N, &K);  // NC_LB_SHAPE=N,K: another layer
+      std::vector<uint8_t> w8((size_t)N * (K / 32) * 34); for (size_t i = 0; i < w8.size(); i += 34) { const uint16_t h = (uint16_t)(0x0400 + rng() % 0x400); std::memcpy(&w8[i], &h, 2); for (int k = 0; k < 32; ++k) w8[i + 2 + k] = (uint8_t)(int8_t)std::clamp((int)(40 * nd(rng)), -127, 127); }
       struct L { NcLinearWeight lw; int bits; }; std::vector<L> ls; uint8_t* img; cudaMalloc(&img, 6 * nc_act_img_col_bytes(K)); __nv_bfloat16 *da, *db; cudaMalloc(&da, (size_t)6 * K * 2); cudaMalloc(&db, (size_t)6 * N * 2);
       std::vector<uint16_t> a((size_t)6 * K); for (auto& v : a) v = f32_to_bf16(nd(rng)); cudaMemcpy(da, a.data(), a.size() * 2, cudaMemcpyHostToDevice);
-      for (int bits : {8, 6, 5}) { nc_rq::Plan plan; std::string err; plan.parse(("all:" + std::to_string(bits)).c_str(), err); std::vector<uint8_t> w = w8; NcQuantType qt = NcQuantType::Q8_0; plan.convert(nc_rq::GDP_IN, w, N, K, qt, "t", err);
+      const int copies = (double)N * K > 200e6 ? 2 : std::max(8, (int)(400e6 / ((double)N * K)));  // together well past the 96 MB cache
+      for (int bits : {8, 6}) { nc_rq::Plan plan; std::string err; plan.parse(("all:" + std::to_string(bits)).c_str(), err); std::vector<uint8_t> w = w8; NcQuantType qt = NcQuantType::Q8_0; plan.convert(nc_rq::GDP_IN, w, N, K, qt, "t", err);
         // several copies, so nothing stays in the caches
-        NcLinearWeight lw{}; lw.N = N; lw.K = K; lw.qtype = qt; for (int c = 0; c < 8; ++c) { uint8_t* dw; cudaMalloc(&dw, w.size()); cudaMemcpy(dw, w.data(), w.size(), cudaMemcpyHostToDevice); lw.raw = (decltype(lw.raw))dw; ls.push_back({lw, bits}); } }
-      for (int M : {1, 2, 5}) for (int round = 0; round < 2; ++round) for (int f = 0; f < 3; ++f) {
-          auto go = [&](int n) { for (int i = 0; i < n; ++i) nc_kquant_linear(bl, da, nullptr, ls[f * 8 + i % 8].lw, db, M, nullptr, img, st, 0); cudaStreamSynchronize(st); };
-          go(2000); const auto t = std::chrono::steady_clock::now(); go(2000); const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t).count() / 2000;
-          if (round) std::printf("  18528 x 3072, %d tokens, %d bits: %.1f us, %.0f GB/s\n", M, ls[f * 8].bits, us, N * (double)nc_qtype_row_bytes(ls[f * 8].lw.qtype, K) / us / 1e3);
-      } }
+        NcLinearWeight lw{}; lw.N = N; lw.K = K; lw.qtype = qt; for (int c = 0; c < copies; ++c) { uint8_t* dw; cudaMalloc(&dw, w.size()); cudaMemcpy(dw, w.data(), w.size(), cudaMemcpyHostToDevice); lw.raw = (decltype(lw.raw))dw; ls.push_back({lw, bits}); } }
+      std::vector<int> q6s; { const char* l = std::getenv("NC_LB_Q6"); std::string str = l ? l : "0,1"; size_t p = 0; while (p < str.size()) { q6s.push_back(std::atoi(str.c_str() + p)); p = str.find(',', p); if (p == std::string::npos) break; ++p; } }
+      std::vector<std::pair<int, int>> kinds{{8, wide0}}; for (int q : q6s) kinds.push_back({6, q});  // (bits, 6-bit kernel)
+      std::printf("  %d x %d, us per layer (best of 3 rounds of 2000), tokens 1 to 5:\n", N, K);
+      std::vector<std::vector<double>> best(kinds.size(), std::vector<double>(6, 1e9));
+      for (int round = 0; round < 4; ++round) for (int M = 1; M <= 5; ++M) for (size_t f = 0; f < kinds.size(); ++f) {
+          strata::nemochonk::nc_q6_wide = kinds[f].second; const int fi = kinds[f].first == 8 ? 0 : 1;
+          auto go = [&](int n) { for (int i = 0; i < n; ++i) nc_kquant_linear(bl, da, nullptr, ls[fi * copies + i % copies].lw, db, M, nullptr, img, st, 0); cudaStreamSynchronize(st); };
+          go(round ? 200 : 2000); const auto t = std::chrono::steady_clock::now(); go(2000); const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t).count() / 2000;
+          if (round) best[f][M] = std::min(best[f][M], us);
+      }
+      for (size_t f = 0; f < kinds.size(); ++f) {
+          std::printf("    %d bits%-12s", kinds[f].first, kinds[f].first == 8 ? "" : (" kernel " + std::to_string(kinds[f].second)).c_str());
+          for (int M = 1; M <= 5; ++M) std::printf(" %6.1f", best[f][M]);
+          std::printf("   GB/s at 1 and 5 tokens: %.0f %.0f\n", N * (double)nc_qtype_row_bytes(ls[(kinds[f].first == 8 ? 0 : 1) * copies].lw.qtype, K) / best[f][1] / 1e3, N * (double)nc_qtype_row_bytes(ls[(kinds[f].first == 8 ? 0 : 1) * copies].lw.qtype, K) / best[f][5] / 1e3);
+      }
+      strata::nemochonk::nc_q6_wide = wide0;
+      for (auto& l : ls) cudaFree((void*)l.lw.raw); cudaFree(img); cudaFree(da); cudaFree(db); }
     cudaStreamDestroy(st); cublasDestroy(bl);
     std::printf("[%s] layers with 6 and 5 bits\n", ok ? "PASS" : "FAIL"); return ok;
 }
@@ -3784,6 +3824,7 @@ int main() {
     ok &= test_w2_cols();
     ok &= test_merged_steps();
     ok &= test_q8_whole();
+    ok &= test_layer_bits();
     ok &= test_gpu_cols();
     ok &= test_gdp_wy_large(0, 8192, true) & test_gdp_wy_large(1, 8192, true) & test_gdp_wy_large(1, 8192, false) & test_gdp_wy_large(1, 4097, true) & test_gdp_wy_large(1, 555, false);
 #if defined(STRATA_USE_HIP)
