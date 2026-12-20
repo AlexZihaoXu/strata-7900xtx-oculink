@@ -55,7 +55,12 @@ static int nc_env_int(const char* name, int dflt) {
 // STRATA_NC_PROF=1: host time per stage. =2: waits for the GPU after each stage, so times are per stage but nothing overlaps.
 // =3: time stamps in the GPU's own queue, so GPU time per stage (idle time included) without changing the schedule.
 struct NcProf {
-    std::deque<std::pair<const char*, cudaEvent_t>> marks;  // name = stage that ends here, nullptr = start of a chunk
+    struct Mark { const char* first; cudaEvent_t second; int layer, chunk; };
+    std::deque<Mark> marks;  // first = stage that ends here, nullptr = start of a chunk
+    struct Trace { int n = 0; double plan = 0, cpu = 0, pred = 0, idle = 0, groups = 0, cold = 0; };
+    std::vector<Trace> by_layer = std::vector<Trace>(64);
+    std::vector<double> idle_chunk;
+    int layer = 0, chunk = -1;
     std::vector<cudaEvent_t> spare;
     bool need_start = false;
     void add(const char* name, double d) {
@@ -67,7 +72,14 @@ struct NcProf {
             if (all) cudaEventSynchronize(marks[1].second);
             else if (cudaEventQuery(marks[1].second) != cudaSuccess) return;
             float ms = 0.0f;
-            if (marks[1].first && cudaEventElapsedTime(&ms, marks[0].second, marks[1].second) == cudaSuccess) add(marks[1].first, 1e-3 * ms);
+            if (marks[1].first && cudaEventElapsedTime(&ms, marks[0].second, marks[1].second) == cudaSuccess) {
+                add(marks[1].first, 1e-3 * ms);
+                if (!std::strcmp(marks[1].first, "idle: CPU experts")) {
+                    by_layer[(size_t)marks[1].layer & 63].idle += ms;
+                    if ((int)idle_chunk.size() <= marks[1].chunk) idle_chunk.resize((size_t)marks[1].chunk + 1, 0.0);
+                    idle_chunk[(size_t)marks[1].chunk] += ms;
+                }
+            }
             spare.push_back(marks[0].second);
             marks.pop_front();
         }
@@ -77,7 +89,7 @@ struct NcProf {
         cudaEvent_t e;
         if (spare.empty()) cudaEventCreate(&e); else { e = spare.back(); spare.pop_back(); }
         cudaEventRecord(e, s);
-        marks.push_back({need_start ? nullptr : name, e});
+        marks.push_back({need_start ? nullptr : name, e, layer, std::max(chunk, 0)});
         need_start = false;
         if (marks.size() > 512) drain(false);
     }
@@ -86,7 +98,7 @@ struct NcProf {
     std::chrono::steady_clock::time_point last;
     std::vector<std::pair<const char*, double>> acc[2];
     long toks[2] = {0, 0};
-    void begin(int T) { if (mode) { ph = T >= 32 ? 0 : 1; toks[ph] += T; last = std::chrono::steady_clock::now(); need_start = mode == 3; } }
+    void begin(int T) { if (mode) { ph = T >= 32 ? 0 : 1; toks[ph] += T; last = std::chrono::steady_clock::now(); need_start = mode == 3; if (ph == 0) ++chunk; } }
     void lap(const char* name, cudaStream_t s) {
         if (!mode) return;
         if (mode == 3 && ph == 0) { mark(name, s); return; }
@@ -98,7 +110,17 @@ struct NcProf {
         acc[ph].push_back({name, d});
     }
     void report() {
-        if (mode == 3 && !marks.empty()) { ph = 0; drain(true); spare.push_back(marks[0].second); marks.clear(); }
+        if (mode == 3 && !marks.empty()) { ph = 0; drain(true); spare.push_back(marks[0].second); marks.clear();
+            std::fprintf(stderr, "[prof] layer: GPU idle for CPU | CPU time | CPU estimate | host planning (ms per chunk) | CPU groups | experts over the link\n");
+            for (size_t i = 0; i < by_layer.size(); ++i) {
+                const Trace& t = by_layer[i];
+                if (t.n) std::fprintf(stderr, "[prof] layer %2zu: %6.1f | %6.1f | %6.1f | %5.1f | %5.0f | %4.0f\n", i, t.idle / t.n, t.cpu / t.n, t.pred / t.n, t.plan / t.n, t.groups / t.n, t.cold / t.n);
+            }
+            std::fprintf(stderr, "[prof] GPU idle for CPU by chunk (ms):");
+            for (double d : idle_chunk) std::fprintf(stderr, " %.0f", d);
+            std::fprintf(stderr, "\n");
+            by_layer.assign(64, {}); idle_chunk.clear(); chunk = -1;
+        }
         for (int p = 0; mode && p < 2; ++p) {
             if (!toks[p]) continue;
             double tot = 0;
@@ -409,6 +431,8 @@ struct GpuCtx {
     static constexpr int COLD_STAGE_BUFS = 14;  // copy-ahead ring, then buffers for experts found missing at dispatch
     static constexpr int PUMP_BUFS = 11;
     int             late_cur = 0;
+    cudaStream_t    d2h_stream = nullptr;   // router results to the host while the mixer already runs
+    cudaEvent_t     ev_router_gpu = nullptr;
     cudaStream_t    late_stream = nullptr;
     int             cold_stage_slots = 0;
     int             cold_stage_cur = 0;
@@ -614,6 +638,8 @@ struct GpuCtx {
         h2d_groups_pending = false;
         if (cublas) { cublasDestroy(cublas); cublas = nullptr; }
         if (copy_stream) { cudaStreamDestroy(copy_stream); copy_stream = nullptr; }
+        if (d2h_stream) { cudaStreamSynchronize(d2h_stream); cudaStreamDestroy(d2h_stream); d2h_stream = nullptr; }
+        if (ev_router_gpu) { cudaEventDestroy(ev_router_gpu); ev_router_gpu = nullptr; }
         if (late_stream) { cudaStreamSynchronize(late_stream); cudaStreamDestroy(late_stream); late_stream = nullptr; }
         if (stream) { cudaStreamDestroy(stream); stream = nullptr; }
     }
@@ -2585,6 +2611,16 @@ struct NcEngine::Impl {
         if (single_d2h) {
             cudaMemcpyAsync(g.h_router_d2h, g.d_router_d2h, ids_b + wts_b + (size_t)T * (size_t)L * sizeof(float),
                             cudaMemcpyDeviceToHost, g.stream);
+        } else if (g.d2h_stream && T >= 1024 && !capturing) {
+            // These buffers are next written by the following layer's router, which is queued after the host waited for ev_router.
+            cudaEventRecord(g.ev_router_gpu, g.stream);
+            cudaStreamWaitEvent(g.d2h_stream, g.ev_router_gpu, 0);
+            cudaMemcpyAsync(g.h_topk_ids, g.d_topk_ids, (size_t)T * K * sizeof(int32_t), cudaMemcpyDeviceToHost, g.d2h_stream);
+            cudaMemcpyAsync(g.h_topk_wts, g.d_topk_wts, (size_t)T * K * sizeof(float), cudaMemcpyDeviceToHost, g.d2h_stream);
+            cudaMemcpyAsync(g.h_latent_in, g.d_latent_in_f32, (size_t)T * L * sizeof(float), cudaMemcpyDeviceToHost, g.d2h_stream);
+            cudaEventRecord(g.ev_router, g.d2h_stream);
+            cudaMemsetAsync(g.d_latent_accum, 0, (size_t)T * L * sizeof(float), g.stream);
+            return;
         } else {
             cudaMemcpyAsync(g.h_topk_ids, g.d_topk_ids, (size_t)T * K * sizeof(int32_t), cudaMemcpyDeviceToHost, g.stream);
             cudaMemcpyAsync(g.h_topk_wts, g.d_topk_wts, (size_t)T * K * sizeof(float), cudaMemcpyDeviceToHost, g.stream);
@@ -2619,6 +2655,7 @@ struct NcEngine::Impl {
         const int K = cfg.num_experts_per_tok;
 
         cudaEventSynchronize(g.ev_router);
+        const auto t_plan = std::chrono::steady_clock::now();
 
         plan.cpu_groups.clear();
         plan.cold_pcie.clear();
@@ -2973,9 +3010,9 @@ struct NcEngine::Impl {
                     cudaMemcpyAsync(g.d_group_pkt + plan.grp_pkt_slot, hgp, sizeof(GpuGroupPacket),
                                     cudaMemcpyHostToDevice, g.stream);
                 } else {
-                    cudaMemcpyAsync(g.d_groups, g.h_groups, (size_t)grp_cnt * sizeof(GpuExpertGroup), cudaMemcpyHostToDevice, g.stream);
-                    cudaMemcpyAsync(g.d_task_tok, g.h_task_tok, (size_t)tok_off * sizeof(int32_t), cudaMemcpyHostToDevice, g.stream);
-                    cudaMemcpyAsync(g.d_task_wt, g.h_task_wt, (size_t)tok_off * sizeof(float), cudaMemcpyHostToDevice, g.stream);
+                    upload_small(g.d_groups, g.h_groups, (size_t)grp_cnt * sizeof(GpuExpertGroup), g.stream);
+                    upload_small(g.d_task_tok, g.h_task_tok, (size_t)tok_off * sizeof(int32_t), g.stream);
+                    upload_small(g.d_task_wt, g.h_task_wt, (size_t)tok_off * sizeof(float), g.stream);
                     cudaEventRecord(g.ev_h2d_groups, g.stream);
                     g.h2d_groups_pending = true;
                 }
@@ -3112,6 +3149,14 @@ struct NcEngine::Impl {
                 plan.cpu_async_started = true;
             }
         }
+        if (g_prof.mode == 3 && T >= 1024) {
+            auto& t = g_prof.by_layer[(size_t)g_prof.layer & 63];
+            ++t.n;
+            t.plan += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_plan).count();
+            t.pred += 1e-3 * cpu_scale * cpu_pred_us;
+            t.groups += (double)plan.cpu_groups.size();
+            t.cold += (double)plan.cold_pcie.size();
+        }
     }
 
     // Phase 3: run GPU routed experts, merge CPU cold experts, latent RMSNorm -> up_proj, async LRU promotion
@@ -3234,6 +3279,12 @@ struct NcEngine::Impl {
             }
             std::fprintf(stderr, "[adapt] verify: %d match the model file, %d differ\n", ok, bad);
         }
+    }
+
+    static void upload_small(void* dst, const void* src, size_t bytes, cudaStream_t s) {  // src is pinned
+        static const bool shader = nc_env_int("STRATA_SHADER_UPLOAD", 1) != 0;
+        if (shader && bytes % 4 == 0) nc_upload_from_host(dst, src, bytes, s);
+        else cudaMemcpyAsync(dst, src, bytes, cudaMemcpyHostToDevice, s);
     }
 
     void launch_grouped(GpuCtx& g, const GpuExpertGroup* hg, const GpuExpertGroup* dg, int ng, int n_tasks,
@@ -3365,12 +3416,11 @@ struct NcEngine::Impl {
                     cudaMemcpyAsync(g.d_cold_stage[buf], g.h_cold_stage[buf], (size_t)n_exp * m.eb.total(),
                                     cudaMemcpyHostToDevice, cs);
                 }
-                if (c_grps > 0) cudaMemcpyAsync(g.d_cold_groups[buf], g.h_cold_groups[buf], (size_t)c_grps * sizeof(GpuExpertGroup),
-                                cudaMemcpyHostToDevice, gs);
-                if (c_grps > 0) cudaMemcpyAsync(g.d_cold_tok[buf], g.h_cold_tok[buf], (size_t)c_toks * sizeof(int32_t),
-                                cudaMemcpyHostToDevice, gs);
-                if (c_grps > 0) cudaMemcpyAsync(g.d_cold_wt[buf], g.h_cold_wt[buf], (size_t)c_toks * sizeof(float),
-                                cudaMemcpyHostToDevice, gs);
+                if (c_grps > 0) {
+                    upload_small(g.d_cold_groups[buf], g.h_cold_groups[buf], (size_t)c_grps * sizeof(GpuExpertGroup), gs);
+                    upload_small(g.d_cold_tok[buf], g.h_cold_tok[buf], (size_t)c_toks * sizeof(int32_t), gs);
+                    upload_small(g.d_cold_wt[buf], g.h_cold_wt[buf], (size_t)c_toks * sizeof(float), gs);
+                }
                 if (!pumped) cudaEventRecord(g.ev_cold_copy[buf], cs);
 
                 cudaStreamWaitEvent(g.stream, g.ev_cold_copy[buf], 0);
@@ -3424,6 +3474,7 @@ struct NcEngine::Impl {
                                      h_lat_sync, h_cpu, T, L, I, cfg.clamp_scale);
             }
             g_prof.mark("idle: CPU experts", g.stream);
+            if (g_prof.mode == 3 && T >= 1024) g_prof.by_layer[(size_t)g_prof.layer & 63].cpu += 1e-3 * cpu_pool->last_run_us();
             if (T >= 1024) learn_cpu_cost(cpu_pool->last_run_us());
             cpu_pred_us = 0.0;
             static const bool direct = nc_env_int("STRATA_CPU_DIRECT", 1) != 0;
@@ -3809,6 +3860,10 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         NC_CUDA_CHECK(cudaStreamCreate(&g.stream));
         NC_CUDA_CHECK(cudaStreamCreateWithFlags(&g.copy_stream, cudaStreamNonBlocking));
         NC_CUDA_CHECK(cudaStreamCreateWithFlags(&g.late_stream, cudaStreamNonBlocking));
+        if (nc_env_int("STRATA_D2H_STREAM", 1)) {
+            NC_CUDA_CHECK(cudaStreamCreateWithFlags(&g.d2h_stream, cudaStreamNonBlocking));
+            NC_CUDA_CHECK(cudaEventCreateWithFlags(&g.ev_router_gpu, cudaEventDisableTiming));
+        }
         if (cublasCreate(&g.cublas) != CUBLAS_STATUS_SUCCESS) { err = "cublasCreate failed"; return false; }
         cublasSetMathMode(g.cublas, CUBLAS_DEFAULT_MATH);
         // h_promo_ring is allocated after MoE layer metadata is loaded (to match max per-layer m.eb.total())
@@ -5144,6 +5199,7 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
                 auto& bw = impl_->blocks[(size_t)b];
                 const auto& spec = bw.spec;
                 Impl::MoeDispatchPlan moe_plan;
+                g_prof.layer = b;
 
                 const bool pb = cfg_.is_gguf;
                 const bool dec_q8 = (chunk <= 6 && impl_->is_gguf);

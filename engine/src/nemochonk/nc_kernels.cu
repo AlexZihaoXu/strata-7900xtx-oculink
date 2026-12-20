@@ -640,6 +640,17 @@ void nc_add_f32_from_host(float* dst, const float* h_src, int64_t n, cudaStream_
     k_add_f32x4<<<(int)((n / 4 + 255) / 256), 256, 0, stream>>>(reinterpret_cast<float4*>(dst), reinterpret_cast<const float4*>(h_src), n / 4);
 }
 
+__global__ void k_copy_u32(uint32_t* __restrict__ dst, const uint32_t* __restrict__ src, int64_t n) {
+    const int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) dst[i] = src[i];
+}
+
+// Small uploads read by the shader, so they do not queue behind bulk copies on the copy engine. bytes % 4 == 0.
+void nc_upload_from_host(void* dst, const void* h_src, size_t bytes, cudaStream_t stream) {
+    const int64_t n = (int64_t)(bytes / 4);
+    k_copy_u32<<<(int)((n + 255) / 256), 256, 0, stream>>>(static_cast<uint32_t*>(dst), static_cast<const uint32_t*>(h_src), n);
+}
+
 void nc_add_f32(float* dst, const float* src, int64_t n, cudaStream_t stream) {
     k_add_f32<<<(int)((n + 255) / 256), 256, 0, stream>>>(dst, src, n);
 }
