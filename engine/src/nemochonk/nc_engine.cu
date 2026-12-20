@@ -4035,40 +4035,90 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
                                 + cfg_.gdp_n_v_heads + cfg_.gdp_n_v_heads * cfg_.gdp_num_householder;
         const int dsa_fused_dim = cfg_.n_heads * cfg_.head_dim + 2 * cfg_.n_kv_heads * cfg_.head_dim
                                 + cfg_.dsa_head_dim + cfg_.dsa_n_heads;
-        if (!(g.d_gdp_fused     = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * gdp_fused_dim, err))) return false;
-        if (!(g.d_dsa_fused     = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * dsa_fused_dim, err))) return false;
-        if (!(g.d_gdp_q         = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * cfg_.gdp_q_dim(), err))) return false;
-        if (!(g.d_gdp_k         = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * cfg_.gdp_k_dim(), err))) return false;
-        if (!(g.d_gdp_v         = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * cfg_.gdp_v_dim(), err))) return false;
-        if (!(g.d_gdp_q_c       = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * cfg_.gdp_q_dim(), err))) return false;
-        if (!(g.d_gdp_k_c       = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * cfg_.gdp_k_dim(), err))) return false;
-        if (!(g.d_gdp_v_c       = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * cfg_.gdp_v_dim(), err))) return false;
-        if (!(g.d_gdp_gate      = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * cfg_.gdp_o_dim(), err))) return false;
-        if (!(g.d_gdp_decay     = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * cfg_.gdp_n_v_heads, err))) return false;
-        if (!(g.d_gdp_beta      = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * cfg_.gdp_n_v_heads * cfg_.gdp_num_householder, err))) return false;
-        if (!(g.d_gdp_o         = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * cfg_.gdp_o_dim(), err))) return false;
-        if (!(g.d_gdp_onorm     = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * cfg_.gdp_o_dim(), err))) return false;
+        // STRATA_MXFP4_ONLY=1: every expert is MXFP4 (checked after loading), so K-quant scratch is not needed and launches can be split.
+        const bool mx_only = nc_env_int("STRATA_MXFP4_ONLY", 0) && nc_expert_tc_ok(g.sm_version);
+        g.moe_task_cap = mx_only ? std::min<size_t>((size_t)Tmax * K, 16384) : 0;
+        // Mixers, dense and shared layers and the GPU experts run one after another on g.stream and keep nothing in their scratch, so they can
+        // share one area (STRATA_SHARE_SCRATCH=0 gives each its own). With T == 1 the GDP convolution still reads d_gdp_fused, so its outputs start
+        // one row further; for T > 1 the fused rows are dead once they are split.
+        if (nc_env_int("STRATA_SHARE_SCRATCH", 1)) {
+            constexpr size_t B = sizeof(__nv_bfloat16);
+            const size_t t = (size_t)Tmax;
+            std::vector<std::pair<void**, size_t>> at;
+            size_t off = 0, area = 0;
+            auto put = [&](auto*& p, size_t bytes) { at.push_back({reinterpret_cast<void**>(&p), off}); off += (bytes + 4095) & ~(size_t)4095; area = std::max(area, off); };
+            put(g.d_gdp_fused, (size_t)gdp_fused_dim * B);
+            put(g.d_gdp_q_c, t * cfg_.gdp_q_dim() * B);
+            put(g.d_gdp_k_c, t * cfg_.gdp_k_dim() * B);
+            put(g.d_gdp_v_c, t * cfg_.gdp_v_dim() * B);
+            off = std::max(off, (t * gdp_fused_dim * B + 4095) & ~(size_t)4095);
+            put(g.d_gdp_q, t * cfg_.gdp_q_dim() * B);
+            put(g.d_gdp_k, t * cfg_.gdp_k_dim() * B);
+            put(g.d_gdp_v, t * cfg_.gdp_v_dim() * B);
+            put(g.d_gdp_gate, t * cfg_.gdp_o_dim() * B);
+            put(g.d_gdp_decay, t * cfg_.gdp_n_v_heads * B);
+            put(g.d_gdp_beta, t * cfg_.gdp_n_v_heads * cfg_.gdp_num_householder * B);
+            put(g.d_gdp_o, t * cfg_.gdp_o_dim() * B);
+            put(g.d_gdp_onorm, t * cfg_.gdp_o_dim() * B);
+            off = 0;
+            put(g.d_dsa_fused, t * dsa_fused_dim * B);
+            put(g.d_dsa_q, t * cfg_.n_heads * cfg_.head_dim * B);
+            put(g.d_dsa_k, t * cfg_.head_dim * B);
+            put(g.d_dsa_v, t * cfg_.head_dim * B);
+            put(g.d_dsa_o, t * cfg_.n_heads * cfg_.head_dim * B);
+            put(g.d_idx_qin, t * H * B);
+            put(g.d_idx_q, t * cfg_.dsa_n_heads * cfg_.dsa_head_dim * B);
+            put(g.d_idx_k, t * cfg_.dsa_head_dim * B);
+            put(g.d_idx_kn, t * cfg_.dsa_head_dim * B);
+            put(g.d_idx_w, t * cfg_.dsa_n_heads * B);
+            put(g.d_idx_topk, t * cfg_.dsa_topk * sizeof(int32_t));
+            put(g.d_attn_split_o, std::max<size_t>(t, 64) * cfg_.n_heads * cfg_.head_dim * sizeof(float));
+            put(g.d_attn_split_ml, std::max<size_t>(t, 64) * cfg_.n_heads * 2 * sizeof(float));
+            off = 0;
+            put(g.d_dense_inter, t * cfg_.hidden_dim * B);
+            off = 0;
+            put(g.d_shared_inter, t * I * B);
+            off = 0;
+            put(g.d_moe_inter, (mx_only ? g.moe_task_cap : t * K) * I * B);
+            uint8_t* base = g.dev_alloc<uint8_t>(area, err);
+            if (!base) return false;
+            for (auto& [p, o] : at) *p = base + o;
+            std::fprintf(stderr, "[nc]   Shared work area: %.0f MiB for %d tokens per chunk\n", (double)area / (1 << 20), Tmax);
+        }
+        if (!g.d_gdp_fused && !(g.d_gdp_fused = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * gdp_fused_dim, err))) return false;
+        if (!g.d_dsa_fused && !(g.d_dsa_fused = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * dsa_fused_dim, err))) return false;
+        if (!g.d_gdp_q && !(g.d_gdp_q = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * cfg_.gdp_q_dim(), err))) return false;
+        if (!g.d_gdp_k && !(g.d_gdp_k = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * cfg_.gdp_k_dim(), err))) return false;
+        if (!g.d_gdp_v && !(g.d_gdp_v = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * cfg_.gdp_v_dim(), err))) return false;
+        if (!g.d_gdp_q_c && !(g.d_gdp_q_c = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * cfg_.gdp_q_dim(), err))) return false;
+        if (!g.d_gdp_k_c && !(g.d_gdp_k_c = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * cfg_.gdp_k_dim(), err))) return false;
+        if (!g.d_gdp_v_c && !(g.d_gdp_v_c = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * cfg_.gdp_v_dim(), err))) return false;
+        if (!g.d_gdp_gate && !(g.d_gdp_gate = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * cfg_.gdp_o_dim(), err))) return false;
+        if (!g.d_gdp_decay && !(g.d_gdp_decay = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * cfg_.gdp_n_v_heads, err))) return false;
+        if (!g.d_gdp_beta && !(g.d_gdp_beta = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * cfg_.gdp_n_v_heads * cfg_.gdp_num_householder, err))) return false;
+        if (!g.d_gdp_o && !(g.d_gdp_o = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * cfg_.gdp_o_dim(), err))) return false;
+        if (!g.d_gdp_onorm && !(g.d_gdp_onorm = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * cfg_.gdp_o_dim(), err))) return false;
 
-        if (!(g.d_dsa_q         = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * cfg_.n_heads * cfg_.head_dim, err))) return false;
-        if (!(g.d_dsa_k         = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * cfg_.head_dim, err))) return false;
-        if (!(g.d_dsa_v         = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * cfg_.head_dim, err))) return false;
-        if (!(g.d_dsa_o         = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * cfg_.n_heads * cfg_.head_dim, err))) return false;
-        if (!(g.d_idx_qin       = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * H, err))) return false;
-        if (!(g.d_idx_q         = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * cfg_.dsa_n_heads * cfg_.dsa_head_dim, err))) return false;
-        if (!(g.d_idx_k         = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * cfg_.dsa_head_dim, err))) return false;
-        if (!(g.d_idx_kn        = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * cfg_.dsa_head_dim, err))) return false;
-        if (!(g.d_idx_w         = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * cfg_.dsa_n_heads, err))) return false;
+        if (!g.d_dsa_q && !(g.d_dsa_q = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * cfg_.n_heads * cfg_.head_dim, err))) return false;
+        if (!g.d_dsa_k && !(g.d_dsa_k = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * cfg_.head_dim, err))) return false;
+        if (!g.d_dsa_v && !(g.d_dsa_v = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * cfg_.head_dim, err))) return false;
+        if (!g.d_dsa_o && !(g.d_dsa_o = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * cfg_.n_heads * cfg_.head_dim, err))) return false;
+        if (!g.d_idx_qin && !(g.d_idx_qin = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * H, err))) return false;
+        if (!g.d_idx_q && !(g.d_idx_q = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * cfg_.dsa_n_heads * cfg_.dsa_head_dim, err))) return false;
+        if (!g.d_idx_k && !(g.d_idx_k = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * cfg_.dsa_head_dim, err))) return false;
+        if (!g.d_idx_kn && !(g.d_idx_kn = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * cfg_.dsa_head_dim, err))) return false;
+        if (!g.d_idx_w && !(g.d_idx_w = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * cfg_.dsa_n_heads, err))) return false;
         const size_t idx_tile_rows = (size_t)std::min(Tmax, GpuCtx::IDX_TILE);
         if (!(g.d_idx_scores       = g.dev_alloc<float>(idx_tile_rows * (size_t)opts.max_ctx, err))) return false;
         g.idx_score_elems = idx_tile_rows * (size_t)opts.max_ctx;
         if (!(g.d_idx_topk_scratch = g.dev_alloc<uint32_t>((size_t)2052 + (size_t)opts.max_ctx, err))) return false;
-        if (!(g.d_idx_topk         = g.dev_alloc<int32_t>((size_t)Tmax * cfg_.dsa_topk, err))) return false;
+        if (!g.d_idx_topk && !(g.d_idx_topk = g.dev_alloc<int32_t>((size_t)Tmax * cfg_.dsa_topk, err))) return false;
         const size_t max_split_slots = std::max<size_t>((size_t)Tmax, 64u);
-        if (!(g.d_attn_split_o  = g.dev_alloc<float>(max_split_slots * cfg_.n_heads * cfg_.head_dim, err))) return false;
-        if (!(g.d_attn_split_ml = g.dev_alloc<float>(max_split_slots * cfg_.n_heads * 2, err))) return false;
+        if (!g.d_attn_split_o && !(g.d_attn_split_o = g.dev_alloc<float>(max_split_slots * cfg_.n_heads * cfg_.head_dim, err))) return false;
+        if (!g.d_attn_split_ml && !(g.d_attn_split_ml = g.dev_alloc<float>(max_split_slots * cfg_.n_heads * 2, err))) return false;
 
-        if (!(g.d_dense_inter   = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * cfg_.hidden_dim, err))) return false;
-        if (!(g.d_shared_inter  = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * I, err))) return false;
+        if (!g.d_dense_inter && !(g.d_dense_inter = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * cfg_.hidden_dim, err))) return false;
+        if (!g.d_shared_inter && !(g.d_shared_inter = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * I, err))) return false;
         if (!(g.d_router_logits = g.dev_alloc<float>((size_t)Tmax * cfg_.num_experts, err))) return false;
         if (!(g.d_topk_ids      = g.dev_alloc<int32_t>((size_t)Tmax * K, err))) return false;
         if (!(g.d_topk_wts      = g.dev_alloc<float>((size_t)Tmax * K, err))) return false;
@@ -4077,10 +4127,7 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         if (!(g.d_latent_accum  = g.dev_alloc<float>((size_t)Tmax * L, err))) return false;
         if (!(g.d_latent_cpu_in = g.dev_alloc<float>((size_t)Tmax * L, err))) return false;
         if (!(g.d_latent_normed = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * L, err))) return false;
-        // STRATA_MXFP4_ONLY=1: every expert is MXFP4 (checked after loading), so K-quant scratch is not needed and launches can be split.
-        const bool mx_only = nc_env_int("STRATA_MXFP4_ONLY", 0) && nc_expert_tc_ok(g.sm_version);
-        g.moe_task_cap = mx_only ? std::min<size_t>((size_t)Tmax * K, 16384) : 0;
-        if (!(g.d_moe_inter     = g.dev_alloc<__nv_bfloat16>((mx_only ? g.moe_task_cap : (size_t)Tmax * K) * I, err))) return false;
+        if (!g.d_moe_inter && !(g.d_moe_inter = g.dev_alloc<__nv_bfloat16>((mx_only ? g.moe_task_cap : (size_t)Tmax * K) * I, err))) return false;
 
         if (!(g.d_w1_ptrs  = g.dev_alloc<const uint8_t*>((size_t)Tmax * K, err))) return false;
         if (!(g.d_s1_ptrs  = g.dev_alloc<const uint8_t*>((size_t)Tmax * K, err))) return false;
