@@ -975,11 +975,20 @@ inline int run_openai_http_server(NcEngine& engine,
         {
             bool img_ok = true;
             int status = 500;
+            bool fetched = false;
             for (size_t k = 0; k < images.size() && img_ok; ++k) {
                 const int pos = image_pos[k], n = images[k].geom.tokens;
                 if (pos + n <= cache_n) continue;
                 const auto ti = std::chrono::steady_clock::now();
                 if (!engine.image_prepare(images[k], err)) { img_ok = false; status = 400; err = "image " + std::to_string(k + 1) + ": " + err; break; }
+                static const bool prefetch_on = [] { const char* v = std::getenv("STRATA_MMPROJ_PREFETCH"); return !v || std::atoi(v) != 0; }();
+                if (!fetched && prefetch_on) {   // the projector file into the page cache, outside the turn
+                    double pf_ms = 0.0;
+                    size_t pf_bytes = 0;
+                    if (!engine.image_prefetch(pf_ms, pf_bytes, err)) { img_ok = false; break; }
+                    if (pf_bytes) std::fprintf(stderr, "[mmproj] prefetch: %.0f MiB read in %.0f ms\n", (double)pf_bytes / (1 << 20), pf_ms);
+                    fetched = true;
+                }
                 img_ok = eng.encode_image(images[k], img_rows[k], err);
                 std::vector<float>().swap(images[k].chw);
                 images_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ti).count();

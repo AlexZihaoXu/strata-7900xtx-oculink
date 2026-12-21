@@ -275,6 +275,10 @@ public:
     bool inspect(NcImage& img, std::string& err) const;
     // Decodes the pixels and prepares them (img.chw). CPU only; call it outside the engine's turn.
     bool prepare(NcImage& img, std::string& err) const;
+    // File mode: reads the weights' pages that are not in the page cache yet (4 threads, CPU only). Call it outside the
+    // engine's turn, so that encode() finds the file cached and the other conversation waits only for the GPU work.
+    // Nothing to do in pinned mode.
+    bool prefetch(double& ms, size_t& read_bytes, std::string& err) const;
     // GPU scratch for one image of this size, in bytes.
     size_t scratch_bytes(const NcImageGeom& g) const;
     // Encodes a prepared image: out = geom.tokens rows of projection_dim BF16 ([IMG_BREAK] rows included, [IMG_END]
