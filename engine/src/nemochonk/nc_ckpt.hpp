@@ -106,9 +106,11 @@ struct Identity {
 Identity make_identity(const IdentityFields& f);
 
 // Kind of checkpoint (why it was made).
-// turn: a message starts here; prompt: end of a prompt; answer: end of a written answer; chunk: every --ckpt-chunk
-// tokens inside a long prompt or answer.
-enum class NodeKind : uint32_t { turn = 0, prompt = 1, manual = 2, answer = 3, chunk = 4 };
+// turn: a user message starts or ends here; prompt: end of a prompt; answer: end of a written answer; chunk: every
+// --ckpt-chunk tokens inside a long prompt or answer; shared: end of the system prompt and tool list (the start of the
+// first message, shared by sessions and subagents and kept through compaction); message: another message starts here
+// (assistant, tool results).
+enum class NodeKind : uint32_t { turn = 0, prompt = 1, manual = 2, answer = 3, chunk = 4, shared = 5, message = 6 };
 
 struct NodeMeta {
     Id128 id, parent;                 // parent zero <=> root (pos0 == 0)
@@ -196,7 +198,34 @@ struct NodeInfo {
     bool pinned = false;
     uint64_t kv_bytes = 0, state_bytes = 0;
     int64_t last_use = 0;             // unix seconds (file mtime of the .kv file)
+    uint64_t use_seq = 0;             // use order (LRU): from the mtimes at open, then every add and touch
     std::vector<Id128> children;
+};
+
+// Which recurrent states to keep (Store::thin). A "tip" is a leaf node: the newest point of a branch. Tips are taken
+// newest first (use order); a tip's own part is its chain up to the first node a newer tip already covers, or up to a
+// shared start (what lies above a shared start is never a rollback target).
+// - every tip keeps its own state;
+// - a tip is superseded when its own part ends at a node of a newer tip (not a shared start) at most `supersede`
+//   tokens back: a regenerated answer, an edited message, a prompt end the next request does not repeat. Superseded
+//   tips keep only their own state, and only the newest `keep_superseded` of them;
+// - every other tip keeps, along its own part: the newest `turn_points` states of kind turn or prompt (each user turn
+//   gives two: before and after the user message; one more for the newest prompt end, which with reasoning "none"
+//   sits after a [THINK][/THINK] the next request does not repeat), and states spaced by distance behind the tip: a state d tokens
+//   back (band [lo, 2 lo), lo = band, 2 band, 4 band, ...; d < band counts as the first band) stays when it is the
+//   deepest state in its cell of lo / per_band tokens. Cells sit at fixed positions, so a state kept for a far band
+//   was kept for every nearer one as the tip moved on: thinning never leaves a hole bigger than the cells. About
+//   per_band states per doubling of distance; up to `max_back` tokens back (0: no limit);
+// - shared and pinned states are always kept.
+// The rest are dropped, and leaves left without a state are removed. A rollback of d tokens on the newest branch
+// re-reads at most about 2 d / per_band tokens (and at least up to a cell of band / per_band).
+struct ThinRule {
+    int turn_points = 17;
+    int64_t band = 2048;
+    int per_band = 4;
+    int64_t max_back = 0;
+    int64_t supersede = 16384;
+    int keep_superseded = 8;
 };
 
 struct Match {
@@ -241,15 +270,19 @@ public:
     bool open_kv(const Id128& node, Reader& r, std::string& err) const;
     bool open_state(const Id128& node, Reader& r, std::string& err) const;
 
-    bool touch(const Id128& node);                     // marks it used now (LRU)
+    bool touch(const Id128& node);                     // marks it and its shared-kind ancestors used now (LRU)
     bool pin(const Id128& node, bool on, std::string& err);
     bool remove(const Id128& node, std::string& err);  // the node and everything below it
     bool drop_state(const Id128& node, std::string& err);
-    // Removes least recently used unpinned leaves until the store is at most `max_bytes`. Returns bytes freed.
+    // Removes unpinned leaves until the store is at most `max_bytes`: leaves without a state first, then the least
+    // recently used. A shared start is touched with every use below it, so it goes after everything that needs it.
+    // Returns bytes freed.
     uint64_t evict(uint64_t max_bytes);
-    // Thins out the recurrent states along `node`'s chain (KV files stay): keeps the node's own state, the newest
-    // `keep_turn` states of message/prompt/answer points, the newest `keep_chunk` chunk states, and the deepest state
-    // in each `bucket` tokens. Returns states dropped.
+    // Drops the states `rule` does not keep (whole store), then removes leaves left without a state. KV rows stay
+    // while a kept state needs them. Returns states dropped.
+    int thin(const ThinRule& rule);
+    // The phase-2 rule, for comparison: along `node`'s chain keeps the node's own state, the newest `keep_turn` states
+    // of other non-chunk points, the newest `keep_chunk` chunk states, and the deepest state in each `bucket` tokens.
     int thin_states(const Id128& node, int keep_turn, int keep_chunk, int64_t bucket);
     uint64_t total_bytes() const;
     size_t node_count() const;
@@ -271,6 +304,7 @@ private:
     std::map<Id128, NodeInfo> nodes_;
     std::multimap<int64_t, Id128> by_pos1_;
     std::multiset<Id128> busy_;           // parents of saves in progress: not evicted
+    uint64_t seq_ = 0;
     std::vector<std::string> invalid_;
 };
 
@@ -298,8 +332,7 @@ bool load_state(const Store& s, const Id128& node,
 
 struct SaverOptions {
     uint64_t pool_bytes = 64ull << 30;  // evict down to this after each save
-    int keep_turn = 32, keep_chunk = 4;  // thin_states
-    int64_t bucket = 16384;
+    ThinRule rule;                      // Store::thin after each save
 };
 
 // One save point. The engine fills it on its own thread; the writer thread saves it.

@@ -341,7 +341,7 @@ bool decode_node_meta(const std::vector<uint8_t>& b, NodeMeta& m, std::string& e
     r.created_unix = c.i64();
     const uint64_t n = c.u64();
     if (!c.ok) { err = "node metadata too short"; return false; }
-    if (kind > (uint32_t)NodeKind::chunk) { err = "unknown node kind"; return false; }
+    if (kind > (uint32_t)NodeKind::message) { err = "unknown node kind"; return false; }
     r.kind = (NodeKind)kind;
     if (r.pos0 < 0 || r.pos1 <= r.pos0 || (uint64_t)(r.pos1 - r.pos0) != n) { err = "node token range does not match its count"; return false; }
     if (n > (b.size() - c.at) / 4 || c.at + n * 4 != b.size()) { err = "node token list does not match the metadata size"; return false; }
@@ -767,6 +767,13 @@ bool Store::scan(std::string& err) {
             if (it != nodes_.end()) it->second.pinned = true;
         }
     }
+    // use order from the file times (ties: the shallower one counts as older)
+    std::vector<NodeInfo*> order;
+    for (auto& [id, ni] : nodes_) order.push_back(&ni);
+    std::sort(order.begin(), order.end(), [](const NodeInfo* a, const NodeInfo* b) {
+        return a->last_use != b->last_use ? a->last_use < b->last_use : a->meta.pos1 < b->meta.pos1;
+    });
+    for (NodeInfo* ni : order) ni->use_seq = ++seq_;
     return true;
 }
 
@@ -846,6 +853,7 @@ bool Store::add_node(const Id128& parent, int64_t pos0, const int32_t* all_token
     ni.meta = std::move(m);
     ni.kv_bytes = bytes;
     ni.last_use = now_unix();
+    ni.use_seq = ++seq_;
     const Id128 id = ni.meta.id;
     nodes_.emplace(id, std::move(ni));
     by_pos1_.emplace(pos1, id);
@@ -957,8 +965,20 @@ bool Store::touch(const Id128& node) {
     std::lock_guard<std::mutex> l(mu_);
     auto it = nodes_.find(node);
     if (it == nodes_.end()) return false;
-    it->second.last_use = now_unix();
-    return ::utimensat(AT_FDCWD, path_of(node, ".kv").c_str(), nullptr, AT_SYMLINK_NOFOLLOW) == 0;
+    const int64_t now = now_unix();
+    const uint64_t seq = ++seq_;
+    bool ok = true;
+    for (Id128 c = node; !c.zero();) {
+        auto a = nodes_.find(c);
+        if (a == nodes_.end()) break;
+        if (c == node || a->second.meta.kind == NodeKind::shared) {
+            a->second.last_use = now;
+            a->second.use_seq = seq;
+            ok &= ::utimensat(AT_FDCWD, path_of(c, ".kv").c_str(), nullptr, AT_SYMLINK_NOFOLLOW) == 0;
+        }
+        c = a->second.meta.parent;
+    }
+    return ok;
 }
 
 bool Store::pin(const Id128& node, bool on, std::string& err) {
@@ -1034,8 +1054,10 @@ uint64_t Store::evict(uint64_t max_bytes) {
         const NodeInfo* victim = nullptr;
         for (const auto& [id, ni] : nodes_) {
             if (ni.pinned || !ni.children.empty() || busy_.count(id)) continue;   // a node with children is needed by them
-            if (!victim || ni.last_use < victim->last_use ||
-                (ni.last_use == victim->last_use && ni.meta.pos1 < victim->meta.pos1)) victim = &ni;
+            // a leaf without a state is of no use (a restore needs a state at or above the KV it reads)
+            if (!victim || (!ni.has_state && victim->has_state) ||
+                (ni.has_state == victim->has_state && (ni.use_seq < victim->use_seq ||
+                 (ni.use_seq == victim->use_seq && ni.meta.pos1 < victim->meta.pos1)))) victim = &ni;
         }
         if (!victim) break;
         const uint64_t b = victim->kv_bytes + victim->state_bytes;
@@ -1070,6 +1092,75 @@ int Store::thin_states(const Id128& node, int keep_turn, int keep_chunk, int64_t
         ni.has_state = false;
         ni.state_bytes = 0;
         ++dropped;
+    }
+    return dropped;
+}
+
+int Store::thin(const ThinRule& rule) {
+    std::lock_guard<std::mutex> l(mu_);
+    std::vector<const NodeInfo*> tips;
+    for (const auto& [id, ni] : nodes_) if (ni.children.empty()) tips.push_back(&ni);
+    std::sort(tips.begin(), tips.end(), [](const NodeInfo* a, const NodeInfo* b) {
+        return a->use_seq != b->use_seq ? a->use_seq > b->use_seq : a->meta.pos1 > b->meta.pos1;
+    });
+    std::set<Id128> keep, seen;
+    int superseded = 0;
+    std::vector<const NodeInfo*> own;   // the tip's own part: up to a node a newer tip uses, or a shared start
+    for (const NodeInfo* t : tips) {
+        const int64_t tip = t->meta.pos1;
+        own.clear();
+        const NodeInfo* stop = nullptr;
+        for (Id128 c = t->meta.id; !c.zero();) {
+            const NodeInfo& ni = nodes_.at(c);
+            if (seen.count(c) || ni.meta.kind == NodeKind::shared) { stop = &ni; break; }
+            own.push_back(&ni);
+            c = ni.meta.parent;
+        }
+        for (const NodeInfo* ni : own) seen.insert(ni->meta.id);
+        for (Id128 c = stop ? stop->meta.id : Id128{}; !c.zero() && seen.insert(c).second;) c = nodes_.at(c).meta.parent;
+        if (stop && stop->meta.kind != NodeKind::shared && tip - stop->meta.pos1 <= rule.supersede) {
+            if (superseded++ < rule.keep_superseded) keep.insert(t->meta.id);
+            continue;
+        }
+        keep.insert(t->meta.id);
+        int turns = 0;
+        std::set<std::pair<int64_t, int64_t>> cells;   // (cell size, cell index)
+        const int64_t band = std::max<int64_t>(rule.band, 2);
+        const int64_t per = std::max(1, rule.per_band);
+        for (size_t i = 1; i < own.size(); ++i) {   // deepest first, the tip itself excluded
+            const NodeInfo& ni = *own[i];
+            if (!ni.has_state) continue;
+            const NodeKind k = ni.meta.kind;
+            if ((k == NodeKind::turn || k == NodeKind::prompt) && turns++ < rule.turn_points) keep.insert(ni.meta.id);
+            const int64_t d = tip - ni.meta.pos1;
+            if (rule.max_back > 0 && d > rule.max_back) continue;
+            int64_t lo = band;   // the band [lo, 2 lo) holding d; cells of lo / per tokens at fixed positions
+            while (lo <= d / 2 && lo < (int64_t(1) << 60)) lo *= 2;
+            const int64_t cell = std::max<int64_t>(1, lo / per);
+            if (cells.insert({cell, ni.meta.pos1 / cell}).second) keep.insert(ni.meta.id);
+        }
+    }
+    int dropped = 0;
+    std::vector<Id128> bare;   // leaves without a state
+    for (auto& [id, ni] : nodes_) {
+        if (ni.has_state && !ni.pinned && ni.meta.kind != NodeKind::shared && !keep.count(id)) {
+            if (::unlink(path_of(id, ".st").c_str()) != 0 && errno != ENOENT) continue;
+            ni.has_state = false;
+            ni.state_bytes = 0;
+            ++dropped;
+        }
+        if (!ni.has_state && ni.children.empty()) bare.push_back(id);
+    }
+    // they hold KV rows no kept state needs: remove them, and their parents when those become such leaves
+    while (!bare.empty()) {
+        const Id128 id = bare.back();
+        bare.pop_back();
+        auto it = nodes_.find(id);
+        if (it == nodes_.end() || it->second.has_state || it->second.pinned || !it->second.children.empty() ||
+            busy_.count(id)) continue;
+        const Id128 parent = it->second.meta.parent;
+        remove_locked(id);
+        if (!parent.zero()) bare.push_back(parent);
     }
     return dropped;
 }
@@ -1293,7 +1384,7 @@ bool Saver::save(SaveJob& j, std::string& err) {
     }
     if (!ok) return false;
     store_.touch(out);
-    const int thinned = store_.thin_states(out, opt_.keep_turn, opt_.keep_chunk, opt_.bucket);
+    const int thinned = store_.thin(opt_.rule);
     const uint64_t freed = store_.evict(opt_.pool_bytes);
     std::lock_guard<std::mutex> l(m_);
     st_.nodes += wrote_node;

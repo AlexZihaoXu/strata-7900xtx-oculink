@@ -1,14 +1,20 @@
 // engine/src/nemochonk/nc_ckpt_test.cpp - CPU tests of the checkpoint files and store (nc_ckpt.hpp).
 // Usage: nc_ckpt_test [scratch folder]   (default: $TMPDIR or /tmp). Creates and removes its own subfolder.
 #include "nc_ckpt.hpp"
+#include "nc_ckpt_splits.hpp"
 
 #include "strata/core/conversation_file.hpp"   // session_hash64, to forge a header in one test
 
 #include <cerrno>
+#include <cmath>
+#include <deque>
+#include <random>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <algorithm>
 #include <filesystem>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -542,9 +548,9 @@ static void test_saver(const std::string& root) {
     std::vector<std::vector<uint8_t>> mem(2, std::vector<uint8_t>(sb));
     SaverOptions o;
     o.pool_bytes = 1ull << 40;
-    o.keep_turn = 2;
-    o.keep_chunk = 1;
-    o.bucket = 0;
+    o.rule.turn_points = 1;   // 100 (turn) stays; d < 2000: cells of 500 tokens, the deepest state of each stays
+    o.rule.band = 1000;
+    o.rule.supersede = 100;   // the branch 250 -> 330 is superseded by the newer 450, the main chain is not
     auto state_of = [&](const std::vector<int32_t>& t) {   // a state that depends on every token
         std::vector<uint8_t> st(sb);
         const Id128 h = prefix_hash(t.data(), t.size());
@@ -602,7 +608,7 @@ static void test_saver(const std::string& root) {
         CHECK(m.pos == 450 && m.state_pos == 450);
         m = s.find(br.data(), (int64_t)br.size(), (int64_t)br.size());
         CHECK(m.pos == 330 && m.state_pos == 330);
-        // thinning on the main chain: keep 450 (own), turn 100 (2 newest turns: 450, 100), chunk 400; drop chunk 250
+        // thinning on the main chain: keep 450 (own), turn 100, 400 (deepest in cell [0, 500)); drop chunk 250
         auto has_state_at = [&](const std::vector<int32_t>& t, int64_t pos) {
             const Match x = s.find(t.data(), pos, pos);
             return x.pos == pos && x.state_pos == pos;
@@ -659,6 +665,517 @@ static void test_saver(const std::string& root) {
     }
 }
 
+// ---- the keep rule (Store::thin) on small hand-made trees
+
+static void test_thin(const std::string& root) {
+    const Geometry g = small_geo();
+    StoreOptions so;
+    so.min_free_bytes = 0;
+    so.durable = false;
+    std::string err;
+    Store s;
+    CHECK(s.open(root, ident("all:6", g), g, so, err));
+    const PayloadFn zero = [](uint64_t, void* d, size_t n, std::string&) { std::memset(d, 0, n); return true; };
+    std::vector<int32_t> a = toks(4000, 1), b = toks(4000, 2);
+    for (int i = 0; i < 300; ++i) b[(size_t)i] = a[(size_t)i];   // b shares a's first 300 tokens
+    auto save = [&](const std::vector<int32_t>& t, int64_t pos, NodeKind k) {
+        const Match m = s.find(t.data(), pos, pos);
+        Id128 out;
+        if (m.pos == pos) { out = m.node; if (m.state_pos != pos) CHECK(s.add_state(m.node, zero, err)); }
+        else CHECK(s.add_node(m.node, m.pos, t.data(), pos, k, zero, &zero, out, err));
+        s.touch(out);
+        return out;
+    };
+    auto state_at = [&](const std::vector<int32_t>& t, int64_t pos) {
+        const Match m = s.find(t.data(), pos, pos);
+        return m.pos == pos && m.state_pos == pos;
+    };
+    ThinRule r;
+    r.turn_points = 1;
+    r.band = 100;
+    r.per_band = 1;
+    r.supersede = 150;
+    r.keep_superseded = 1;
+    // a: shared 300, then points every 100 up to 1500; turns at 900 and 1200
+    save(a, 300, NodeKind::shared);
+    for (int64_t p = 400; p <= 1500; p += 100) save(a, p, p == 900 || p == 1200 ? NodeKind::turn : NodeKind::message);
+    s.thin(r);
+    // tip 1500, d = 1500 - pos: d < 200 cells of 100 (1400, 1300); [200, 400) cells of 200 (1200 is in 1300's cell);
+    // [400, 800) cells of 400 (1100); [800, 1600) cells of 800 (700); turn 1200 (the newest one); shared 300
+    for (int64_t p : {300, 700, 1100, 1200, 1300, 1400, 1500}) CHECK(state_at(a, p));
+    for (int64_t p : {400, 500, 600, 800, 900, 1000}) CHECK(!state_at(a, p));
+    // b: a second session on the same shared start (one node, two children)
+    const Id128 sh = s.find(a.data(), 300, 300).node;
+    save(b, 300, NodeKind::shared);
+    CHECK(s.find(b.data(), 300, 300).node == sh);
+    save(b, 800, NodeKind::message);
+    s.thin(r);
+    NodeInfo ni;
+    CHECK(s.get(sh, ni) && ni.children.size() == 2);
+    CHECK(state_at(a, 1500) && state_at(a, 1300) && state_at(b, 800));   // the other session keeps its states
+    // touching b's tip also marks the shared start as used: it is evicted only after both sessions
+    NodeInfo t1, t2;
+    CHECK(s.get(s.find(b.data(), 800, 800).node, t1) && s.get(sh, t2) && t2.use_seq == t1.use_seq);
+    // branches of a after 1400 (a regenerated answer): a's tip 1500 has 100 own tokens, superseded by c
+    std::vector<int32_t> c = a;
+    for (size_t i = 1400; i < c.size(); ++i) c[i] = 70000 + (int32_t)i;
+    save(c, 1550, NodeKind::message);
+    s.thin(r);
+    CHECK(state_at(a, 1500));                  // superseded, but the newest superseded tip keeps its own state
+    std::vector<int32_t> d = a;
+    for (size_t i = 1400; i < d.size(); ++i) d[i] = 80000 + (int32_t)i;
+    save(d, 1700, NodeKind::message);
+    s.thin(r);
+    // tips by use: d 1700, c 1550 (superseded by d: 150 own tokens), a 1500 (superseded, the second one: dropped)
+    CHECK(state_at(d, 1700) && state_at(c, 1550) && !state_at(a, 1500));
+    CHECK(s.find(a.data(), 1500, 1500).pos == 1400);   // a's leaf 1400..1500 had no state left: removed
+    // eviction: leaves by use; the shared start goes after everything that needs it
+    const uint64_t before = s.total_bytes();
+    s.evict(before - 1);
+    CHECK(s.find(b.data(), 800, 800).pos == 300);   // b's tip was the least recently used leaf
+    s.evict(0);
+    CHECK(s.node_count() == 0);
+}
+
+// ---- simulated clients: the states the keep rule keeps, and the tokens a rollback re-reads (phase-2 rule vs new)
+
+namespace sim {
+constexpr int32_t BOS = 1, EOS = 2, INST = 3, INST_END = 4, TR = 7, TRE = 8, SYS = 17, SYS_END = 18, THINK = 34,
+                  THINK_END = 35;
+constexpr uint64_t kKvTok = 6400, kState = 28416000;   // NemoChonk-Nano-95B-A7B sizes
+
+struct Msg { int role; int len; uint64_t seed; };   // role 0 user, 1 assistant, 2 tool results; len: content tokens
+struct Conv { int sys = 0; uint64_t sys_seed = 1; std::vector<Msg> m; };
+
+static int32_t word(uint64_t seed, uint64_t i) {
+    uint64_t x = seed * 0x9E3779B97F4A7C15ull + (i + 1) * 0xBF58476D1CE4E5B9ull;
+    x ^= x >> 31; x *= 0x94D049BB133111EBull; x ^= x >> 29;
+    return 1000 + (int32_t)(x % 100000);
+}
+static void put(std::vector<int32_t>& t, const Msg& m) {
+    if (m.role == 0) t.push_back(INST);
+    if (m.role == 2) t.push_back(TR);
+    for (int i = 0; i < m.len; ++i) t.push_back(word(m.seed, (uint64_t)i));
+    t.push_back(m.role == 0 ? INST_END : m.role == 1 ? EOS : TRE);
+}
+// The history as the client sends it (no generation suffix); `starts`: each message's first position.
+static std::vector<int32_t> render(const Conv& c, std::vector<int64_t>* starts = nullptr) {
+    std::vector<int32_t> t = {BOS, SYS};
+    for (int i = 0; i < c.sys; ++i) t.push_back(word(c.sys_seed, (uint64_t)i));
+    t.push_back(SYS_END);
+    for (const Msg& m : c.m) {
+        if (starts) starts->push_back((int64_t)t.size());
+        put(t, m);
+    }
+    return t;
+}
+static std::vector<int32_t> prompt_of(const Conv& c) {   // reasoning "none": [THINK][/THINK] after a non-assistant end
+    std::vector<int32_t> t = render(c);
+    if (c.m.empty() || c.m.back().role != 1) { t.push_back(THINK); t.push_back(THINK_END); }
+    return t;
+}
+
+struct Session {
+    std::vector<int32_t> live;                         // what the slot holds
+    std::deque<std::pair<int64_t, Id128>> ring;        // the prefix checkpoint ring (positions and prefix hashes)
+    int64_t last_save = 0;
+};
+
+// The engine and server as far as save points go (nc_http_server.hpp, nc_engine.cu ckpt_*), with Saver::save
+// done inline. per_band > 0: new splits and Store::thin; 0: the phase-2 split and thin_states(32, 4, 16384).
+struct Engine {
+    Store& s;
+    bool fresh;
+    ThinRule rule;
+    int chunk = 2048, max_chunk = 4096, min_piece = 512, msgs = 4;
+    uint64_t points = 0;
+    PayloadFn zero = [](uint64_t, void* d, size_t n, std::string&) { std::memset(d, 0, n); return true; };
+
+    Engine(Store& st, int per_band) : s(st), fresh(per_band > 0) { rule.per_band = std::max(1, per_band); }
+
+    void point(Session& ss, const std::vector<int32_t>& t, int64_t pos, NodeKind k) {
+        if (pos < 16 || pos == ss.last_save) return;
+        ss.last_save = pos;
+        ++points;
+        std::string err;
+        const Match m = s.find(t.data(), pos, pos);
+        Id128 out;
+        if (m.pos == pos) {
+            out = m.node;
+            if (m.state_pos != pos) CHECK(s.add_state(m.node, zero, err));
+        } else {
+            CHECK(s.add_node(m.node, m.pos, t.data(), pos, k, zero, &zero, out, err));
+        }
+        s.touch(out);
+        if (fresh) s.thin(rule);
+        else s.thin_states(out, 32, 4, 16384);
+    }
+    void ring_add(Session& ss, const std::vector<int32_t>& t, int64_t pos) {
+        ss.ring.push_back({pos, prefix_hash(t.data(), (size_t)pos)});
+        if (ss.ring.size() > 4) ss.ring.pop_front();
+    }
+    void forward(Session& ss, const std::vector<int32_t>& t, int64_t a, int64_t b) {   // ckpt_tick at inner chunk ends
+        for (int64_t p = a; p < b;) {
+            const int64_t q = std::min<int64_t>(b, p + max_chunk);
+            if (q < b && q >= ss.last_save + chunk) point(ss, t, q, NodeKind::chunk);
+            p = q;
+        }
+    }
+    // One request. disk: tokens loaded from disk (0: none); prefill: tokens read.
+    void request(Session& ss, const std::vector<int32_t>& prompt, const std::vector<int32_t>& answer,
+                 int64_t* disk = nullptr, int64_t* prefill = nullptr) {
+        const int64_t L = (int64_t)prompt.size(), max_match = L - 1;
+        int64_t have = 0;
+        if ((int64_t)ss.live.size() <= max_match && !ss.live.empty() &&
+            std::equal(ss.live.begin(), ss.live.end(), prompt.begin())) {
+            have = (int64_t)ss.live.size();
+        } else {
+            for (const auto& r : ss.ring)
+                if (r.first <= max_match && r.first > have && prefix_hash(prompt.data(), (size_t)r.first) == r.second) have = r.first;
+        }
+        const Match m = s.find(prompt.data(), max_match, max_match);
+        int64_t from_disk = 0;
+        if (m.state_pos >= have + 64) {
+            from_disk = have = m.state_pos;
+            s.touch(m.node);
+            if (m.state_node != m.node) s.touch(m.state_node);
+        }
+        if (disk) *disk = from_disk;
+        if (prefill) *prefill = L - have;
+        ss.last_save = std::min(ss.last_save, have);
+        int64_t legacy = 0;
+        for (int64_t i = L - 2; i > have; --i)
+            if (prompt[(size_t)i] == INST_END || prompt[(size_t)i] == EOS) { legacy = i + 1; break; }
+        const int64_t end_msg = (prompt[(size_t)L - 2] == THINK && prompt[(size_t)L - 1] == THINK_END) ? L - 2 : L;
+        std::vector<std::pair<int, int>> splits;
+        if (fresh) {
+            const NcChatIds ci{EOS, INST, INST_END, TR, TRE, THINK, THINK_END};
+            splits = nc_ckpt_splits(prompt.data(), (int)L, (int)have, ci, min_piece, msgs);
+            if (legacy > have && legacy < L) {
+                bool in = false;
+                for (const auto& sp : splits) in |= sp.first == legacy;
+                if (!in) splits.push_back({(int)legacy, prompt[(size_t)legacy - 1] == INST_END ? 1 : 6});
+                std::sort(splits.begin(), splits.end());
+            }
+        } else if (legacy > have && legacy < L) {
+            splits.push_back({(int)legacy, 0});
+        }
+        int64_t at = have;
+        for (const auto& sp : splits) {
+            forward(ss, prompt, at, sp.first);
+            at = sp.first;
+            point(ss, prompt, at, (NodeKind)sp.second);
+            if (at == legacy || at == end_msg) ring_add(ss, prompt, at);
+        }
+        forward(ss, prompt, at, L);
+        point(ss, prompt, L, NodeKind::prompt);
+        ring_add(ss, prompt, L);
+        std::vector<int32_t> live = prompt;
+        for (int32_t x : answer) {
+            live.push_back(x);
+            if ((int64_t)live.size() >= ss.last_save + chunk) point(ss, live, (int64_t)live.size(), NodeKind::chunk);
+        }
+        point(ss, live, (int64_t)live.size(), NodeKind::answer);
+        ring_add(ss, live, (int64_t)live.size());
+        ss.live = std::move(live);
+    }
+};
+
+struct Acc {
+    int64_t worst = -1;
+    double sum = 0;
+    int n = 0;
+    void add(int64_t v) { worst = std::max(worst, v); sum += (double)v; ++n; }
+    std::string str() const {
+        if (!n) return "-";
+        char b[64];
+        std::snprintf(b, sizeof b, "%lld / %.0f", (long long)worst, sum / n);
+        return b;
+    }
+};
+constexpr int kDists = 9;   // 1k .. 256k
+struct Report {
+    Acc turns, dist[kDists], special;
+    size_t nodes = 0, states = 0;
+    uint64_t real_bytes = 0;
+    uint64_t points = 0;
+};
+static int64_t reread(const Store& s, const std::vector<int32_t>& h, int64_t t) {
+    const Match m = s.find(h.data(), t, t);
+    return t - m.state_pos;
+}
+static void measure_dist(const Store& s, const std::vector<int32_t>& h, int64_t floor, Report& r) {
+    for (int i = 0; i < kDists; ++i) {
+        const int64_t t = (int64_t)h.size() - (1024ll << i);
+        if (t >= floor) r.dist[i].add(reread(s, h, t));
+    }
+}
+static void finish(const Store& s, Report& r, const Engine& e) {
+    r.nodes = s.node_count();
+    r.states = 0;
+    r.real_bytes = 0;
+    for (const Id128& id : s.nodes()) {
+        NodeInfo ni;
+        if (!s.get(id, ni)) continue;
+        r.states += ni.has_state;
+        r.real_bytes += (uint64_t)(ni.meta.pos1 - ni.meta.pos0) * kKvTok + (ni.has_state ? kState : 0);
+    }
+    r.points = e.points;
+}
+static bool open_store(Store& s, const std::string& dir) {
+    StoreOptions so;
+    so.min_free_bytes = 0;
+    so.durable = false;
+    so.max_bytes = ~0ull;
+    std::string err;
+    const Geometry g = small_geo();
+    const bool ok = s.open(dir, ident("all:6", g), g, so, err);
+    if (!ok) std::fprintf(stderr, "sim store: %s\n", err.c_str());
+    return ok;
+}
+static int log_uniform(std::mt19937_64& rng, int lo, int hi) {
+    std::uniform_real_distribution<double> u(std::log((double)lo), std::log((double)hi));
+    return (int)std::exp(u(rng));
+}
+
+// Web chat: 1k system prompt, 150 turns (user 20-400 tokens, answers 100-2000), 10% regenerate, 15% edits of a
+// user message 1-20 turns back. special = tokens re-read from disk for the edits and regenerations.
+static Report chat(const std::string& dir, int fresh, bool edits = true) {
+    Report r;
+    Store s;
+    if (!open_store(s, dir)) { CHECK(false); return r; }
+    Engine e(s, fresh);
+    Session ss;
+    Conv c;
+    c.sys = 1000;
+    std::mt19937_64 rng(42);
+    std::uniform_real_distribution<double> u(0, 1);
+    uint64_t seed = 100;
+    for (int turn = 0; turn < 150; ++turn) {
+        std::vector<int64_t> starts;
+        const std::vector<int32_t> h = render(c, &starts);
+        std::vector<int64_t> users;
+        for (size_t i = 0; i < c.m.size(); ++i) if (c.m[i].role == 0) users.push_back(starts[i]);
+        for (int k = 1; k <= 8 && k <= (int)users.size(); ++k) r.turns.add(reread(s, h, users[users.size() - (size_t)k]));
+        measure_dist(s, h, c.sys + 3, r);
+        const double x = u(rng);
+        if (edits && turn > 2 && x < 0.10) {
+            c.m.pop_back();   // regenerate the last answer
+            r.special.add(reread(s, h, (int64_t)render(c).size()));
+        } else if (edits && turn > 2 && x < 0.25) {
+            const double y = u(rng);
+            const int back = y < 0.6 ? 1 : y < 0.85 ? 2 + (int)(u(rng) * 3) : 5 + (int)(u(rng) * 16);
+            const int k = std::min<int>(back, (int)users.size());
+            int seen = 0;
+            size_t cut = c.m.size();
+            for (size_t i = c.m.size(); i-- > 0;) if (c.m[i].role == 0 && ++seen == k) { cut = i; break; }
+            r.special.add(reread(s, h, starts[cut]));
+            c.m.resize(cut);
+            c.m.push_back({0, log_uniform(rng, 20, 400), ++seed});
+        } else {
+            c.m.push_back({0, log_uniform(rng, 20, 400), ++seed});
+        }
+        const Msg ans{1, log_uniform(rng, 100, 2000), ++seed};
+        std::vector<int32_t> at;
+        put(at, ans);
+        e.request(ss, prompt_of(c), at);
+        c.m.push_back(ans);
+    }
+    finish(s, r, e);
+    return r;
+}
+
+// A coding harness: 20k system prompt and tools; each request adds the assistant's tool calls (4-19 calls) and
+// their results (20-2500 tokens each), a user message every 8th request; compaction at 150k (history becomes one
+// 6k summary message), then on to 300k. "turns" = undo the last 1-8 requests. special = the tokens read for the
+// first request after compaction.
+static Report harness(const std::string& dir, int fresh) {
+    Report r;
+    Store s;
+    if (!open_store(s, dir)) { CHECK(false); return r; }
+    Engine e(s, fresh);
+    Session ss;
+    Conv c;
+    c.sys = 20000;
+    std::mt19937_64 rng(7);
+    uint64_t seed = 5000;
+    c.m.push_back({0, 400, ++seed});
+    std::vector<int64_t> ends;   // the history length each request was sent with (since compaction)
+    bool compacted = false, after = false;
+    for (int req = 0; req < 1000; ++req) {
+        const std::vector<int32_t> h = render(c);
+        if (!compacted && h.size() >= 150000) {
+            c.m.assign(1, {0, 6000, ++seed});
+            compacted = after = true;
+            ends.clear();
+            continue;
+        }
+        if (h.size() >= 300000) break;
+        ends.push_back((int64_t)h.size());
+        std::uniform_int_distribution<int> calls(4, 19);
+        const int k = calls(rng);
+        const Msg ans{1, k * log_uniform(rng, 30, 200), ++seed};
+        std::vector<int32_t> at;
+        put(at, ans);
+        int64_t disk = 0, prefill = 0;
+        e.request(ss, prompt_of(c), at, &disk, &prefill);
+        if (after) { r.special.add(prefill); after = false; }
+        c.m.push_back(ans);
+        {   // what the client holds now: rollbacks from here
+            const std::vector<int32_t> now = render(c);
+            for (int j = 1; j <= 8 && j <= (int)ends.size(); ++j) r.turns.add(reread(s, now, ends[ends.size() - (size_t)j]));
+            measure_dist(s, now, c.sys + 3, r);
+        }
+        for (int i = 0; i < k; ++i) c.m.push_back({2, log_uniform(rng, 20, 2500), ++seed});
+        if (req % 8 == 7) c.m.push_back({0, log_uniform(rng, 20, 300), ++seed});
+    }
+    finish(s, r, e);
+    return r;
+}
+
+// Two harness sessions on one 20k system prompt, taking turns, each to about 60k; then a restart (the store is
+// opened again) and a third session. special = tokens read for the first request of sessions 2 and 3.
+static Report two_sessions(const std::string& dir, int fresh) {
+    Report r;
+    std::mt19937_64 rng(11);
+    uint64_t seed = 9000;
+    Conv c[3];
+    for (int i = 0; i < 3; ++i) { c[i].sys = 20000; c[i].sys_seed = 77; c[i].m.push_back({0, 300, ++seed}); }
+    {
+        Store s;
+        if (!open_store(s, dir)) { CHECK(false); return r; }
+        Engine e(s, fresh);
+        Session ss[2];
+        for (int req = 0; req < 200; ++req) {
+            const int w = req % 2;
+            const std::vector<int32_t> h = render(c[w]);
+            if (h.size() >= 60000) break;
+            std::uniform_int_distribution<int> calls(4, 19);
+            const int k = calls(rng);
+            const Msg ans{1, k * log_uniform(rng, 30, 200), ++seed};
+            std::vector<int32_t> at;
+            put(at, ans);
+            int64_t disk = 0, prefill = 0;
+            e.request(ss[w], prompt_of(c[w]), at, &disk, &prefill);
+            if (req == 1) r.special.add(prefill);
+            c[w].m.push_back(ans);
+            measure_dist(s, render(c[w]), c[w].sys + 3, r);
+            for (int i = 0; i < k; ++i) c[w].m.push_back({2, log_uniform(rng, 20, 2500), ++seed});
+        }
+        if (fresh) {   // one node for the shared start, used by both sessions
+            const std::vector<int32_t> a = render(c[0]), b = render(c[1]);
+            const int64_t sh = c[0].sys + 3;
+            const Match ma = s.find(a.data(), sh, sh), mb = s.find(b.data(), sh, sh);
+            NodeInfo ni;
+            CHECK(ma.pos == sh && ma.state_pos == sh && ma.node == mb.node);
+            CHECK(s.get(ma.node, ni) && ni.meta.kind == NodeKind::shared && ni.children.size() == 2);
+        }
+        finish(s, r, e);
+    }
+    Store s;   // restart
+    if (!open_store(s, dir)) { CHECK(false); return r; }
+    Engine e(s, fresh);
+    Session cold;
+    std::vector<int32_t> at;
+    put(at, Msg{1, 300, ++seed});
+    int64_t disk = 0, prefill = 0;
+    e.request(cold, prompt_of(c[2]), at, &disk, &prefill);
+    r.special.add(prefill);
+    if (fresh) CHECK(disk == c[2].sys + 3);   // the shared start, loaded after the restart
+    return r;
+}
+
+static void print(const char* name, const std::vector<Report>& v, const char* special) {
+    auto gb = [](uint64_t b) { char x[32]; std::snprintf(x, sizeof x, "%.1f GB", (double)b / 1e9); return std::string(x); };
+    auto row = [&](const std::string& label, const std::function<std::string(const Report&)>& f) {
+        std::printf("| %-32s |", label.c_str());
+        for (const Report& r : v) std::printf(" %-15s |", f(r).c_str());
+        std::printf("\n");
+    };
+    std::printf("\n%s\n| %-32s | phase-2 rule    | new, 1 per band | new, 2 per band | new, 4 per band |\n|%s|\n", name, "",
+                "----------------------------------|-----------------|-----------------|-----------------|-----------------");
+    row("save points taken", [](const Report& r) { return std::to_string(r.points); });
+    row("nodes / states kept", [](const Report& r) { return std::to_string(r.nodes) + " / " + std::to_string(r.states); });
+    row("disk (real model sizes)", [&](const Report& r) { return gb(r.real_bytes); });
+    row("re-read worst / avg: 1-8 turns", [](const Report& r) { return r.turns.str(); });
+    for (int i = 0; i < kDists; ++i)
+        if (v[0].dist[i].n) row("  " + std::to_string(1 << i) + "k back", [i](const Report& r) { return r.dist[i].str(); });
+    row(special, [](const Report& r) { return r.special.str(); });
+}
+}  // namespace sim
+
+// ---- where a prompt is split for save points (nc_ckpt_splits.hpp)
+
+static void test_splits() {
+    using namespace sim;
+    const NcChatIds ci{EOS, INST, INST_END, TR, TRE, THINK, THINK_END};
+    Conv c;
+    c.sys = 2000;
+    c.m = {{0, 100, 1}, {1, 50, 2}, {2, 700, 3}, {2, 20, 4}, {2, 900, 5}, {2, 600, 6}, {2, 30, 7}, {2, 800, 8}};
+    std::vector<int64_t> st;
+    std::vector<int32_t> p = render(c, &st);
+    p.push_back(THINK);
+    p.push_back(THINK_END);
+    const int L = (int)p.size();
+    auto has = [](const std::vector<std::pair<int, int>>& v, int64_t pos, int kind) {
+        for (const auto& x : v) if (x.first == pos) return x.second == kind;
+        return false;
+    };
+    // from scratch: shared start, end of the last message, the last user start, and message starts >= 512 apart
+    auto v = nc_ckpt_splits(p.data(), L, 0, ci, 512, 4);
+    CHECK(has(v, st[0], 5) && has(v, L - 2, 1));
+    CHECK(has(v, st[7], 6) && has(v, st[5], 6) && has(v, st[4], 6) && !has(v, st[6], 6));   // st[6]: 31 tokens before st[7]
+    // st[3] is 22 tokens before st[4], st[2] 153 after the shared start (= the user start), st[1] past the cap
+    CHECK(v.size() == 5 && std::is_sorted(v.begin(), v.end()) && !has(v, st[2], 6) && !has(v, st[1], 6));
+    int msgs = 0;
+    for (const auto& x : v) msgs += x.second == 6 || (x.second == 0);
+    CHECK(msgs <= 4);
+    // continuing from the end of the previous request: nothing at or before cache_n, no shared start
+    v = nc_ckpt_splits(p.data(), L, (int)st[2], ci, 512, 4);
+    for (const auto& x : v) CHECK(x.first > st[2] && x.second != 5);
+    CHECK(has(v, L - 2, 1));
+    // a user message last, reasoning on (no [THINK][/THINK]): its start; the prompt end itself is not a split
+    c.m.push_back({0, 40, 9});
+    st.clear();
+    p = render(c, &st);
+    v = nc_ckpt_splits(p.data(), (int)p.size(), (int)st[7], ci, 512, 4);
+    CHECK(has(v, st[8], 0) && !has(v, (int64_t)p.size(), 1));
+    // no system prompt worth sharing; short prompts
+    c.sys = 10;
+    p = render(c);
+    v = nc_ckpt_splits(p.data(), (int)p.size(), 0, ci, 512, 4);
+    for (const auto& x : v) CHECK(x.second != 5);
+    CHECK(nc_ckpt_splits(p.data(), 2, 0, ci, 512, 4).empty() && nc_ckpt_splits(nullptr, 10, 0, ci, 512, 4).empty());
+}
+
+static void test_sim(const std::string& root) {
+    using namespace sim;
+    fs::create_directories(root);
+    std::vector<Report> c, h, t;
+    for (int mode : {0, 1, 2, 4}) {
+        const std::string m = "-" + std::to_string(mode);
+        c.push_back(chat(root + "/chat" + m, mode));
+        h.push_back(harness(root + "/harness" + m, mode));
+        t.push_back(two_sessions(root + "/two" + m, mode));
+    }
+    print("web chat, 150 turns, edits and regenerations", c, "edits + regenerations");
+    const Report lin = chat(root + "/chat-linear", 4, false);
+    CHECK(lin.turns.n > 0 && lin.turns.worst == 0);   // without edits, the last 8 turns load as they are
+    std::printf("(the same chat without edits, new rule: 1-8 turns back re-read %s)\n", lin.turns.str().c_str());
+    print("harness, to 300k, compaction at 150k (turns = requests)", h, "first request after compaction");
+    print("two harness sessions on one 20k system prompt, then a restart", t, "first request of sessions 2, 3");
+    for (size_t i = 1; i < 4; ++i) {
+        const int64_t per = i == 3 ? 4 : (int64_t)i;
+        CHECK(c[i].special.n > 0 && h[i].turns.n > 0 && h[i].turns.worst == 0);
+        CHECK(h[i].special.worst <= 6003 + 4096);   // the summary (and its generation suffix), not the system prompt
+        CHECK(t[i].special.worst <= 400);          // the first message only: the system prompt loads from disk
+        CHECK(c[i].states < c[0].states && h[i].states < h[0].states);
+        for (const Report* r : {&c[i], &h[i], &t[i]})
+            for (int k = 0; k < kDists; ++k)   // a rollback of d tokens re-reads at most about 2 d / per band + a gap
+                if (r->dist[k].n) CHECK(r->dist[k].worst <= std::max<int64_t>(2 * (1024ll << k) / per, 2048) + 4096);
+    }
+}
+
 int main(int argc, char** argv) {
     std::string base = argc > 1 ? argv[1] : (std::getenv("TMPDIR") ? std::getenv("TMPDIR") : "/tmp");
     std::string tmpl = base + "/nc_ckpt_test.XXXXXX";
@@ -670,6 +1187,9 @@ int main(int argc, char** argv) {
     test_real_sizes(dir + "/real");
     test_rows(dir + "/rows");
     test_saver(dir + "/saver");
+    test_thin(dir + "/thin");
+    test_splits();
+    test_sim(dir + "/sim");
     std::error_code ec;
     fs::remove_all(dir, ec);
     std::printf("nc_ckpt_test: %d passed, %d failed\n", g_pass, g_fail);
