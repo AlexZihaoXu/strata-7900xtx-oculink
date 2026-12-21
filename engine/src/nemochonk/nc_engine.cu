@@ -3741,7 +3741,9 @@ struct NcEngine::Impl {
         std::chrono::steady_clock::time_point job_t0;
         double hit0 = 0, hit1 = 0;
     } mover;
-    bool reading_now = false;   // a pass of 32 tokens or more is running (also while another conversation writes in its gaps)
+    // Calls with a pass of 32 tokens or more in progress (also while another conversation writes in their gaps). A count, not a
+    // flag: two conversations' prompts take turns at chunk gaps, and the one that started first may end first.
+    int reading_now = 0;
 
     // ---- STRATA_LEND=1: the reading buffers' VRAM holds extra experts while the model writes ----
     // Every buffer whose size follows the chunk length (streams, activations, the shared work area, router and latent buffers) lives in one
@@ -4053,7 +4055,7 @@ struct NcEngine::Impl {
     }
 
     void mover_plan(GpuCtx& g, const char* why) {
-        const bool after_prompt = reading_now;   // at the end of a prompt: the lanes were emptied when it began
+        const bool after_prompt = reading_now > 0;   // at the end of a prompt: the lanes were emptied when it began
         if (after_prompt) mover.todo.clear();
         else if (mover_busy()) return;           // the job before is still running; its successor comes with the next check
         std::vector<SwapBatch> batches;
@@ -6765,10 +6767,10 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
 
     // STRATA_ADAPT_ASYNC: between passes, commit finished swaps and start more while writing; a prompt first finishes those in flight.
     // A short pass inside a long prompt's gap (another conversation writing) leaves them alone.
-    struct ReadingFlag {
-        bool& f; bool old;
-        ReadingFlag(bool& flag, bool on) : f(flag), old(flag) { if (on) f = true; }
-        ~ReadingFlag() { f = old; }
+    struct ReadingFlag {   // counts this call while it runs; the calls of two conversations do not end in the order they began
+        int& n; const bool on;
+        ReadingFlag(int& count, bool o) : n(count), on(o) { if (on) ++n; }
+        ~ReadingFlag() { if (on) --n; }
     };
     if (impl_->mover.on && !impl_->reading_now) impl_->mover_tick(impl_->gpus[0], cfg_, T >= 32);
     ReadingFlag reading_flag(impl_->reading_now, T >= 32);
