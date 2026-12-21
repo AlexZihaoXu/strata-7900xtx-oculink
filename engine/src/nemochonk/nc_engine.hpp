@@ -3,6 +3,7 @@
 #include <functional>
 #include <cmath>
 
+#include "nc_ckpt_splits.hpp"
 #include "nc_config.hpp"
 #include "nc_cpu_mxfp4.hpp"
 #include "nc_kernels.cuh"
@@ -14,6 +15,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <cstdlib>
 #include <cstdint>
 #include <memory>
 #include <random>
@@ -58,6 +60,11 @@ struct NcEngineOpts {
     double ckpt_min_free_gib = 20.0;    // --ckpt-min-free-gb: never fill the disk past this much free space
     int ckpt_chunk = 2048;              // --ckpt-chunk: a save point every this many tokens of a prompt or answer
     bool ckpt_strict_build = true;      // checkpoints of another engine build are not loaded (STRATA_CKPT_ANY_BUILD=1: off)
+    int ckpt_keep_turns = 8;            // --ckpt-keep-turns: the starts and ends of the last N user turns stay loadable as is
+    int64_t ckpt_max_back = 0;          // --ckpt-max-back: no thinned-out states further back than this (tokens; 0: no limit)
+    int ckpt_per_doubling = 4;          // --ckpt-per-doubling: states kept per doubling of distance behind a branch's end
+    int ckpt_messages = 4;              // --ckpt-messages: save points at the starts of the last N messages a request adds
+    int ckpt_min_piece = 512;           // --ckpt-min-piece: no extra message save point closer than this to another
 };
 
 struct NcStats {
@@ -298,7 +305,11 @@ public:
     // --ckpt-dir: a save point of slot `slot` (selected or not) when it has grown by --ckpt-chunk tokens since its
     // last one. No-op when off.
     void ckpt_tick(int slot);
+    // --ckpt-dir: a save point on disk at cur_pos() (no prefix checkpoint ring entry). No-op when off.
+    void ckpt_mark(int ckpt_kind);
     bool ckpt_on() const;
+    int ckpt_messages() const { return opts_.ckpt_messages; }
+    int ckpt_min_piece() const { return opts_.ckpt_min_piece; }
     // One JSON object with the saver's counters (for /health); "null" when off.
     std::string ckpt_stats_json() const;
 

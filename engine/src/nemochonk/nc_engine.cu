@@ -5743,13 +5743,20 @@ bool NcEngine::ckpt_open(std::string& err) {
     C.last_save.assign(slots, 0);
     ckpt::SaverOptions sv;
     sv.pool_bytes = so.max_bytes;
+    sv.rule.turn_points = 2 * std::max(0, opts_.ckpt_keep_turns) + 1;   // before and after each user message, + the newest prompt end
+    sv.rule.keep_superseded = std::max(0, opts_.ckpt_keep_turns);
+    sv.rule.max_back = std::max<int64_t>(0, opts_.ckpt_max_back);
+    sv.rule.per_band = std::max(1, opts_.ckpt_per_doubling);
     C.saver = std::make_unique<ckpt::Saver>(C.store, C.geo, sv, C.host);
     if (!opts_.quiet) {
         const auto bad = C.store.invalid_files();
         std::fprintf(stderr, "[ckpt] on: %s | %zu saved points, %.2f GiB | pool %.0f GiB, keep %.0f GiB free, save every %d tokens\n"
+                             "[ckpt] keep: last %d user turns, %d message starts per request, %d states per doubling of distance%s\n"
                              "[ckpt] identity %016llx: %s\n",
                      C.store.dir().c_str(), C.store.node_count(), (double)C.store.total_bytes() / (double)(1ull << 30),
-                     opts_.ckpt_pool_gib, opts_.ckpt_min_free_gib, C.chunk, (unsigned long long)C.id.hash, C.id.text.c_str());
+                     opts_.ckpt_pool_gib, opts_.ckpt_min_free_gib, C.chunk, opts_.ckpt_keep_turns, opts_.ckpt_messages, opts_.ckpt_per_doubling,
+                     opts_.ckpt_max_back > 0 ? (" up to " + std::to_string(opts_.ckpt_max_back) + " tokens back").c_str() : "",
+                     (unsigned long long)C.id.hash, C.id.text.c_str());
         if (!bad.empty()) std::fprintf(stderr, "[ckpt] %zu files not used (damaged, other version or missing parent)\n", bad.size());
     }
     return true;
@@ -5757,6 +5764,10 @@ bool NcEngine::ckpt_open(std::string& err) {
 
 void NcEngine::ckpt_wait(int slot) {
     if (impl_->ck && impl_->ck->saver) impl_->ck->saver->wait_slot(slot);
+}
+
+void NcEngine::ckpt_mark(int ckpt_kind) {
+    if (impl_->ck) ckpt_point(active_slot_, ckpt_kind);
 }
 
 void NcEngine::ckpt_tick(int slot) {

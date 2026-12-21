@@ -258,6 +258,7 @@ public:
         return step(last, depth, true, sp, rng(), out, err);
     }
     bool save_prefix_checkpoint(int ckpt_kind = 1) { Turn r(*this, 0); return t_.eng.save_prefix_checkpoint(ckpt_kind); }
+    void ckpt_mark(int ckpt_kind) { Turn r(*this, 0); t_.eng.ckpt_mark(ckpt_kind); }
     bool has_mmproj() const { return t_.eng.has_mmproj(); }
     bool encode_image_url(const std::string& u, std::vector<uint16_t>& out, int& n, std::string& err) {
         Turn r(*this, 0);

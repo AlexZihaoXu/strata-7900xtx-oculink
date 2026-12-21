@@ -154,6 +154,12 @@ void print_usage() {
         "  --ckpt-pool-gb N       Disk used by saved conversations; oldest branches go first (default: 64)\n"
         "  --ckpt-min-free-gb N   Never leave less than this free on the disk (default: 20)\n"
         "  --ckpt-chunk N         A save point every N tokens of a long prompt or answer (default: 2048)\n"
+        "  --ckpt-keep-turns N    The starts and ends of the last N user turns stay loadable without re-reading;\n"
+        "                         further back, --ckpt-per-doubling states per doubling of distance (default: 8)\n"
+        "  --ckpt-per-doubling N  Saved states kept per doubling of distance behind a branch's end (default: 4)\n"
+        "  --ckpt-max-back N      Keep no thinned-out states more than N tokens behind a branch's end (default: 0 = no limit)\n"
+        "  --ckpt-messages N      Save points at the starts of the last N messages a request adds (default: 4)\n"
+        "  --ckpt-min-piece N     No extra message save point closer than N tokens to another (default: 512)\n"
         "  --dump-taps DIR        Dump FP32 layer taps & top-32 logits for parity verification\n"
         "  --bench                Run official pp/tg benchmark sweep\n"
         "  --pp CSV               Prefill lengths for --bench (default: 512,2048)\n"
@@ -946,6 +952,11 @@ int main(int argc, char** argv) {
         else if (a == "--ckpt-pool-gb") opts.ckpt_pool_gib = std::max(1.0, std::atof(nx().c_str()));
         else if (a == "--ckpt-min-free-gb") opts.ckpt_min_free_gib = std::max(0.0, std::atof(nx().c_str()));
         else if (a == "--ckpt-chunk") opts.ckpt_chunk = std::max(256, std::atoi(nx().c_str()));
+        else if (a == "--ckpt-keep-turns") opts.ckpt_keep_turns = std::max(0, std::atoi(nx().c_str()));
+        else if (a == "--ckpt-per-doubling") opts.ckpt_per_doubling = std::max(1, std::atoi(nx().c_str()));
+        else if (a == "--ckpt-max-back") opts.ckpt_max_back = std::max(0LL, std::atoll(nx().c_str()));
+        else if (a == "--ckpt-messages") opts.ckpt_messages = std::max(0, std::atoi(nx().c_str()));
+        else if (a == "--ckpt-min-piece") opts.ckpt_min_piece = std::max(16, std::atoi(nx().c_str()));
         else if (a == "--dump-taps") opts.dump_taps_dir = nx();
         else if (a == "--pp") pp_csv = nx();
         else if (a == "--tg") bench_tg = std::atoi(nx().c_str());
