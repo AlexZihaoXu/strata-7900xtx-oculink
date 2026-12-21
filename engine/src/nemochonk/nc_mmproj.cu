@@ -17,6 +17,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <thread>
+#include <fcntl.h>
+#include <unistd.h>
 
 namespace strata::nemochonk {
 
@@ -186,13 +188,15 @@ struct NcMmprojEncoder::Impl {
     NcMmprojConfig cfg;
     uint64_t ident = 0;
     // Where the streamed weights come from. pinned (STRATA_MMPROJ_HOST=pinned): all of them in pinned host memory, BF16, in
-    // the order of use. file (default): read from the GGUF file through the page cache (memory the kernel can take back)
-    // into a ring of pinned staging buffers.
+    // the order of use. file (default): read from the GGUF file into a ring of pinned staging buffers, with O_DIRECT
+    // (the page cache cannot hold the file under the serving RAM cap, so reading through it only evicts other files)
+    // and 4 threads per weight; STRATA_MMPROJ_DIRECT=0 reads through the page cache instead.
     bool pinned = false;
     NcGgufDir gguf;
     uint8_t* host = nullptr;
     size_t host_size = 0;
-    struct W { size_t off = 0, bytes = 0; int out = 0, in = 0; bool f32 = false; std::string name; };
+    struct W { size_t off = 0, bytes = 0; uint64_t file_off = 0; int shard = 0, out = 0, in = 0; bool f32 = false; std::string name; };
+    int dfd = -1;                  // O_DIRECT descriptor of the file (file mode), -1 when not available
     std::vector<W> blk;            // 7 per block: q k v o gate up down
     W merger, mm1, mm2;            // streamed too
     std::vector<float> patch_w;    // F32 patch embedding [H][3*ps*ps], 4.6 MiB on the heap
@@ -208,9 +212,12 @@ struct NcMmprojEncoder::Impl {
     cudaEvent_t ev_copied[3] = {}, ev_used[3] = {}, ev_t0 = nullptr, ev_t1 = nullptr;
     mutable Times last;
     mutable double read_ms = 0.0;  // file mode: time in reads, last call
+    mutable double wait_ms = 0.0;  // file mode: time waiting for a staging buffer (the GPU is behind), last call
 
     ~Impl() { release(); }
     void release() {
+        if (dfd >= 0) ::close(dfd);
+        dfd = -1;
         if (host) cudaFreeHost(host);
         host = nullptr;
         host_size = 0;
@@ -235,6 +242,38 @@ struct NcMmprojEncoder::Impl {
         blk.clear();
         gguf.close();
         loaded = false;
+    }
+    // File mode: streamed weight w into staging buffer st (ring_slot + 8 KiB); src gets where its BF16 bytes start.
+    // BF16 weights with O_DIRECT: the 4 KiB-aligned range that holds the weight, split over 4 threads.
+    bool read_stage(const W& w, uint8_t* st, const uint8_t*& src, std::string& err) {
+        src = st;
+        if (w.f32 || dfd < 0 || w.shard != 0) return read_bf16(w, st, err);
+        constexpr uint64_t A = 4096;
+        const uint64_t a = w.file_off / A * A, lead = w.file_off - a;
+        const uint64_t len = (lead + w.bytes + A - 1) / A * A;
+        const int nt = len >= (8u << 20) ? 4 : 1;
+        const uint64_t part = (len / nt + A - 1) / A * A;
+        bool bad = false;
+        auto run = [&](uint64_t from, uint64_t to) {
+            while (from < to) {
+                const ssize_t r = ::pread(dfd, st + from, (size_t)(to - from), (off_t)(a + from));
+                if (r <= 0) { if (from < lead + w.bytes) bad = true; return; }   // a short read past the end of the file is fine
+                from += (uint64_t)r;
+            }
+        };
+        if (nt == 1) {
+            run(0, len);
+        } else {
+            std::vector<std::thread> th;
+            for (int t = 0; t < nt; ++t) {
+                const uint64_t f = std::min(len, part * t), e = std::min(len, part * (t + 1));
+                if (f < e) th.emplace_back(run, f, e);
+            }
+            for (auto& t : th) t.join();
+        }
+        if (bad) { err = "mmproj: read failed for " + w.name; return false; }
+        src = st + lead;
+        return true;
     }
     // Reads streamed weight w as BF16 into dst (file mode).
     bool read_bf16(const W& w, uint8_t* dst, std::string& err) {
@@ -293,6 +332,7 @@ bool NcMmprojEncoder::load(const std::string& path, int cuda_dev, std::string& e
         if (ti->dims.size() < 2 || ti->dims[0] != in || ti->dims[1] != out) { err = "mmproj: unexpected shape of " + name; return false; }
         if (ti->gguf_type != 30 && ti->gguf_type != 0) { err = "mmproj: " + name + " must be BF16 or F32"; return false; }
         w.off = off; w.bytes = (size_t)out * in * 2; w.out = out; w.in = in; w.f32 = ti->gguf_type == 0; w.name = name;
+        w.file_off = ti->file_offset; w.shard = ti->shard_idx;
         off += (w.bytes + 4095) & ~(size_t)4095;
         I.ring_slot = std::max(I.ring_slot, w.bytes);
         return true;
@@ -326,14 +366,16 @@ bool NcMmprojEncoder::load(const std::string& path, int cuda_dev, std::string& e
     } else {
         for (int i = 0; i < Impl::NSTAGE; ++i) {
             void* hp = nullptr;
-            if (cudaHostAlloc(&hp, I.ring_slot, cudaHostAllocDefault) != cudaSuccess ||
+            if (cudaHostAlloc(&hp, I.ring_slot + 8192, cudaHostAllocDefault) != cudaSuccess ||
                 cudaEventCreateWithFlags(&I.stage_ev[i], cudaEventDisableTiming) != cudaSuccess) {
                 err = "mmproj: cannot allocate the staging buffers";
                 return false;
             }
             I.stage[i] = static_cast<uint8_t*>(hp);
-            I.host_size += I.ring_slot;
+            I.host_size += I.ring_slot + 8192;
         }
+        const char* dv = std::getenv("STRATA_MMPROJ_DIRECT");
+        if (!dv || std::atoi(dv) != 0) I.dfd = ::open(path.c_str(), O_RDONLY | O_DIRECT | O_CLOEXEC);   // -1: buffered reads
         // the F32 weights must be exact BF16 values: checked once here (the merger, 64 MiB)
         if (!I.read_bf16(I.merger, I.stage[0], err)) return false;
     }
@@ -354,7 +396,7 @@ bool NcMmprojEncoder::load(const std::string& path, int cuda_dev, std::string& e
     if (cudaEventCreate(&I.ev_t0) != cudaSuccess || cudaEventCreate(&I.ev_t1) != cudaSuccess) { err = "mmproj: cannot create events"; return false; }
     I.loaded = true;
     std::fprintf(stderr, "[mmproj] loaded %s: %d blocks, hidden %d, weights %.0f MiB %s, %.0f MiB pinned, no VRAM held, %.1f s\n",
-                 path.c_str(), c.block_count, H, (double)off / (1 << 20), I.pinned ? "in pinned RAM" : "read from the file per image",
+                 path.c_str(), c.block_count, H, (double)off / (1 << 20), I.pinned ? "in pinned RAM" : (I.dfd >= 0 ? "read from the file per image (O_DIRECT)" : "read from the file per image (page cache)"),
                  (double)I.host_size / (1 << 20), std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
     return true;
 }
@@ -470,7 +512,7 @@ bool NcMmprojEncoder::encode(const NcImage& img, std::vector<uint16_t>& out, voi
     }
     I.last.borrowed = split;
     I.last.allocated = pl.total - split;
-    I.read_ms = 0.0;
+    I.read_ms = I.wait_ms = 0.0;
     struct Free { void* p; ~Free() { if (p) cudaFree(p); } } free_own{own};
     auto at = [&](size_t o) -> uint8_t* { return o < split ? sbase + o : static_cast<uint8_t*>(own) + (o - split); };
     auto F32 = [&](size_t o) { return reinterpret_cast<float*>(at(o)); };
@@ -551,11 +593,12 @@ bool NcMmprojEncoder::encode(const NcImage& img, std::vector<uint16_t>& out, voi
             src = I.host + w.off;
         } else {   // read into staging buffer i % NSTAGE once its last copy is done
             const int j = i % Impl::NSTAGE;
-            const auto tr = std::chrono::steady_clock::now();
+            const auto tw = std::chrono::steady_clock::now();
             if (i >= Impl::NSTAGE) ck(cudaEventSynchronize(I.stage_ev[j]), "staging wait");
-            if (ok && !I.read_bf16(w, I.stage[j], err)) ok = false;
+            const auto tr = std::chrono::steady_clock::now();
+            if (ok && !I.read_stage(w, I.stage[j], src, err)) ok = false;
+            I.wait_ms += std::chrono::duration<double, std::milli>(tr - tw).count();
             I.read_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tr).count();
-            src = I.stage[j];
         }
         if (!ok) return;
         ck(cudaMemcpyAsync(at(pl.ring) + sl * slot_bytes, src, w.bytes, cudaMemcpyHostToDevice, I.copy), "copy");
@@ -664,9 +707,9 @@ bool NcMmprojEncoder::encode(const NcImage& img, std::vector<uint16_t>& out, voi
             w += (size_t)Pd;
         }
     }
-    std::fprintf(stderr, "[mmproj] %dx%d -> %dx%d -> %d image tokens (rms=%.4f, nans=%d) | prep %.0f ms, GPU %.0f ms (%s, %.0f ms in reads), scratch %zu MiB borrowed + %zu MiB allocated\n",
+    std::fprintf(stderr, "[mmproj] %dx%d -> %dx%d -> %d image tokens (rms=%.4f, nans=%d) | prep %.0f ms, GPU %.0f ms (%s, %.0f ms in reads, %.0f ms waiting for the GPU), scratch %zu MiB borrowed + %zu MiB allocated\n",
                  G.src_w, G.src_h, G.dst_w, G.dst_h, G.tokens, std::sqrt(sum2 / std::max<size_t>(1, (size_t)M * Pd)), nans,
-                 img.prep_ms, (double)ms, I.pinned ? "pinned" : "file", I.read_ms, I.last.borrowed >> 20, I.last.allocated >> 20);
+                 img.prep_ms, (double)ms, I.pinned ? "pinned" : "file", I.read_ms, I.wait_ms, I.last.borrowed >> 20, I.last.allocated >> 20);
     if (nans) { err = "mmproj: the image encoding has non-finite values"; return false; }
     return true;
 }

@@ -1955,8 +1955,18 @@ static bool test_mmproj_gguf() {
     cudaMalloc(&scratch, need / 2);
     const bool ok2 = enc.encode(img, out2, scratch, need / 2, nullptr, err);
     cudaFree(scratch);
+    // the same image read through the page cache instead of O_DIRECT: the same rows
+    std::vector<uint16_t> out3;
+    bool ok3 = false;
+    {
+        setenv("STRATA_MMPROJ_DIRECT", "0", 1);
+        NcMmprojEncoder enc2;
+        ok3 = enc2.load(mp, 0, err) && enc2.encode(img, out3, nullptr, 0, nullptr, err) && out3 == out;
+        unsetenv("STRATA_MMPROJ_DIRECT");
+        std::printf("[%s] mmproj page-cache reads give the same rows as O_DIRECT\n", ok3 ? "PASS/CHECK" : "FAIL");
+    }
     const int toks = img.geom.tokens;   // 140x84 after alignment: 5 x 3 merged patches + 2 breaks
-    const bool pass = ok2 && toks == 5 * 3 + 2 && (int)out.size() == toks * 3072 && out == out2;
+    const bool pass = ok2 && ok3 && toks == 5 * 3 + 2 && (int)out.size() == toks * 3072 && out == out2;
     std::printf("[%s] mmproj GGUF Pixtral (120x70 -> %d image rows, dim=%d, borrowed scratch gives the same rows: %s)\n",
                 pass ? "PASS/CHECK" : "FAIL", toks, enc.config().projection_dim, ok2 && out == out2 ? "yes" : "no");
     return pass;
