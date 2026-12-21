@@ -7558,6 +7558,13 @@ bool NcEngine::encode_image(const NcImage& img, std::vector<uint16_t>& out, std:
     return impl_->mmproj.encode(img, out, scratch, bytes, g.stream, err);
 }
 
+bool NcEngine::encode_image_side(const NcImage& img, std::vector<uint16_t>& out, std::string& err) const {
+    if (!has_mmproj()) { err = "this server reads no images (started without --mmproj)"; return false; }
+    NC_CUDA_CHECK(cudaSetDevice(impl_->gpus[0].dev_id));
+    static const size_t keep = (size_t)std::max(1, nc_env_int("STRATA_MMPROJ_SIDE_KEEP_MB", 256)) << 20;
+    return impl_->mmproj.encode(img, out, nullptr, 0, nullptr, err, keep);
+}
+
 void NcEngine::set_image_rows(std::vector<NcImageRows> rows) { impl_->image_rows = std::move(rows); }
 
 bool NcEngine::image_rows_cover(const int* ids, int n, int first_pos, std::string& err) const {

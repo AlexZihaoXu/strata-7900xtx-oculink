@@ -367,6 +367,9 @@ public:
     bool image_inspect(NcImage& img, std::string& err) const;
     bool image_prepare(NcImage& img, std::string& err) const;
     bool encode_image(const NcImage& img, std::vector<uint16_t>& out, std::string& err);
+    // The same beside the engine's work, outside any turn: the encoder's own stream and VRAM (refused, "not enough free
+    // VRAM", when less than STRATA_MMPROJ_SIDE_KEEP_MB, default 256, would stay free). Thread-safe.
+    bool encode_image_side(const NcImage& img, std::vector<uint16_t>& out, std::string& err) const;
     void set_image_rows(std::vector<NcImageRows> rows);
     // false (and err) when an image token of ids (positions first_pos...) has no rows.
     bool image_rows_cover(const int* ids, int n, int first_pos, std::string& err) const;

@@ -278,10 +278,12 @@ public:
     // GPU scratch for one image of this size, in bytes.
     size_t scratch_bytes(const NcImageGeom& g) const;
     // Encodes a prepared image: out = geom.tokens rows of projection_dim BF16 ([IMG_BREAK] rows included, [IMG_END]
-    // not). Runs on `stream` of the encoder's device. scratch (optional): borrowed device memory; what does not fit is
-    // allocated for the call. Returns when out is filled.
+    // not). Runs on `stream` of the encoder's device, or on the encoder's own non-blocking stream when stream is null
+    // (then it runs beside the engine's work). scratch (optional): borrowed device memory; what does not fit is
+    // allocated for the call, and refused ("not enough free VRAM") when less than min_free_after bytes would stay free.
+    // One image at a time (a lock). Returns when out is filled.
     bool encode(const NcImage& img, std::vector<uint16_t>& out, void* scratch, size_t scratch_size, cudaStream_t stream,
-                std::string& err) const;
+                std::string& err, size_t min_free_after = 0) const;
 
     // Old interfaces (--image, the --serve protocol): file or data URL in, rows out.
     bool encode_image_file(const std::string& path, std::vector<uint16_t>& out_bf16, int& out_tokens, std::string& err) const;

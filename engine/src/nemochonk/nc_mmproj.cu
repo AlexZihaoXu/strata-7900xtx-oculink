@@ -16,6 +16,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <mutex>
 #include <thread>
 #include <fcntl.h>
 #include <unistd.h>
@@ -131,6 +132,8 @@ __global__ void k_merge(const float* x, uint16_t* cat, int nw, int mw, int H, si
     }
 }
 
+inline int nc_env_int_mm(const char* k, int d) { const char* v = std::getenv(k); return v ? std::atoi(v) : d; }
+
 inline int grid_for(size_t n) { return (int)std::min<size_t>((n + NT - 1) / NT, 4096); }
 
 }  // namespace
@@ -209,6 +212,8 @@ struct NcMmprojEncoder::Impl {
     std::vector<std::vector<float>> ln1, ln2;
     cublasHandle_t blas = nullptr;
     cudaStream_t copy = nullptr;
+    cudaStream_t side = nullptr;   // non-blocking: kernels run beside the engine's streams (encode with no stream given)
+    std::mutex mu;                 // one image at a time (staging, ring events, the BLAS handle)
     cudaEvent_t ev_copied[3] = {}, ev_used[3] = {}, ev_t0 = nullptr, ev_t1 = nullptr;
     mutable Times last;
     mutable double read_ms = 0.0;  // file mode: time in reads, last call
@@ -231,6 +236,8 @@ struct NcMmprojEncoder::Impl {
         blas = nullptr;
         if (copy) cudaStreamDestroy(copy);
         copy = nullptr;
+        if (side) cudaStreamDestroy(side);
+        side = nullptr;
         for (int i = 0; i < 3; ++i) {
             if (ev_copied[i]) cudaEventDestroy(ev_copied[i]);
             if (ev_used[i]) cudaEventDestroy(ev_used[i]);
@@ -389,7 +396,19 @@ bool NcMmprojEncoder::load(const std::string& path, int cuda_dev, std::string& e
         if (!g.read_tensor_f32(p + ".ln1.weight", I.ln1[(size_t)b], err) || !g.read_tensor_f32(p + ".ln2.weight", I.ln2[(size_t)b], err)) return false;
     }
     if (cublasCreate(&I.blas) != CUBLAS_STATUS_SUCCESS) { err = "mmproj: cublasCreate failed"; return false; }
-    if (cudaStreamCreateWithFlags(&I.copy, cudaStreamNonBlocking) != cudaSuccess) { err = "mmproj: cannot create a stream"; return false; }
+    // the side stream gets the lowest priority, so the engine's own kernels are dispatched first while both run
+    int prio_least = 0, prio_greatest = 0;
+    bool streams_ok = cudaStreamCreateWithFlags(&I.copy, cudaStreamNonBlocking) == cudaSuccess;
+#ifdef STRATA_USE_HIP
+    if (streams_ok && hipDeviceGetStreamPriorityRange(&prio_least, &prio_greatest) != hipSuccess) prio_least = 0;
+    streams_ok = streams_ok && hipStreamCreateWithPriority(&I.side, hipStreamNonBlocking,
+                                                           nc_env_int_mm("STRATA_MMPROJ_LOW_PRIO", 1) ? prio_least : 0) == hipSuccess;
+#else
+    if (streams_ok && cudaDeviceGetStreamPriorityRange(&prio_least, &prio_greatest) != cudaSuccess) prio_least = 0;
+    streams_ok = streams_ok && cudaStreamCreateWithPriority(&I.side, cudaStreamNonBlocking,
+                                                            nc_env_int_mm("STRATA_MMPROJ_LOW_PRIO", 1) ? prio_least : 0) == cudaSuccess;
+#endif
+    if (!streams_ok) { err = "mmproj: cannot create a stream"; return false; }
     for (int i = 0; i < 3; ++i)
         if (cudaEventCreateWithFlags(&I.ev_copied[i], cudaEventDisableTiming) != cudaSuccess ||
             cudaEventCreateWithFlags(&I.ev_used[i], cudaEventDisableTiming) != cudaSuccess) { err = "mmproj: cannot create events"; return false; }
@@ -483,9 +502,11 @@ Plan make_plan(const NcMmprojConfig& c, const NcImageGeom& g, size_t ring_slot) 
 size_t NcMmprojEncoder::scratch_bytes(const NcImageGeom& g) const { return make_plan(p_->cfg, g, p_->ring_slot).total; }
 
 bool NcMmprojEncoder::encode(const NcImage& img, std::vector<uint16_t>& out, void* scratch, size_t scratch_size, cudaStream_t st,
-                             std::string& err) const {
+                             std::string& err, size_t min_free_after) const {
     auto& I = *p_;
     if (!I.loaded) { err = "mmproj encoder not loaded"; return false; }
+    std::lock_guard<std::mutex> lock(I.mu);
+    if (!st) st = I.side;
     const auto& c = I.cfg;
     const NcImageGeom& G = img.geom;
     if (G.dst_w <= 0 || img.chw.size() != (size_t)3 * G.dst_w * G.dst_h) { err = "mmproj: image not prepared"; return false; }
@@ -505,6 +526,13 @@ bool NcMmprojEncoder::encode(const NcImage& img, std::vector<uint16_t>& out, voi
         }
     uint8_t* sbase = static_cast<uint8_t*>(scratch);
     void* own = nullptr;
+    size_t vfree = 0, vtotal = 0;
+    const size_t keep = min_free_after;   // VRAM that must stay free beside this call's own allocation
+    if (split < pl.total && keep && (cudaMemGetInfo(&vfree, &vtotal) != cudaSuccess || vfree < pl.total - split + keep)) {
+        cudaGetLastError();
+        err = "not enough free VRAM to read this image (" + std::to_string((pl.total - split) >> 20) + " MiB more needed)";
+        return false;
+    }
     if (split < pl.total && cudaMalloc(&own, pl.total - split) != cudaSuccess) {
         cudaGetLastError();
         err = "not enough free VRAM to read this image (" + std::to_string((pl.total - split) >> 20) + " MiB more needed)";
