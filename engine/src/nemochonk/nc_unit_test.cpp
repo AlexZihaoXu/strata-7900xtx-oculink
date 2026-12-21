@@ -1850,6 +1850,7 @@ static bool test_mmproj_cpu() {
     check(nc_decode_data_url("data:image/png;base64,aGVsbG8=", raw, err) && std::string(raw.begin(), raw.end()) == "hello", "base64 with padding");
     check(nc_decode_data_url("data:image/png;base64,aGVsbG8", raw, err) && raw.size() == 5, "base64 without padding");
     check(!nc_decode_data_url("https://example.com/a.png", raw, err), "remote URL refused");
+    check(nc_decode_data_url("DATA:Image/PNG;BASE64,aGVsbG8=", raw, err) && raw.size() == 5, "scheme and type are case-insensitive");
     check(!nc_decode_data_url("data:text/plain;base64,aGVsbG8=", raw, err), "non-image media type refused");
     check(!nc_decode_data_url("data:image/png,hello", raw, err), "not base64 refused");
     check(!nc_decode_data_url("data:image/png;base64,aGV sbG8=", raw, err), "space in base64 refused");

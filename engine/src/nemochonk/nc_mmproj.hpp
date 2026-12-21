@@ -1,8 +1,10 @@
 // engine/src/nemochonk/nc_mmproj.hpp - Native Pixtral vision encoder (mmproj tensors in a GGUF file) for NemoChonk.
 //
-// The weights (about 3.2 GiB of BF16) stay in pinned host memory. An image is encoded on the GPU: each weight is copied in
-// just before it is used, through a ring of three buffers, so the projector holds no VRAM between images and the experts
-// keep it. The scratch for one image (activations, attention tiles, the weight ring) is borrowed from the engine's prompt
+// An image is encoded on the GPU: each weight (about 3.2 GiB of BF16 in all) is copied in just before it is used, through
+// a ring of three buffers, so the projector holds no VRAM between images and the experts keep it. By default the weights
+// are read from the GGUF file for each image, through the page cache (RAM the kernel can take back) and four small pinned
+// staging buffers. STRATA_MMPROJ_HOST=pinned keeps all of them in pinned host memory instead (3.2 GiB that cannot be
+// given back; faster when the file is not cached). The scratch for one image (activations, attention tiles, the weight ring) is borrowed from the engine's prompt
 // buffers when they are idle (NcEngine::encode_image), or allocated for the call.
 //
 // In the prompt, an image is a run of image tokens: one per merged 28x28 patch, an [IMG_BREAK] row after each patch row
@@ -15,6 +17,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -138,13 +141,15 @@ inline void nc_image_token_ids(uint64_t image_id, int n, int* out) {
 // "data:image/<type>;base64,<data>" -> the file's bytes. Strict: only the standard alphabet, '=' padding at the end only.
 inline bool nc_decode_data_url(const std::string& url, std::vector<uint8_t>& out, std::string& err) {
     out.clear();
-    if (url.rfind("data:", 0) != 0) {
+    // the scheme, media type and ";base64" are case-insensitive (RFC 2397)
+    auto lower = [](std::string t) { for (auto& ch : t) ch = (char)std::tolower((unsigned char)ch); return t; };
+    if (url.size() < 5 || lower(url.substr(0, 5)) != "data:") {
         err = "image_url must be a data URL (data:image/...;base64,...); remote URLs are not fetched";
         return false;
     }
     const size_t comma = url.find(',');
     if (comma == std::string::npos) { err = "invalid image data URL: no comma"; return false; }
-    const std::string head = url.substr(5, comma - 5);
+    const std::string head = lower(url.substr(5, comma - 5));
     if (head.rfind("image/", 0) != 0) { err = "invalid image data URL: the media type must be image/..."; return false; }
     if (head.size() < 7 || head.compare(head.size() - 7, 7, ";base64") != 0) { err = "invalid image data URL: not base64"; return false; }
     static const int8_t* T = [] {
@@ -256,7 +261,8 @@ public:
     NcMmprojEncoder(const NcMmprojEncoder&) = delete;
     NcMmprojEncoder& operator=(const NcMmprojEncoder&) = delete;
 
-    // Reads every weight into pinned host memory (BF16; the patch embedding and the merger stay F32).
+    // Opens the file and reads the small tensors; with STRATA_MMPROJ_HOST=pinned also every streamed weight into pinned
+    // host memory (BF16). The patch embedding stays F32 on the heap.
     bool load(const std::string& path, int cuda_dev, std::string& err);
     void unload();
     bool is_loaded() const;

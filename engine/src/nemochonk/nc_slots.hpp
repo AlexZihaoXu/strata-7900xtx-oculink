@@ -218,6 +218,7 @@ public:
 
     void close() {
         if (slot_ < 0) return;
+        if (image_rows_) set_image_rows({});   // the rows belong to this request: never leave them in the slot
         t_.close(slot_);
         slot_ = -1;
     }
@@ -269,7 +270,11 @@ public:
         Turn r(*this, 0);
         return t_.eng.encode_image(img, out, err);
     }
-    void set_image_rows(std::vector<NcImageRows> rows) { Turn r(*this, 0); t_.eng.set_image_rows(std::move(rows)); }
+    void set_image_rows(std::vector<NcImageRows> rows) {
+        image_rows_ = !rows.empty();
+        Turn r(*this, 0);
+        t_.eng.set_image_rows(std::move(rows));
+    }
     void reset_stats() { want_reset_ = true; st_.reset(); }
     const NcStats& stats() const { return st_; }
     int cur_pos() const { return pos_; }
@@ -298,6 +303,7 @@ private:
     };
     NcTurns& t_;
     int slot_ = -1, pos_ = 0;
+    bool image_rows_ = false;   // set_image_rows gave this slot rows that point into the request
     bool want_reset_ = false;
     NcStats st_;
 };

@@ -1,4 +1,4 @@
-// engine/src/nemochonk/nc_mmproj.cu - Pixtral vision encoder on the GPU, weights in pinned host memory (see nc_mmproj.hpp).
+// engine/src/nemochonk/nc_mmproj.cu - Pixtral vision encoder on the GPU, weights streamed from the file or pinned RAM (see nc_mmproj.hpp).
 #define STB_IMAGE_IMPLEMENTATION
 #define STBI_NO_FAILURE_STRINGS
 #define STBI_ONLY_PNG
