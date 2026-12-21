@@ -782,16 +782,21 @@ struct Session {
 };
 
 // The engine and server as far as save points go (nc_http_server.hpp, nc_engine.cu ckpt_*), with Saver::save
-// done inline. per_band > 0: new splits and Store::thin; 0: the phase-2 split and thin_states(32, 4, 16384).
+// done inline. New rule: new splits and Store::thin; phase-2 rule: its split and thin_states(32, 4, 16384).
 struct Engine {
     Store& s;
     bool fresh;
     ThinRule rule;
-    int chunk = 2048, max_chunk = 4096, min_piece = 512, msgs = 4;
+    int chunk = 2048, max_chunk = 4096, min_piece = 2048, msgs = 0;   // the engine's defaults
     uint64_t points = 0;
     PayloadFn zero = [](uint64_t, void* d, size_t n, std::string&) { std::memset(d, 0, n); return true; };
 
-    Engine(Store& st, int per_band) : s(st), fresh(per_band > 0) { rule.per_band = std::max(1, per_band); }
+    // mode 0: phase-2 rule; 1, 2, 4: new rule with that many states per doubling; 5: 4 per doubling and up to 4
+    // message-start splits per request, 512 tokens apart
+    Engine(Store& st, int mode) : s(st), fresh(mode > 0) {
+        rule.per_band = mode == 5 ? 4 : std::max(1, mode);
+        if (mode == 5) { msgs = 4; min_piece = 512; }
+    }
 
     void point(Session& ss, const std::vector<int32_t>& t, int64_t pos, NodeKind k) {
         if (pos < 16 || pos == ss.last_save) return;
@@ -1092,8 +1097,8 @@ static void print(const char* name, const std::vector<Report>& v, const char* sp
         for (const Report& r : v) std::printf(" %-15s |", f(r).c_str());
         std::printf("\n");
     };
-    std::printf("\n%s\n| %-32s | phase-2 rule    | new, 1 per band | new, 2 per band | new, 4 per band |\n|%s|\n", name, "",
-                "----------------------------------|-----------------|-----------------|-----------------|-----------------");
+    std::printf("\n%s\n| %-32s | phase-2 rule    | new, 1 per band | new, 2 per band | new, 4 per band | 4 + msg splits  |\n|%s|\n",
+                name, "", "----------------------------------|-----------------|-----------------|-----------------|-----------------|-----------------");
     row("save points taken", [](const Report& r) { return std::to_string(r.points); });
     row("nodes / states kept", [](const Report& r) { return std::to_string(r.nodes) + " / " + std::to_string(r.states); });
     row("disk (real model sizes)", [&](const Report& r) { return gb(r.real_bytes); });
@@ -1152,7 +1157,7 @@ static void test_sim(const std::string& root) {
     using namespace sim;
     fs::create_directories(root);
     std::vector<Report> c, h, t;
-    for (int mode : {0, 1, 2, 4}) {
+    for (int mode : {0, 1, 2, 4, 5}) {
         const std::string m = "-" + std::to_string(mode);
         c.push_back(chat(root + "/chat" + m, mode));
         h.push_back(harness(root + "/harness" + m, mode));
@@ -1164,8 +1169,8 @@ static void test_sim(const std::string& root) {
     std::printf("(the same chat without edits, new rule: 1-8 turns back re-read %s)\n", lin.turns.str().c_str());
     print("harness, to 300k, compaction at 150k (turns = requests)", h, "first request after compaction");
     print("two harness sessions on one 20k system prompt, then a restart", t, "first request of sessions 2, 3");
-    for (size_t i = 1; i < 4; ++i) {
-        const int64_t per = i == 3 ? 4 : (int64_t)i;
+    for (size_t i = 1; i < 5; ++i) {
+        const int64_t per = i >= 3 ? 4 : (int64_t)i;
         CHECK(c[i].special.n > 0 && h[i].turns.n > 0 && h[i].turns.worst == 0);
         CHECK(h[i].special.worst <= 6003 + 4096);   // the summary (and its generation suffix), not the system prompt
         CHECK(t[i].special.worst <= 400);          // the first message only: the system prompt loads from disk

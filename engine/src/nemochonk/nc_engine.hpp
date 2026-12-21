@@ -63,8 +63,10 @@ struct NcEngineOpts {
     int ckpt_keep_turns = 8;            // --ckpt-keep-turns: the starts and ends of the last N user turns stay loadable as is
     int64_t ckpt_max_back = 0;          // --ckpt-max-back: no thinned-out states further back than this (tokens; 0: no limit)
     int ckpt_per_doubling = 4;          // --ckpt-per-doubling: states kept per doubling of distance behind a branch's end
-    int ckpt_messages = 4;              // --ckpt-messages: save points at the starts of the last N messages a request adds
-    int ckpt_min_piece = 512;           // --ckpt-min-piece: no extra message save point closer than this to another
+    // --ckpt-messages: save points at the starts of the last N messages a request adds. Off by default: each one is
+    // one more prefill piece, about 0.45 s each (measured), for little gain (NOTES.md, phase 3).
+    int ckpt_messages = 0;
+    int ckpt_min_piece = 2048;          // --ckpt-min-piece: no extra message save point closer than this to another
 };
 
 struct NcStats {
