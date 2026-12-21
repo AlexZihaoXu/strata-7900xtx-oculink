@@ -3652,6 +3652,7 @@ struct NcEngine::Impl {
         int n_block = 0, n_stage = 0;
         double drop_ms = 0.0; int drops = 0, dropped = 0;
         long long hits = 0;                      // expert uses served from a lent copy
+        long long filled = 0, plans = 0;         // copies made, plans made
     } lend;
 
     bool lend_wanted(const NcEngineOpts& opts, int n_gpus) const {
@@ -3767,6 +3768,9 @@ struct NcEngine::Impl {
         lend.need_plan = false;
         if (!mover.fills.empty()) return;
         const size_t N = lend.slot.size();
+        // STRATA_LEND_KEEP: a copy stays while its heat is at least this share of the coldest wanted one (fewer copies over the link)
+        static const double keep = std::max(0.0, std::min(1.0, nc_env_int("STRATA_LEND_KEEP_PCT", 50) / 100.0));
+        static const int bmax = std::max(1, std::min(g.cold_stage_slots, nc_env_int("STRATA_LEND_BATCH", 4)));
         struct C { float h; MoeLayerWeights* m; int e; };
         std::vector<C> cand;
         for (MoeLayerWeights* mp : moe_layers()) {
@@ -3775,28 +3779,38 @@ struct NcEngine::Impl {
             for (int e = 0; e < (int)m.heat.size(); ++e)
                 if (m.expert_to_slot[(size_t)e] < 0 && m.heat[(size_t)e] > 0.0f && m.slices[(size_t)e].fmt == ExpertFmt::MXFP4) cand.push_back({m.heat[(size_t)e], &m, e});
         }
+        auto hotter = [](const C& a, const C& b) { return a.h > b.h; };
         if (cand.size() > N) {
-            std::nth_element(cand.begin(), cand.begin() + (ptrdiff_t)N, cand.end(), [](const C& a, const C& b) { return a.h > b.h; });
+            std::nth_element(cand.begin(), cand.begin() + (ptrdiff_t)N, cand.end(), hotter);
             cand.resize(N);
         }
-        std::map<std::pair<MoeLayerWeights*, int>, int> want;
-        for (auto& c : cand) want[{c.m, c.e}] = 1;
-        for (size_t s = 0; s < N; ++s) {   // drop mapped copies that are no longer wanted (copies on their way stay)
+        std::sort(cand.begin(), cand.end(), hotter);
+        const float cut = cand.size() >= N && !cand.empty() ? cand.back().h : 0.0f;
+        std::map<std::pair<MoeLayerWeights*, int>, int> owned;   // copies held or on their way
+        for (size_t s = 0; s < N; ++s) {
             auto& o = lend.owner[s];
             if (!o.first) continue;
-            auto it = want.find(o);
-            if (it != want.end()) { it->second = 0; continue; }
-            if (o.first->lent[(size_t)o.second]) lend_release((int)s);
+            MoeLayerWeights& m = *o.first;
+            const bool mapped = m.lent[(size_t)o.second] != nullptr;
+            if (mapped && (m.expert_to_slot[(size_t)o.second] >= 0 || m.heat[(size_t)o.second] < keep * cut)) { lend_release((int)s); continue; }
+            owned[o] = 1;
         }
-        std::vector<FillItem> batch;
+        std::vector<C> add;
         for (auto& c : cand) {
-            if (!want[{c.m, c.e}] || lend.free_slots.empty()) continue;
+            if ((int)add.size() >= (int)lend.free_slots.size()) break;
+            if (!owned.count({c.m, c.e})) add.push_back(c);
+        }
+        std::stable_sort(add.begin(), add.end(), [](const C& a, const C& b) { return a.m < b.m; });   // one layer per batch
+        std::vector<FillItem> batch;
+        for (auto& c : add) {
             const int s = lend.free_slots.back();
             lend.free_slots.pop_back();
             lend.owner[(size_t)s] = {c.m, c.e};
-            if (!batch.empty() && (batch.back().m != c.m || (int)batch.size() >= g.cold_stage_slots)) { mover.fills.push_back(std::move(batch)); batch.clear(); }
+            if (!batch.empty() && (batch.back().m != c.m || (int)batch.size() >= bmax)) { mover.fills.push_back(std::move(batch)); batch.clear(); }
             batch.push_back({c.m, c.e, s});
+            ++lend.filled;
         }
+        ++lend.plans;
         if (!batch.empty()) mover.fills.push_back(std::move(batch));
     }
 
@@ -3822,14 +3836,14 @@ struct NcEngine::Impl {
     }
 
     bool mover_start(GpuCtx& g, const NcConfig& cfg, std::string& err) {
-        const bool swaps = adapt_on && nc_env_int("STRATA_ADAPT_ASYNC", 0);
+        const bool swaps = adapt_on && nc_env_int("STRATA_ADAPT_ASYNC", 1);
         if ((!swaps && !lend.on) || g.cold_stage_slots <= 0) return true;
         size_t eb = 0;
         for (MoeLayerWeights* mp : moe_layers()) {
             const MoeLayerWeights& m = *mp;
             if (m.vram_slots <= 0) continue;
-            if (m.is_kquant || m.pinned_mxfp4_no_host || m.w2_cols != m.v_cols || (eb && m.eb.total() != eb)) {
-                std::fprintf(stderr, "[nc]   STRATA_ADAPT_ASYNC / STRATA_LEND: needs MXFP4 experts of one size with the same order in RAM and VRAM; off\n");
+            if (m.is_kquant || !m.pinned_mxfp4_no_host || m.w2_cols != m.v_cols || (eb && m.eb.total() != eb)) {   // experts in VRAM have no copy in RAM
+                std::fprintf(stderr, "[nc]   STRATA_ADAPT_ASYNC / STRATA_LEND: needs MXFP4 experts of one size, the same order in RAM and VRAM and no RAM copy of VRAM experts; off\n");
                 return true;
             }
             eb = m.eb.total();
@@ -3986,6 +4000,10 @@ struct NcEngine::Impl {
     }
 
     bool mover_hand_out_fill(MoverLane& l) {
+        {   // one batch of lent copies on the link at a time: writing passes share it
+            std::lock_guard<std::mutex> lk(mover.mu);
+            for (auto& x : mover.lane) if (&x != &l && x.fill && x.state != 0) return false;
+        }
         while (!mover.fills.empty()) {
             std::vector<FillItem> items = std::move(mover.fills.front());
             mover.fills.pop_front();
@@ -4477,6 +4495,9 @@ NcEngine::~NcEngine() { unload(); }
 
 void NcEngine::unload() {
     if (!impl_) return;
+    if (impl_->lend.on)
+        std::fprintf(stderr, "[lend] totals: %lld expert uses from lent copies, %lld copies made in %lld plans, %d drops of %d copies in %.1f ms\n",
+                     impl_->lend.hits, impl_->lend.filled, impl_->lend.plans, impl_->lend.drops, impl_->lend.dropped, impl_->lend.drop_ms);
     impl_->mover_shutdown();
     impl_->pump.shutdown();
     g_prof.report();
