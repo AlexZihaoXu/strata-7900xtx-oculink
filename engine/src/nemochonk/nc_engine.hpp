@@ -115,6 +115,13 @@ struct NcPlacementSummary {
 };
 
 
+struct NcImage;   // nc_mmproj.hpp
+// Encoder rows for the image tokens at absolute positions [pos, pos + n): n rows of the model's dim, BF16.
+struct NcImageRows {
+    int pos = 0, n = 0;
+    const uint16_t* rows = nullptr;
+};
+
 // Tracks exact token IDs physically resident in trunk DSA KV caches and MTP KV cache so
 // prefix checkpoints are provably invalidated whenever physical KV slots are overwritten.
 struct NcPrefixKvTracker {
@@ -354,6 +361,15 @@ public:
                                  std::string& err);
 
     bool has_mmproj() const;
+    // Images in a prompt (nc_mmproj.hpp): inspect reads the header and the identity, prepare decodes and resizes (CPU,
+    // outside the turn), encode_image runs the encoder on the GPU in the prompt buffers of the selected conversation's
+    // engine. set_image_rows gives the selected conversation the rows of its image tokens for the passes that follow.
+    bool image_inspect(NcImage& img, std::string& err) const;
+    bool image_prepare(NcImage& img, std::string& err) const;
+    bool encode_image(const NcImage& img, std::vector<uint16_t>& out, std::string& err);
+    void set_image_rows(std::vector<NcImageRows> rows);
+    // false (and err) when an image token of ids (positions first_pos...) has no rows.
+    bool image_rows_cover(const int* ids, int n, int first_pos, std::string& err) const;
     bool encode_image_file(const std::string& path, std::vector<uint16_t>& out_bf16,
                            int& out_tokens, std::string& err) const;
     bool encode_image_url(const std::string& url, std::vector<uint16_t>& out_bf16,

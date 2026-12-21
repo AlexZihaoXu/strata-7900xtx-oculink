@@ -31,7 +31,7 @@ if(NOT NEMOCHONK_VERSION)
   set(NEMOCHONK_VERSION "0.0.0")
 endif()
 
-set(_nc_cu ${_nc_dir}/nc_kernels.cu ${_nc_dir}/nc_kquant_kernels.cu ${_nc_dir}/nc_engine.cu)
+set(_nc_cu ${_nc_dir}/nc_kernels.cu ${_nc_dir}/nc_kquant_kernels.cu ${_nc_dir}/nc_engine.cu ${_nc_dir}/nc_mmproj.cu)
 set_source_files_properties(${_nc_cu} PROPERTIES LANGUAGE HIP)
 
 set(_nc_cpp ${_nc_dir}/nc_cpu_mxfp4.cpp ${_engine_root}/src/spec/suffix_drafter.cpp)

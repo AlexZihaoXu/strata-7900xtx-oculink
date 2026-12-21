@@ -547,11 +547,18 @@ struct TekkenTokenizer {
         std::string arguments;
     };
 
+    // A user message with images keeps its parts in order: text (image < 0) or image number `image`. Text parts next
+    // to each other are joined before encoding. Without images, parts is empty and content is used, as before.
+    struct ChatPart {
+        int image = -1;
+        std::string text;
+    };
     struct ChatMessage {
         std::string role;
         std::string content;
         std::string reasoning_content;
         std::vector<ToolCall> tool_calls;
+        std::vector<ChatPart> parts;
     };
 
     static std::vector<ChatMessage> normalize_v15_messages(const std::vector<ChatMessage>& messages) {
@@ -564,6 +571,13 @@ struct TekkenTokenizer {
             if (!norm.empty() && norm.back().role == eff_role &&
                 (eff_role == "user" || eff_role == "assistant")) {
                 auto& prev = norm.back();
+                if (!prev.parts.empty() || !m.parts.empty()) {   // images in either: merge the parts the same way
+                    if (prev.parts.empty() && !prev.content.empty()) prev.parts.push_back({-1, prev.content});
+                    const bool m_empty = m.parts.empty() && m.content.empty();
+                    if (!prev.parts.empty() && !m_empty) prev.parts.push_back({-1, "\n\n"});
+                    if (!m.parts.empty()) prev.parts.insert(prev.parts.end(), m.parts.begin(), m.parts.end());
+                    else if (!m.content.empty()) prev.parts.push_back({-1, m.content});
+                }
                 if (!m.content.empty()) {
                     if (!prev.content.empty()) prev.content += "\n\n";
                     prev.content += m.content;
@@ -584,9 +598,13 @@ struct TekkenTokenizer {
         return norm;
     }
 
+    // image_ids[k]: the ids of image k (its rows and [IMG_END]); image_pos[k] gets where they start.
     std::vector<int> encode_chat_v15_messages(const std::vector<ChatMessage>& messages,
                                               const std::string& reasoning_effort = "low",
-                                              const std::string& tools_json = "") const {
+                                              const std::string& tools_json = "",
+                                              const std::vector<std::vector<int>>* image_ids = nullptr,
+                                              std::vector<int>* image_pos = nullptr) const {
+        if (image_pos) image_pos->assign(image_ids ? image_ids->size() : 0, -1);
         std::vector<int> ids;
         ids.push_back(ID_BOS);
         std::string sys_combined;
@@ -645,8 +663,28 @@ struct TekkenTokenizer {
                 ids.push_back(ID_TOOL_RESULTS_END);
             } else {
                 ids.push_back(ID_INST);
-                auto uids = encode_plain(m.content);
-                ids.insert(ids.end(), uids.begin(), uids.end());
+                if (m.parts.empty()) {
+                    auto uids = encode_plain(m.content);
+                    ids.insert(ids.end(), uids.begin(), uids.end());
+                } else {
+                    std::string text;
+                    auto flush = [&] {
+                        if (text.empty()) return;
+                        auto t = encode_plain(text);
+                        ids.insert(ids.end(), t.begin(), t.end());
+                        text.clear();
+                    };
+                    for (const auto& pt : m.parts) {
+                        if (pt.image < 0) { text += pt.text; continue; }
+                        flush();
+                        if (image_ids && pt.image < (int)image_ids->size()) {
+                            if (image_pos) (*image_pos)[(size_t)pt.image] = (int)ids.size();
+                            const auto& im = (*image_ids)[(size_t)pt.image];
+                            ids.insert(ids.end(), im.begin(), im.end());
+                        }
+                    }
+                    flush();
+                }
                 ids.push_back(ID_INST_END);
             }
         }

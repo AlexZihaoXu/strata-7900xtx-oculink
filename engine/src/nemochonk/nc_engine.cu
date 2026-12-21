@@ -4,7 +4,6 @@
 #include "nc_engine.hpp"
 #include "nc_elastic.hpp"
 #include "nc_requant.hpp"
-#define NC_MMPROJ_STB_IMPL
 #include "nc_mmproj.hpp"
 #include "nc_ckpt.hpp"
 #include "strata/core/conversation_file.hpp"
@@ -1466,6 +1465,7 @@ struct NcEngine::Impl {
         NcStats stats;
         std::unique_ptr<strata::spec::SuffixDrafter> suffix_drafter;
         size_t suffix_synced_len = 0;
+        std::vector<NcImageRows> image_rows;
     };
     std::vector<SlotState> parked;
     int pair_rows = 1;   // step_pair: rows of the selected conversation, the rest belongs to `pair`
@@ -1519,13 +1519,24 @@ struct NcEngine::Impl {
             d.reset();
             synced = 0;
         }
-        for (size_t i = synced; i < committed.size(); ++i) {
-            if (committed[i] >= 0) d.append((int32_t)committed[i]);
+        for (size_t i = synced; i < committed.size(); ++i) {   // image rows are not text: the drafter never sees or proposes them
+            if (committed[i] >= 0 && !nc_is_image_token(committed[i])) d.append((int32_t)committed[i]);
         }
         synced = committed.size();
         if (pending_token >= 0) {
             d.append((int32_t)pending_token);
             synced += 1;
+        }
+    }
+
+    // Image rows of the selected conversation (NcEngine::set_image_rows), by absolute position.
+    std::vector<NcImageRows> image_rows;
+    void stage_image_rows(const int* ids, int pos0, int T, int H, uint16_t* dst_bf16) const {
+        for (const auto& r : image_rows) {
+            const int a = std::max(pos0, r.pos), b = std::min(pos0 + T, r.pos + r.n);
+            for (int p = a; p < b && r.rows; ++p)
+                if (nc_is_image_token(ids[p - pos0]))
+                    std::memcpy(dst_bf16 + (size_t)(p - pos0) * H, r.rows + (size_t)(p - r.pos) * H, (size_t)H * 2);
         }
     }
 
@@ -5053,7 +5064,8 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
     const int K = cfg_.num_experts_per_tok;
 
     NC_CUDA_CHECK(nc_malloc_host(&impl_->h_emb_stage, (size_t)Tmax * H * sizeof(uint16_t)));
-    NC_CUDA_CHECK(nc_malloc_host(&impl_->h_streams_bridge, (size_t)Tmax * R * H * sizeof(float)));
+    // host bridge between GPUs without peer access; only used from the second GPU on (453 MiB pinned at chunk 12288)
+    if (n_gpus > 1) NC_CUDA_CHECK(nc_malloc_host(&impl_->h_streams_bridge, (size_t)Tmax * R * H * sizeof(float)));
 
     for (int gi = 0; gi < n_gpus; ++gi) {
         auto& g = impl_->gpus[(size_t)gi];
@@ -6091,6 +6103,7 @@ void NcEngine::select_slot(int i) {
         std::swap(stats_, s.stats);
         std::swap(impl_->suffix_drafter, s.suffix_drafter);
         std::swap(impl_->suffix_synced_len, s.suffix_synced_len);
+        std::swap(impl_->image_rows, s.image_rows);
     };
     swap_with(impl_->parked[(size_t)active_slot_]);
     swap_with(impl_->parked[(size_t)i]);
@@ -6869,6 +6882,11 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
     }
     Impl::SlotState* const pr = impl_->pair;   // two conversations: rows [0, r0) and [r0, T)
     const int r0 = impl_->pair_rows;
+    // every image token of this call has encoder rows (checked before anything changes)
+    if (token_ids && !image_rows_cover(token_ids, pr ? r0 : T, cur_pos_, err)) return false;
+    if (token_ids && pr)
+        for (int i = r0; i < T; ++i)
+            if (nc_is_image_token(token_ids[i])) { err = "image token in a shared writing pass"; return false; }
     if (cur_pos_ + (pr ? r0 : T) > opts_.max_ctx) {
         err = "context overflow: pos=" + std::to_string(cur_pos_) + " + T=" + std::to_string(T) +
               " > max_ctx=" + std::to_string(opts_.max_ctx);
@@ -6938,6 +6956,7 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
 
         if (token_ids) {
             impl_->stage_token_embeddings(token_ids + done, chunk, H, cfg_.vocab_size, impl_->h_emb_stage);
+            impl_->stage_image_rows(token_ids + done, cur_pos_, chunk, H, impl_->h_emb_stage);   // image tokens: their encoder rows
         } else {
             std::memcpy(impl_->h_emb_stage, emb_bf16 + (size_t)done * H, (size_t)chunk * H * sizeof(uint16_t));
         }
@@ -7511,6 +7530,45 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* 
 
 bool NcEngine::has_mmproj() const {
     return impl_ && impl_->mmproj.is_loaded();
+}
+
+bool NcEngine::image_inspect(NcImage& img, std::string& err) const {
+    if (!has_mmproj()) { err = "this server reads no images (started without --mmproj)"; return false; }
+    return impl_->mmproj.inspect(img, err);
+}
+
+bool NcEngine::image_prepare(NcImage& img, std::string& err) const {
+    if (!has_mmproj()) { err = "this server reads no images (started without --mmproj)"; return false; }
+    return impl_->mmproj.prepare(img, err);
+}
+
+bool NcEngine::encode_image(const NcImage& img, std::vector<uint16_t>& out, std::string& err) {
+    if (!has_mmproj()) { err = "this server reads no images (started without --mmproj)"; return false; }
+    auto& g = impl_->gpus[0];
+    NC_CUDA_CHECK(cudaSetDevice(g.dev_id));
+    // The prompt buffers are idle between passes: the residual streams (max_chunk rows) hold the encoder's activations.
+    // Not while STRATA_LEND points them at lent experts, and not with two GPUs (the streams are bridged between them).
+    NC_CUDA_CHECK(cudaStreamSynchronize(g.stream));
+    void* scratch = nullptr;
+    size_t bytes = 0;
+    if (!impl_->lend.on && impl_->gpus.size() == 1 && g.d_streams && nc_env_int("STRATA_MMPROJ_BORROW", 1)) {
+        scratch = g.d_streams;
+        bytes = (size_t)opts_.max_chunk * (size_t)cfg_.num_residuals * (size_t)cfg_.dim * sizeof(float);
+    }
+    return impl_->mmproj.encode(img, out, scratch, bytes, g.stream, err);
+}
+
+void NcEngine::set_image_rows(std::vector<NcImageRows> rows) { impl_->image_rows = std::move(rows); }
+
+bool NcEngine::image_rows_cover(const int* ids, int n, int first_pos, std::string& err) const {
+    for (int i = 0; i < n; ++i) {
+        if (!nc_is_image_token(ids[i])) continue;
+        const int p = first_pos + i;
+        bool have = false;
+        for (const auto& r : impl_->image_rows) have |= p >= r.pos && p < r.pos + r.n && r.rows;
+        if (!have) { err = "image row at position " + std::to_string(p) + " has no encoder output"; return false; }
+    }
+    return true;
 }
 
 bool NcEngine::encode_image_file(const std::string& path, std::vector<uint16_t>& out_bf16,

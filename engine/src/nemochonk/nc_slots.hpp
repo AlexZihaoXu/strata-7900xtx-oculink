@@ -264,6 +264,12 @@ public:
         Turn r(*this, 0);
         return t_.eng.encode_image_url(u, out, n, err);
     }
+    // Reads one prepared image on the GPU, in this conversation's turn (the other one waits about a second at most).
+    bool encode_image(const NcImage& img, std::vector<uint16_t>& out, std::string& err) {
+        Turn r(*this, 0);
+        return t_.eng.encode_image(img, out, err);
+    }
+    void set_image_rows(std::vector<NcImageRows> rows) { Turn r(*this, 0); t_.eng.set_image_rows(std::move(rows)); }
     void reset_stats() { want_reset_ = true; st_.reset(); }
     const NcStats& stats() const { return st_; }
     int cur_pos() const { return pos_; }
