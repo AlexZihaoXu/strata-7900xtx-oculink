@@ -1219,6 +1219,11 @@ void Saver::count_restore(int64_t tokens) {
     st_.restored_tokens += (uint64_t)tokens;
 }
 
+void Saver::count_point_ms(double ms) {
+    std::lock_guard<std::mutex> l(m_);
+    st_.point_ms += ms;
+}
+
 void Saver::run() {
     for (;;) {
         SaveJob j;

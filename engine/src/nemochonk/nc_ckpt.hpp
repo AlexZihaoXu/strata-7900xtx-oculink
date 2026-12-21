@@ -318,6 +318,7 @@ struct SaverStats {
     uint64_t thinned = 0, evicted_bytes = 0;
     uint64_t restores = 0, restored_tokens = 0;    // filled in by the engine
     double write_ms = 0;
+    double point_ms = 0;                           // engine thread time spent making save points (filled by the engine)
     std::string last_error;
 };
 
@@ -340,6 +341,7 @@ public:
     std::unique_lock<std::mutex> hold() { return std::unique_lock<std::mutex>(io_); }
     SaverStats stats() const;
     void count_restore(int64_t tokens);
+    void count_point_ms(double ms);
 
 private:
     void run();

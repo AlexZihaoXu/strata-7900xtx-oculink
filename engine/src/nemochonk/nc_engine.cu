@@ -947,6 +947,64 @@ static ckpt::Geometry nc_ckpt_geometry(const NcConfig& cfg, NcKvType kv) {
     return g;
 }
 
+struct NcBlockWeightsRef { bool gdp; int idx; };
+
+// STRATA_CKPT_VERIFY=1 (test only): hashes of a slot's recurrent state (Geometry::state_offset order, with the last
+// hidden row) and of its KV rows [0, pos) (per layer and part), read from VRAM. Logged at every save point and after
+// every load, so a test can check that a load puts back exactly the bytes that were live when they were saved.
+static void nc_ckpt_verify_log(const char* what, const ckpt::Geometry& geo, const std::vector<NcBlockWeightsRef>& blocks,
+                               const std::vector<GdpState>& gdp, const std::vector<DsaCache>& dsa, const void* last_h,
+                               const int* toks, int pos, cudaStream_t st,
+                               const ckpt::Store* store = nullptr, ckpt::Id128 node = {}, int k = 0) {
+    cudaStreamSynchronize(st);
+    // After a load, rows [0, k) were already in the slot (computed there, maybe in another pass): those rows are
+    // taken from the files instead, so the hash compares exactly what was saved with what the load put back.
+    std::vector<std::vector<uint8_t>> below((size_t)geo.dsa_layers * geo.kv_parts.size());
+    if (store && k > 0) {
+        for (int l = 0; l < geo.dsa_layers; ++l)
+            for (size_t p = 0; p < geo.kv_parts.size(); ++p) below[(size_t)l * geo.kv_parts.size() + p].resize((size_t)k * geo.kv_parts[p]);
+        std::string e;
+        ckpt::load_kv_rows(*store, geo, node, 0, [&](int l, int p, int64_t r0, int64_t n, const void* src, std::string&) {
+            const uint64_t row = geo.kv_parts[(size_t)p];
+            const int64_t n2 = std::min<int64_t>(n, (int64_t)k - r0);
+            if (n2 > 0) std::memcpy(below[(size_t)l * geo.kv_parts.size() + (size_t)p].data() + (uint64_t)r0 * row, src, (size_t)((uint64_t)n2 * row));
+            return true;
+        }, e);
+        if (!e.empty()) std::fprintf(stderr, "[ckpt] verify: cannot read the rows below %d: %s\n", k, e.c_str());
+    }
+    std::vector<uint8_t> buf;
+    core::SessionHasher hs(1), hk(2);
+    for (const auto& b : blocks) {
+        if (!b.gdp) continue;
+        const auto& gs = gdp[(size_t)b.idx];
+        const void* src[4] = {gs.q_conv, gs.k_conv, gs.v_conv, gs.ssm};
+        for (int p = 0; p < 4; ++p) {
+            buf.resize(geo.gdp_parts[(size_t)p]);
+            cudaMemcpy(buf.data(), src[p], buf.size(), cudaMemcpyDeviceToHost);
+            hs.update(buf.data(), buf.size());
+        }
+    }
+    buf.resize(geo.last_h_bytes);
+    cudaMemcpy(buf.data(), last_h, buf.size(), cudaMemcpyDeviceToHost);
+    hs.update(buf.data(), buf.size());
+    for (size_t l = 0; l < dsa.size(); ++l) {
+        const auto& dc = dsa[l];
+        const uint8_t* src[3] = {static_cast<const uint8_t*>(dc.k_cache), static_cast<const uint8_t*>(dc.v_cache),
+                                 reinterpret_cast<const uint8_t*>(dc.idx_k_cache)};
+        for (int p = 0; p < 3; ++p) {
+            const size_t row = geo.kv_parts[(size_t)p];
+            const int kk = store ? std::min(k, pos) : 0;
+            buf.resize((size_t)pos * row);
+            if (kk > 0) std::memcpy(buf.data(), below[l * 3 + (size_t)p].data(), (size_t)kk * row);
+            cudaMemcpy(buf.data() + (size_t)kk * row, src[p] + (size_t)kk * row, (size_t)(pos - kk) * row, cudaMemcpyDeviceToHost);
+            hk.update(buf.data(), buf.size());
+        }
+    }
+    const ckpt::Id128 pre = ckpt::prefix_hash(reinterpret_cast<const int32_t*>(toks), (size_t)pos);
+    std::fprintf(stderr, "[ckpt] verify %s pos=%d prefix=%s state=%016llx kv=%016llx\n", what, pos, pre.hex().c_str(),
+                 (unsigned long long)hs.digest(), (unsigned long long)hk.digest());
+}
+
 // --ckpt-dir: on-disk checkpoints (nc_ckpt.hpp). A save point copies the recurrent state into a VRAM snapshot on the
 // compute stream (0.04 ms), then to a pinned host buffer on its own stream; the writer thread reads the KV rows and
 // writes the files. Restores load the deepest saved prefix of a prompt into the selected slot.
@@ -965,6 +1023,8 @@ struct NcCkptCtx {
     size_t stage_bytes = 0;
     cudaStream_t snap_stream = nullptr, io_stream = nullptr;
     std::vector<int> last_save;            // per slot: position of the last save point
+    bool verify = false;                   // STRATA_CKPT_VERIFY=1 (test only)
+    std::vector<NcBlockWeightsRef> blocks;
     ~NcCkptCtx() {
         saver.reset();
         cudaSetDevice(dev);
@@ -5656,6 +5716,8 @@ bool NcEngine::ckpt_open(std::string& err) {
     }
     if (!C.store.open(opts_.ckpt_dir, C.id, C.geo, so, err)) { err = "--ckpt-dir: " + err; return false; }
     C.chunk = std::max(256, opts_.ckpt_chunk);
+    C.verify = nc_env_int("STRATA_CKPT_VERIFY", 0) != 0;
+    for (const auto& bw : impl_->blocks) C.blocks.push_back({bw.spec.mixer == MixerKind::GDP, bw.spec.mixer == MixerKind::GDP ? bw.spec.gdp_idx : bw.spec.dsa_idx});
     NC_CUDA_CHECK(cudaSetDevice(C.dev));
     if (cudaStreamCreateWithFlags(&C.snap_stream, cudaStreamNonBlocking) != cudaSuccess ||
         cudaStreamCreateWithFlags(&C.io_stream, cudaStreamNonBlocking) != cudaSuccess) { err = "--ckpt-dir: cannot create streams"; return false; }
@@ -5717,6 +5779,7 @@ void NcEngine::ckpt_point(int slot, int kind) {
     if (pos < 16 || pos == C->last_save[(size_t)slot] || (int)toks.size() != pos || (int)kv.kv_tokens.size() < pos) return;
     for (int i = 0; i < pos; ++i)   // only text, and only rows that hold exactly these tokens
         if (toks[(size_t)i] < 0 || kv.kv_tokens[(size_t)i] != toks[(size_t)i]) return;
+    const auto t0 = std::chrono::steady_clock::now();
     const int b = C->saver->take_buffer();
     if (b < 0) { C->saver->skip(); return; }
     auto& g = impl_->gpus[0];
@@ -5775,6 +5838,8 @@ void NcEngine::ckpt_point(int slot, int kind) {
     }
     C->last_save[(size_t)slot] = pos;
     C->saver->submit(std::move(j));
+    C->saver->count_point_ms(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+    if (C->verify) nc_ckpt_verify_log("save", geo, C->blocks, gdp, dsa, g.d_saved_last_h, toks.data(), pos, g.stream);
 }
 
 int NcEngine::ckpt_restore(const int* ids, int max_match, int have, std::string& err) {
@@ -5839,6 +5904,8 @@ int NcEngine::ckpt_restore(const int* ids, int max_match, int have, std::string&
         return -1;
     }
     impl_->prefix_kv.on_trunk_write(k, ids + k, S - k, impl_->checkpoints);
+    if (C->verify) nc_ckpt_verify_log("load", geo, C->blocks, impl_->gdp_states, impl_->dsa_caches, g.d_saved_last_h, ids, S, g.stream,
+                                      &C->store, m.state_node, k);
     cur_pos_ = S;
     active_tokens_.assign(ids, ids + S);
     if (impl_->suffix_drafter) {
@@ -5867,11 +5934,11 @@ std::string NcEngine::ckpt_stats_json() const {
     char buf[512];
     std::snprintf(buf, sizeof buf,
                   "{\"points\":%llu,\"nodes\":%zu,\"bytes\":%llu,\"saved\":%llu,\"skipped\":%llu,\"failed\":%llu,"
-                  "\"restores\":%llu,\"restored_tokens\":%llu,\"thinned\":%llu,\"evicted_bytes\":%llu,\"write_ms\":%.0f}",
+                  "\"restores\":%llu,\"restored_tokens\":%llu,\"thinned\":%llu,\"evicted_bytes\":%llu,\"write_ms\":%.0f,\"point_ms\":%.2f}",
                   (unsigned long long)st.points, C->store.node_count(), (unsigned long long)C->store.total_bytes(),
                   (unsigned long long)(st.nodes + st.states), (unsigned long long)st.skipped, (unsigned long long)st.failed,
                   (unsigned long long)st.restores, (unsigned long long)st.restored_tokens, (unsigned long long)st.thinned,
-                  (unsigned long long)st.evicted_bytes, st.write_ms);
+                  (unsigned long long)st.evicted_bytes, st.write_ms, st.point_ms);
     return buf;
 }
 
