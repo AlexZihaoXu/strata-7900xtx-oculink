@@ -1031,6 +1031,12 @@ struct NcCkptCtx {
     uint8_t* stage = nullptr;              // pinned, writer thread: KV rows on their way to the file
     size_t stage_bytes = 0;
     cudaStream_t snap_stream = nullptr, io_stream = nullptr;
+    // fast loads (STRATA_CKPT_FAST_LOAD, default on): pinned 4 MiB buffers the reader threads fill, an event per
+    // buffer for the copies out of it, and a stream for those copies
+    std::vector<uint8_t*> load_bufs;
+    std::vector<cudaEvent_t> load_ev;
+    cudaStream_t load_stream = nullptr;
+    int load_threads = 4;
     std::vector<int> last_save;            // per slot: position of the last save point
     bool verify = false;                   // STRATA_CKPT_VERIFY=1 (test only)
     std::vector<NcBlockWeightsRef> blocks;
@@ -1040,6 +1046,10 @@ struct NcCkptCtx {
         if (snap_stream) cudaStreamSynchronize(snap_stream);
         for (auto* h : host) if (h) cudaFreeHost(h);
         if (stage) cudaFreeHost(stage);
+        if (load_stream) cudaStreamSynchronize(load_stream);
+        for (auto* b : load_bufs) if (b) cudaFreeHost(b);
+        for (auto e : load_ev) if (e) cudaEventDestroy(e);
+        if (load_stream) cudaStreamDestroy(load_stream);
         for (auto e : mark) if (e) cudaEventDestroy(e);
         for (auto e : snap_done) if (e) cudaEventDestroy(e);
         for (auto e : host_ev) if (e) cudaEventDestroy(e);
@@ -6346,6 +6356,19 @@ bool NcEngine::ckpt_open(std::string& err) {
     void* st = nullptr;
     if (cudaHostAlloc(&st, C.stage_bytes, cudaHostAllocDefault) != cudaSuccess) { err = "--ckpt-dir: cannot allocate pinned buffers"; return false; }
     C.stage = static_cast<uint8_t*>(st);
+    if (nc_env_int("STRATA_CKPT_FAST_LOAD", 1) != 0) {
+        const int nb = std::clamp(nc_env_int("STRATA_CKPT_LOAD_BUFS", 16), 2, 64);
+        C.load_threads = std::clamp(nc_env_int("STRATA_CKPT_LOAD_THREADS", 4), 1, 16);
+        if (cudaStreamCreateWithFlags(&C.load_stream, cudaStreamNonBlocking) != cudaSuccess) { err = "--ckpt-dir: cannot create streams"; return false; }
+        for (int i = 0; i < nb; ++i) {
+            void* p = nullptr;
+            cudaEvent_t ev = nullptr;
+            if (cudaHostAlloc(&p, ckpt::kBlockBytes, cudaHostAllocDefault) != cudaSuccess ||
+                cudaEventCreateWithFlags(&ev, cudaEventDisableTiming) != cudaSuccess) { err = "--ckpt-dir: cannot allocate pinned buffers"; return false; }
+            C.load_bufs.push_back(static_cast<uint8_t*>(p));
+            C.load_ev.push_back(ev);
+        }
+    }
     C.last_save.assign(slots, 0);
     ckpt::SaverOptions sv;
     sv.pool_bytes = so.max_bytes;
@@ -6465,13 +6488,22 @@ int NcEngine::ckpt_restore(const int* ids, int max_match, int have, std::string&
     static const int min_gain = std::max(1, nc_env_int("STRATA_CKPT_MIN_GAIN", 64));
     const ckpt::Match m = C->store.find(reinterpret_cast<const int32_t*>(ids), max_match, max_match);
     if (m.state_node.zero() || m.state_pos < (int64_t)have + min_gain) return 0;
-    const auto t0 = std::chrono::steady_clock::now();
+    using clk = std::chrono::steady_clock;
+    auto ms_since = [](clk::time_point t) { return std::chrono::duration<double, std::milli>(clk::now() - t).count(); };
+    const auto t0 = clk::now();
     const int S = (int)m.state_pos;
-    ckpt_wait(active_slot_);
-    auto hold = C->saver->hold();   // no save, thinning or eviction while the files are read
     const auto& kvt = impl_->prefix_kv.kv_tokens;
     int k = 0;   // rows already in place
     while (k < S && k < (int)kvt.size() && kvt[(size_t)k] >= 0 && kvt[(size_t)k] == ids[k]) ++k;
+    // Saves of this slot still to be written read its KV rows from the GPU: wait for those that read rows from k on
+    // (the load overwrites those). STRATA_CKPT_WAIT_ALL=1: wait for every save of the slot, as before.
+    static const bool wait_all = nc_env_int("STRATA_CKPT_WAIT_ALL", 0) != 0;
+    if (wait_all) ckpt_wait(active_slot_);
+    else C->saver->wait_slot_rows(active_slot_, k);
+    const double wait_slot_ms = ms_since(t0);
+    const auto t_hold = clk::now();
+    auto hold = C->saver->hold();   // no save, thinning or eviction while the files are opened (old path: read)
+    const double wait_hold_ms = ms_since(t_hold);
     auto& g = impl_->gpus[0];
     cudaSetDevice(g.dev_id);
     cudaStreamSynchronize(g.stream);
@@ -6494,13 +6526,70 @@ int NcEngine::ckpt_restore(const int* ids, int max_match, int have, std::string&
     };
     std::string e;
     uint8_t* snap = C->snap[(size_t)active_slot_];
-    bool ok = cudaEventSynchronize(C->snap_done[(size_t)active_slot_]) == cudaSuccess &&
-              ckpt::load_kv_rows(C->store, geo, m.state_node, k, sink, e, &bytes) &&
-              ckpt::load_state(C->store, m.state_node, [&](uint64_t off, const void* src, size_t n, std::string& e2) {
-                  if (cudaMemcpy(snap + off, src, n, cudaMemcpyHostToDevice) == cudaSuccess) return true;
-                  e2 = "state to the GPU failed";
-                  return false;
-              }, e);
+    const auto t_load = clk::now();
+    char prof[320] = "";
+    bool ok = cudaEventSynchronize(C->snap_done[(size_t)active_slot_]) == cudaSuccess;
+    if (ok && !C->load_bufs.empty()) {
+        // fast path: reader threads fill pinned buffers; each checked block is copied to the GPU without waiting
+        ckpt::ParallelLoad pl;
+        pl.bufs = C->load_bufs;
+        pl.threads = C->load_threads;
+        pl.direct = nc_env_int("STRATA_CKPT_LOAD_DIRECT", 1) != 0;
+        pl.reuse = [&](int slot, std::string& e2) {
+            if (cudaEventSynchronize(C->load_ev[(size_t)slot]) == cudaSuccess) return true;
+            e2 = "waiting for a GPU copy failed";
+            return false;
+        };
+        pl.after = [&](int slot, std::string& e2) {
+            if (cudaEventRecord(C->load_ev[(size_t)slot], C->load_stream) == cudaSuccess) return true;
+            e2 = "GPU event failed";
+            return false;
+        };
+        ckpt::ByteSink kv = [&](int l, int p, uint64_t dst_off, const void* src, size_t n, int, std::string& e2) {
+            const auto& dc = impl_->dsa_caches[(size_t)l];
+            uint8_t* base = p == 0 ? static_cast<uint8_t*>(dc.k_cache) : p == 1 ? static_cast<uint8_t*>(dc.v_cache)
+                                                                         : reinterpret_cast<uint8_t*>(dc.idx_k_cache);
+            if (cudaMemcpyAsync(base + dst_off, src, n, cudaMemcpyHostToDevice, C->load_stream) == cudaSuccess) return true;
+            e2 = "KV rows to the GPU failed";
+            return false;
+        };
+        ckpt::StateSink stf = [&](uint64_t off, const void* src, size_t n, int, std::string& e2) {
+            if (off + n <= geo.state_bytes() && cudaMemcpyAsync(snap + off, src, n, cudaMemcpyHostToDevice, C->load_stream) == cudaSuccess) return true;
+            e2 = "state to the GPU failed";
+            return false;
+        };
+        ckpt::LoadStats ls;
+        ok = ckpt::load_parallel(C->store, geo, m.state_node, k, kv, &stf, pl, e, &ls, [&] { hold.unlock(); });
+        const auto t_sync = clk::now();
+        ok &= cudaStreamSynchronize(C->load_stream) == cudaSuccess;   // also after a failure: no copy may still read the buffers
+        bytes = ls.bytes_used - (ls.bytes_used >= geo.state_bytes() ? geo.state_bytes() : 0);
+        std::snprintf(prof, sizeof prof, " | wait %.0f+%.0f ms, open %.0f, blocks %llu (%d/%d files direct), wait for reads %.0f, "
+                      "copies issued %.0f, buffer reuse %.0f, final sync %.0f; threads: read %.0f, hash %.0f ms",
+                      wait_slot_ms, wait_hold_ms, ls.open_ms, (unsigned long long)ls.blocks, ls.direct_files, ls.files, ls.wait_ms,
+                      ls.sink_ms, ls.reuse_ms, ms_since(t_sync), ls.read_ms, ls.hash_ms);
+    } else if (ok) {
+        double sink_ms = 0.0, rd = 0.0, hs = 0.0;
+        ckpt::block_prof_take(rd, hs);
+        ckpt::RowSink timed = [&](int l, int p, int64_t r0, int64_t n, const void* src, std::string& e2) {
+            const auto t = clk::now();
+            const bool r = sink(l, p, r0, n, src, e2);
+            sink_ms += ms_since(t);
+            return r;
+        };
+        ok = ckpt::load_kv_rows(C->store, geo, m.state_node, k, timed, e, &bytes) &&
+             ckpt::load_state(C->store, m.state_node, [&](uint64_t off, const void* src, size_t n, std::string& e2) {
+                 const auto t = clk::now();
+                 const bool r = cudaMemcpy(snap + off, src, n, cudaMemcpyHostToDevice) == cudaSuccess;
+                 sink_ms += ms_since(t);
+                 if (r) return true;
+                 e2 = "state to the GPU failed";
+                 return false;
+             }, e);
+        ckpt::block_prof_take(rd, hs);
+        std::snprintf(prof, sizeof prof, " | old path: wait %.0f+%.0f ms, file reads %.0f, hash %.0f, GPU copies %.0f, other %.0f ms",
+                      wait_slot_ms, wait_hold_ms, rd, hs, sink_ms, ms_since(t_load) - rd - hs - sink_ms);
+    }
+    if (hold.owns_lock()) hold.unlock();
     if (ok) {
         for (const auto& bw : impl_->blocks) {
             if (bw.spec.mixer != MixerKind::GDP) continue;
@@ -6514,7 +6603,6 @@ int NcEngine::ckpt_restore(const int* ids, int max_match, int have, std::string&
         ok &= cudaStreamSynchronize(g.stream) == cudaSuccess;
         if (!ok) e = "state copy on the GPU failed";
     }
-    hold.unlock();
     if (!ok) {
         std::fprintf(stderr, "[ckpt] load of %d tokens failed, reading the prompt instead: %s\n", S, e.c_str());
         reset_state();
@@ -6538,8 +6626,8 @@ int NcEngine::ckpt_restore(const int* ids, int max_match, int have, std::string&
     C->saver->count_restore(S - k);
     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     if (!opts_.quiet)
-        std::fprintf(stderr, "[ckpt] slot %d: loaded %d tokens from disk (%d already in place, %.1f MB read) in %.1f ms\n",
-                     active_slot_, S, k, (double)(bytes + geo.state_bytes()) / 1e6, ms);
+        std::fprintf(stderr, "[ckpt] slot %d: loaded %d tokens from disk (%d already in place, %.1f MB read) in %.1f ms%s\n",
+                     active_slot_, S, k, (double)(bytes + geo.state_bytes()) / 1e6, ms, prof);
     (void)err;
     return S;
 }

@@ -17,6 +17,11 @@
 #include <functional>
 #include <string>
 #include <vector>
+#include <chrono>
+#include <atomic>
+#include <condition_variable>
+#include <mutex>
+#include <thread>
 
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -502,6 +507,75 @@ static void test_rows(const std::string& root) {
     }, err));
     CHECK(ok_state && next == g.state_bytes());
     CHECK(!load_state(s, b, [](uint64_t, const void*, size_t, std::string&) { return true; }, err));   // b has none
+
+    // load_parallel gives the same bytes. The sinks only note their copies; a copy runs when its buffer is about to be
+    // reused or at the end (as an async GPU copy would), so a buffer overwritten too early shows up as wrong data.
+    auto par = [&](const Id128& node, int64_t from, int threads, int nbuf, bool direct, bool with_state, LoadStats* ls,
+                   std::vector<std::vector<uint8_t>>& back, std::vector<uint8_t>& stb, std::string& e) {
+        back.assign(slot.size(), {});
+        for (int l = 0; l < g.dsa_layers; ++l)
+            for (int p = 0; p < P; ++p) back[(size_t)(l * P + p)].assign((size_t)N * g.kv_parts[(size_t)p], 0);
+        stb.assign(g.state_bytes(), 0);
+        std::vector<uint8_t*> bufs;
+        for (int i = 0; i < nbuf; ++i) bufs.push_back(static_cast<uint8_t*>(std::aligned_alloc(kAlign, kBlockBytes)));
+        struct Copy { uint8_t* dst; const uint8_t* src; size_t n; };
+        std::vector<std::vector<Copy>> pending((size_t)nbuf);
+        std::vector<int> state_of((size_t)nbuf, 0);   // 0 free, 1 filled (sinks may run), 2 copies recorded
+        bool order_ok = true, range_ok = true;
+        auto run = [&](int sl) { for (auto& c : pending[(size_t)sl]) std::memcpy(c.dst, c.src, c.n); pending[(size_t)sl].clear(); };
+        ParallelLoad o;
+        o.bufs = bufs;
+        o.threads = threads;
+        o.direct = direct;
+        o.reuse = [&](int sl, std::string&) { order_ok &= state_of[(size_t)sl] == 2; run(sl); state_of[(size_t)sl] = 0; return true; };
+        o.after = [&](int sl, std::string&) { order_ok &= state_of[(size_t)sl] != 2; state_of[(size_t)sl] = 2; return true; };
+        ByteSink kv = [&](int l, int p, uint64_t dst, const void* src, size_t n, int sl, std::string& e2) {
+            auto& a = back[(size_t)(l * P + p)];
+            if (dst < (uint64_t)from * g.kv_parts[(size_t)p] || dst + n > a.size()) { range_ok = false; e2 = "range"; return false; }
+            order_ok &= state_of[(size_t)sl] != 2;
+            pending[(size_t)sl].push_back({a.data() + dst, static_cast<const uint8_t*>(src), n});
+            return true;
+        };
+        StateSink sts = [&](uint64_t off, const void* src, size_t n, int sl, std::string& e2) {
+            if (off + n > stb.size()) { range_ok = false; e2 = "range"; return false; }
+            pending[(size_t)sl].push_back({stb.data() + off, static_cast<const uint8_t*>(src), n});
+            return true;
+        };
+        int opened = 0;
+        const bool r = load_parallel(s, g, node, from, kv, with_state ? &sts : nullptr, o, e, ls, [&] { ++opened; });
+        for (int i = 0; i < nbuf; ++i) run(i);
+        for (auto* b2 : bufs) std::free(b2);
+        CHECK(order_ok && range_ok && opened == 1);
+        return r;
+    };
+    for (int64_t from : {(int64_t)0, (int64_t)1499, (int64_t)2100, (int64_t)3700, (int64_t)4999})
+        for (auto [threads, nbuf] : {std::pair{1, 1}, std::pair{1, 2}, std::pair{3, 3}, std::pair{4, 16}, std::pair{16, 5}})
+            for (bool direct : {false, true}) {
+                std::vector<std::vector<uint8_t>> back;
+                std::vector<uint8_t> stb;
+                LoadStats ls;
+                CHECK(par(c, from, threads, nbuf, direct, true, &ls, back, stb, err));
+                CHECK(ls.bytes_used == (uint64_t)(N - from) * g.kv_token_bytes() + g.state_bytes());
+                CHECK(ls.files == (from >= 3700 ? 2 : from >= 1500 ? 3 : 4));
+                bool same = true, untouched = true, st_ok = true;
+                for (int l = 0; l < g.dsa_layers; ++l)
+                    for (int p = 0; p < P; ++p) {
+                        const uint64_t row = g.kv_parts[(size_t)p], cut = (uint64_t)from * row;
+                        const auto& x = slot[(size_t)(l * P + p)];
+                        const auto& y = back[(size_t)(l * P + p)];
+                        same = same && std::equal(x.begin() + (std::ptrdiff_t)cut, x.end(), y.begin() + (std::ptrdiff_t)cut);
+                        for (uint64_t i = 0; i < cut && untouched; ++i) untouched = y[(size_t)i] == 0;
+                    }
+                for (size_t i = 0; i < stb.size() && st_ok; ++i) st_ok = stb[i] == pattern(55, i);
+                CHECK(same && untouched && st_ok);
+            }
+    {   // no state asked: only rows; a node without a state file cannot give one
+        std::vector<std::vector<uint8_t>> back;
+        std::vector<uint8_t> stb;
+        LoadStats ls;
+        CHECK(par(b, 0, 4, 4, true, false, &ls, back, stb, err) && ls.bytes_used == 3700 * g.kv_token_bytes());
+        CHECK(!par(b, 0, 4, 4, true, true, nullptr, back, stb, err));
+    }
     // a damaged middle node stops the load with an error naming it
     uint64_t b_payload = 0;
     {
@@ -513,7 +587,85 @@ static void test_rows(const std::string& root) {
     RowSink any = [](int, int, int64_t, int64_t, const void*, std::string&) { return true; };
     CHECK(!load_kv_rows(s, g, c, 0, any, err) && err.find(b.hex()) != std::string::npos);
     CHECK(load_kv_rows(s, g, c, 3700, any, err));   // rows only from c: b is not read
+    for (bool direct : {false, true}) {
+        std::vector<std::vector<uint8_t>> back;
+        std::vector<uint8_t> stb;
+        err.clear();
+        CHECK(!par(c, 0, 4, 6, direct, true, nullptr, back, stb, err) && err.find(b.hex()) != std::string::npos &&
+              err.find("checksum") != std::string::npos);
+        CHECK(par(c, 3700, 4, 6, direct, true, nullptr, back, stb, err));
+    }
+    // a damaged state file is refused too
+    {
+        Reader rc;
+        CHECK(s.open_state(c, rc, err));
+        const uint64_t off = rc.info().payload_off + rc.info().payload_bytes - 3;
+        rc.close();
+        flip(s.dir() + "/n-" + c.hex() + ".st", off);
+        std::vector<std::vector<uint8_t>> back;
+        std::vector<uint8_t> stb;
+        CHECK(!par(c, 3700, 2, 2, true, true, nullptr, back, stb, err) && err.find(".st") != std::string::npos);
+        CHECK(par(c, 3700, 2, 2, true, false, nullptr, back, stb, err));
+    }
     s.close();
+}
+
+// Saver::wait_slot_rows: only jobs that read rows at or past the given row hold it up.
+static void test_wait_rows(const std::string& root) {
+    const Geometry g = small_geo();
+    const Identity id = ident("all:6", g);
+    StoreOptions so;
+    so.min_free_bytes = 0;
+    so.durable = false;
+    std::string err;
+    Store s;
+    CHECK(s.open(root, id, g, so, err));
+    const uint64_t sb = g.state_bytes();
+    std::vector<uint8_t> mem(sb, 7);
+    const std::vector<int32_t> conv = toks(400, 9);
+    RowSource rows = [&g](int, int p, int64_t, int64_t n, void* dst, std::string&) {
+        std::memset(dst, 5, (size_t)((uint64_t)n * g.kv_parts[(size_t)p]));
+        return true;
+    };
+    SaverOptions o;
+    o.pool_bytes = 1ull << 40;
+    Saver sv(s, g, o, {mem.data()});
+    std::mutex gm;
+    std::condition_variable gcv;
+    bool go = false, started = false;
+    const int b = sv.take_buffer();
+    CHECK(b >= 0);
+    SaveJob j;
+    j.slot = 0; j.kind = NodeKind::chunk; j.buf = b;
+    j.ready = [&](std::string&) {
+        std::unique_lock<std::mutex> l(gm);
+        started = true;
+        gcv.notify_all();
+        gcv.wait(l, [&] { return go; });
+        return true;
+    };
+    j.rows = rows;
+    j.tokens.assign(conv.begin(), conv.begin() + 300);
+    sv.submit(std::move(j));
+    {
+        std::unique_lock<std::mutex> l(gm);
+        gcv.wait(l, [&] { return started; });
+    }
+    sv.wait_slot_rows(0, 300);   // reads rows below 300 only: no wait
+    sv.wait_slot_rows(1, 0);     // another slot: no wait
+    std::atomic<bool> done{false};
+    std::thread w([&] { sv.wait_slot_rows(0, 299); done = true; });
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    CHECK(!done);
+    {
+        std::lock_guard<std::mutex> l(gm);
+        go = true;
+    }
+    gcv.notify_all();
+    w.join();
+    CHECK(done);
+    sv.wait_slot(0);
+    CHECK(sv.stats().failed == 0 && s.node_count() == 1);
 }
 
 // The background writer: save points in order, branches share their prefix, thinning, eviction, buffers.
@@ -1196,6 +1348,7 @@ int main(int argc, char** argv) {
     test_real_sizes(dir + "/real");
     test_rows(dir + "/rows");
     test_saver(dir + "/saver");
+    test_wait_rows(dir + "/waitrows");
     test_thin(dir + "/thin");
     test_splits();
     test_sim(dir + "/sim");

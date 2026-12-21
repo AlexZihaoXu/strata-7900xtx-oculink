@@ -172,10 +172,19 @@ public:
     bool read_payload(uint64_t off, void* dst, size_t n, std::string& err);
     // Reads and checks every payload block (a full check without keeping the data).
     bool verify_payload(std::string& err);
+    // Fast loads: a second descriptor on the same file with O_DIRECT (through /proc/self/fd, same inode checked).
+    // false: the filesystem refuses it; read_block then reads through the page cache.
+    bool open_direct();
+    bool direct() const { return dfd_ >= 0; }
+    uint64_t blocks() const { return block_hash_.size(); }
+    // Payload block `b` into `dst` (kBlockBytes, kAlign-aligned), its hash checked before returning true. `n`: its
+    // length. Safe to call from several threads at once (positional reads; nothing in the Reader changes).
+    bool read_block(uint64_t b, uint8_t* dst, size_t& n, std::string& err, double* read_ms = nullptr, double* hash_ms = nullptr) const;
     void close();
 private:
     bool load_block(uint64_t b, std::string& err);
     int fd_ = -1;
+    int dfd_ = -1;
     FileInfo info_;
     std::vector<uint8_t> meta_;
     std::vector<uint64_t> block_hash_;
@@ -328,6 +337,40 @@ bool load_state(const Store& s, const Id128& node,
                 const std::function<bool(uint64_t off, const void* src, size_t n, std::string& err)>& sink,
                 std::string& err);
 
+// Time spent in Reader::read_payload's block reads and hash checks (all readers) since the last call; resets.
+void block_prof_take(double& read_ms, double& hash_ms);
+
+// ---- fast loads: the files of a chain read in 4 MiB blocks by a few threads (O_DIRECT where the filesystem takes
+// it), several blocks in flight; each block's hash is checked before any byte of it goes to a sink.
+
+struct LoadStats {
+    double open_ms = 0, read_ms = 0, hash_ms = 0;   // read and hash: summed over the reader threads
+    double wait_ms = 0, sink_ms = 0, reuse_ms = 0;  // on the calling thread: waiting for blocks, in the sinks, in reuse
+    uint64_t blocks = 0, bytes_read = 0, bytes_used = 0;
+    int files = 0, direct_files = 0;
+};
+struct ParallelLoad {
+    std::vector<uint8_t*> bufs;   // each kBlockBytes, kAlign-aligned (pinned memory for async GPU copies); at least 1
+    int threads = 4;
+    bool direct = true;           // try O_DIRECT
+    // Called before buffer `slot` is read into again: wait until nothing still copies out of it. May be empty.
+    std::function<bool(int slot, std::string& err)> reuse;
+    // Called after every piece of a block in buffer `slot` went to the sinks (e.g. record a GPU event). May be empty.
+    std::function<bool(int slot, std::string& err)> after;
+};
+// Receives `n` bytes of DSA layer `layer`, part `part` for byte `dst_off` of that part's array (row r starts at
+// r * part bytes), from `src` inside buffer `slot`. `src` stays valid until `reuse(slot)` is called.
+using ByteSink = std::function<bool(int layer, int part, uint64_t dst_off, const void* src, size_t n, int slot, std::string& err)>;
+// Receives `n` bytes of the state payload at `off`, from `src` inside buffer `slot` (valid as for ByteSink).
+using StateSink = std::function<bool(uint64_t off, const void* src, size_t n, int slot, std::string& err)>;
+// The KV rows [from, pos1 of `node`) along the node's chain (as load_kv_rows) and, when `state` is set, the node's
+// state payload (as load_state). Blocks arrive in no fixed order. The files are opened first, under the caller's
+// lock if it holds one; after that a removed file stays readable. Returns false on the first error (a sink may have
+// received part of the data by then).
+bool load_parallel(const Store& s, const Geometry& g, const Id128& node, int64_t from, const ByteSink& kv,
+                   const StateSink* state, const ParallelLoad& opt, std::string& err, LoadStats* stats = nullptr,
+                   const std::function<void()>& opened = nullptr);
+
 // ---- automatic saving: a background writer thread
 
 struct SaverOptions {
@@ -369,6 +412,8 @@ public:
     void submit(SaveJob j);
     void skip();                         // counts a skipped point
     void wait_slot(int slot);            // until no job of `slot` is queued or running (its rows may change after)
+    // Until no queued or running job of `slot` reads rows at or past `row` (rows below `row` stay as they are).
+    void wait_slot_rows(int slot, int64_t row);
     void wait_idle();
     // Holds the writer between jobs (no save, thinning or eviction runs while the lock is held): for restores.
     std::unique_lock<std::mutex> hold() { return std::unique_lock<std::mutex>(io_); }
@@ -390,6 +435,8 @@ private:
     std::mutex io_;
     std::deque<SaveJob> q_;
     std::map<int, int> pending_;         // slot -> queued + running jobs
+    int run_slot_ = -1;                  // the running job's slot and position (-1: none)
+    int64_t run_pos_ = 0;
     bool stop_ = false;
     SaverStats st_;
     std::thread th_;

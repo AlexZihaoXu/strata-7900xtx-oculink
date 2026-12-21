@@ -4,10 +4,15 @@
 #include "strata/core/conversation_file.hpp"   // SessionHasher, session_hash64, SessionIdentityBuilder
 
 #include <algorithm>
+#include <atomic>
 #include <bit>
 #include <cerrno>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
+#include <deque>
+#include <mutex>
+#include <thread>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
@@ -478,7 +483,8 @@ Reader::Reader() = default;
 Reader::~Reader() { close(); }
 void Reader::close() {
     if (fd_ >= 0) ::close(fd_);
-    fd_ = -1;
+    if (dfd_ >= 0) ::close(dfd_);
+    fd_ = dfd_ = -1;
     meta_.clear();
     block_hash_.clear();
     buf_block_ = UINT64_MAX;
@@ -557,8 +563,15 @@ bool Reader::open(const std::string& path, uint64_t identity, FileKind kind, std
     return true;
 }
 
+namespace { std::atomic<uint64_t> g_block_read_us{0}, g_block_hash_us{0}; }
+void block_prof_take(double& read_ms, double& hash_ms) {
+    read_ms = (double)g_block_read_us.exchange(0) * 1e-3;
+    hash_ms = (double)g_block_hash_us.exchange(0) * 1e-3;
+}
+
 bool Reader::load_block(uint64_t b, std::string& err) {
     if (buf_block_ == b) return true;
+    const auto t0 = std::chrono::steady_clock::now();
     const uint64_t off = b * kBlockBytes;
     const size_t n = (size_t)std::min<uint64_t>(kBlockBytes, info_.payload_bytes - off);
     buf_.resize(kBlockBytes);
@@ -571,12 +584,64 @@ bool Reader::load_block(uint64_t b, std::string& err) {
         if (r <= 0) { err = r < 0 ? std::string(std::strerror(errno)) : std::string("file ends early"); buf_block_ = UINT64_MAX; return false; }
         d += r; left -= (size_t)r; at += (uint64_t)r;
     }
-    if (block_hash(buf_.data(), n, b) != block_hash_[(size_t)b]) {
+    const auto t1 = std::chrono::steady_clock::now();
+    const bool hash_ok = block_hash(buf_.data(), n, b) == block_hash_[(size_t)b];
+    g_block_read_us += (uint64_t)std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count();
+    g_block_hash_us += (uint64_t)std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t1).count();
+    if (!hash_ok) {
         err = "payload checksum mismatch in block " + std::to_string(b);
         buf_block_ = UINT64_MAX;
         return false;
     }
     buf_block_ = b;
+    return true;
+}
+
+bool Reader::open_direct() {
+    if (fd_ < 0 || O_DIRECT == 0) return false;
+    if (dfd_ >= 0) return true;
+    char p[64];
+    std::snprintf(p, sizeof p, "/proc/self/fd/%d", fd_);
+    const int d = ::open(p, O_RDONLY | O_DIRECT | O_CLOEXEC);
+    if (d < 0) return false;
+    struct stat a {}, b {};
+    if (::fstat(fd_, &a) != 0 || ::fstat(d, &b) != 0 || a.st_dev != b.st_dev || a.st_ino != b.st_ino || !S_ISREG(b.st_mode)) {
+        ::close(d);
+        return false;
+    }
+    dfd_ = d;
+    return true;
+}
+
+bool Reader::read_block(uint64_t b, uint8_t* dst, size_t& n, std::string& err, double* read_ms, double* hash_ms) const {
+    using clk = std::chrono::steady_clock;
+    if (fd_ < 0) { err = "not open"; return false; }
+    if (b >= block_hash_.size()) { err = "block past the payload"; return false; }
+    const uint64_t off = b * kBlockBytes;
+    n = (size_t)std::min<uint64_t>(kBlockBytes, info_.payload_bytes - off);
+    const uint64_t at0 = info_.payload_off + off;   // kAlign-aligned: payload_off and kBlockBytes are
+    const auto t0 = clk::now();
+    // O_DIRECT: whole aligned pages (the last read may stop at the end of the file, after the payload)
+    auto read_all = [&](int fd, size_t want, bool direct) -> int {
+        size_t got = 0;
+        while (got < n) {
+            const ssize_t r = ::pread(fd, dst + got, want - got, (off_t)(at0 + got));
+            if (r < 0 && errno == EINTR) continue;
+            if (r < 0) return errno;
+            if (r == 0) return -1;
+            got += (size_t)r;
+            if (direct && got % kAlign) { if (got >= n) break; return EINVAL; }   // short unaligned read mid-file
+        }
+        return 0;
+    };
+    int e = dfd_ >= 0 ? read_all(dfd_, (size_t)align_up(n, kAlign), true) : -2;
+    if (e == EINVAL || e == -2) e = read_all(fd_, n, false);   // no O_DIRECT here: through the page cache
+    if (read_ms) *read_ms += std::chrono::duration<double, std::milli>(clk::now() - t0).count();
+    if (e) { err = e < 0 ? std::string("file ends early") : std::string(std::strerror(e)); return false; }
+    const auto t1 = clk::now();
+    const bool ok = block_hash(dst, n, b) == block_hash_[(size_t)b];
+    if (hash_ms) *hash_ms += std::chrono::duration<double, std::milli>(clk::now() - t1).count();
+    if (!ok) { err = "payload checksum mismatch in block " + std::to_string(b); return false; }
     return true;
 }
 
@@ -1251,6 +1316,167 @@ bool load_state(const Store& s, const Id128& node,
     return true;
 }
 
+bool load_parallel(const Store& s, const Geometry& g, const Id128& node, int64_t from, const ByteSink& kv,
+                   const StateSink* state, const ParallelLoad& opt, std::string& err, LoadStats* stats,
+                   const std::function<void()>& opened) {
+    using clk = std::chrono::steady_clock;
+    auto ms_since = [](clk::time_point t) { return std::chrono::duration<double, std::milli>(clk::now() - t).count(); };
+    LoadStats st;
+    const auto t_open = clk::now();
+    // what each kv file must deliver: per (layer, part) the payload range [lo, hi) and where it goes
+    struct Range { int l, p; uint64_t lo, hi, dst; };
+    struct File { std::unique_ptr<Reader> r; std::vector<Range> ranges; bool is_state = false; Id128 id; };
+    std::vector<File> files;
+    struct Job { size_t f; uint64_t b; };
+    std::vector<Job> jobs;
+    auto open_failed = [&](const std::string& e) { err = e; if (opened) opened(); return false; };
+    {
+        const std::vector<Id128> chain = s.chain(node);
+        if (chain.empty()) return open_failed("checkpoint: unknown node");
+        for (const Id128& c : chain) {
+            NodeInfo ni;
+            if (!s.get(c, ni)) return open_failed("checkpoint: node removed while loading");
+            if (ni.meta.pos1 <= from) continue;
+            File f;
+            f.r = std::make_unique<Reader>();
+            f.id = c;
+            std::string e;
+            if (!s.open_kv(c, *f.r, e)) return open_failed(e);
+            const int64_t n = ni.meta.pos1 - ni.meta.pos0, first = std::max(from, ni.meta.pos0);
+            if (n <= 0 || f.r->info().payload_bytes != g.kv_payload_bytes(n)) return open_failed("checkpoint: n-" + c.hex() + ".kv: payload size does not match its rows");
+            std::set<uint64_t> need;
+            for (int l = 0; l < g.dsa_layers; ++l)
+                for (int p = 0; p < (int)g.kv_parts.size(); ++p) {
+                    const uint64_t row = g.kv_parts[(size_t)p], arr = g.kv_array_offset(n, l, p);
+                    Range r{l, p, arr + (uint64_t)(first - ni.meta.pos0) * row, arr + (uint64_t)n * row, (uint64_t)first * row};
+                    if (r.lo >= r.hi) continue;
+                    f.ranges.push_back(r);
+                    for (uint64_t b = r.lo / kBlockBytes; b <= (r.hi - 1) / kBlockBytes; ++b) need.insert(b);
+                }
+            if (opt.direct) st.direct_files += f.r->open_direct();
+            for (uint64_t b : need) jobs.push_back({files.size(), b});
+            files.push_back(std::move(f));
+        }
+        if (state) {
+            File f;
+            f.r = std::make_unique<Reader>();
+            f.is_state = true;
+            f.id = node;
+            std::string e;
+            if (!s.open_state(node, *f.r, e)) return open_failed(e);
+            if (f.r->info().payload_bytes != g.state_bytes()) return open_failed("checkpoint: state payload size does not match");
+            if (opt.direct) st.direct_files += f.r->open_direct();
+            for (uint64_t b = 0; b < f.r->blocks(); ++b) jobs.push_back({files.size(), b});
+            files.push_back(std::move(f));
+        }
+    }
+    if (opened) opened();   // every file is open: removing one now does not stop its reads
+    st.files = (int)files.size();
+    st.open_ms = ms_since(t_open);
+    const size_t N = jobs.size(), W = opt.bufs.size();
+    if (N && !W) { err = "checkpoint: no load buffers"; return false; }
+
+    struct Res { int state = 0; size_t n = 0; std::string err; };   // 0 queued, 1 ready, 2 failed
+    std::vector<Res> res(N);
+    std::mutex mu;
+    std::condition_variable cv_work, cv_done;
+    std::deque<size_t> queue;
+    bool stop = false;
+    double read_ms = 0, hash_ms = 0;
+    auto worker = [&] {
+        double rd = 0, hs = 0;
+        for (;;) {
+            size_t j;
+            {
+                std::unique_lock<std::mutex> l(mu);
+                cv_work.wait(l, [&] { return stop || !queue.empty(); });
+                if (stop || queue.empty()) break;
+                j = queue.front();
+                queue.pop_front();
+            }
+            size_t n = 0;
+            std::string e;
+            const bool ok = files[jobs[j].f].r->read_block(jobs[j].b, opt.bufs[j % W], n, e, &rd, &hs);
+            {
+                std::lock_guard<std::mutex> l(mu);
+                res[j].n = n;
+                res[j].err = std::move(e);
+                res[j].state = ok ? 1 : 2;
+            }
+            cv_done.notify_all();
+        }
+        std::lock_guard<std::mutex> l(mu);
+        read_ms += rd;
+        hash_ms += hs;
+    };
+    std::vector<std::thread> th;
+    const int T = (int)std::clamp<size_t>((size_t)std::max(1, opt.threads), 1, std::min<size_t>(std::max<size_t>(W, 1), std::max<size_t>(N, 1)));
+    for (int i = 0; i < T && N; ++i) th.emplace_back(worker);
+    bool ok = true;
+    size_t issued = 0;
+    for (size_t j = 0; ok && j < N; ++j) {
+        // keep W blocks in flight; a buffer is read into again only after its earlier block went to the sinks
+        while (issued < N && issued < j + W) {
+            const int slot = (int)(issued % W);
+            if (issued >= W && opt.reuse) {
+                const auto t = clk::now();
+                ok = opt.reuse(slot, err);
+                st.reuse_ms += ms_since(t);
+                if (!ok) break;
+            }
+            {
+                std::lock_guard<std::mutex> l(mu);
+                queue.push_back(issued++);
+            }
+            cv_work.notify_one();
+        }
+        if (!ok) break;
+        {
+            const auto t = clk::now();
+            std::unique_lock<std::mutex> l(mu);
+            cv_done.wait(l, [&] { return res[j].state != 0; });
+            st.wait_ms += ms_since(t);
+            if (res[j].state == 2) {
+                const File& f = files[jobs[j].f];
+                err = "checkpoint: n-" + f.id.hex() + (f.is_state ? ".st" : ".kv") + " block " + std::to_string(jobs[j].b) + ": " + res[j].err;
+                ok = false;
+                break;
+            }
+        }
+        const auto t = clk::now();
+        const int slot = (int)(j % W);
+        const uint8_t* data = opt.bufs[(size_t)slot];
+        const File& f = files[jobs[j].f];
+        const uint64_t b0 = jobs[j].b * kBlockBytes, b1 = b0 + res[j].n;
+        st.bytes_read += res[j].n;
+        ++st.blocks;
+        if (f.is_state) {
+            ok = (*state)(b0, data, res[j].n, slot, err);
+            st.bytes_used += res[j].n;
+        } else {
+            for (const Range& r : f.ranges) {
+                const uint64_t x0 = std::max(r.lo, b0), x1 = std::min(r.hi, b1);
+                if (x0 >= x1) continue;
+                if (!(ok = kv(r.l, r.p, r.dst + (x0 - r.lo), data + (x0 - b0), (size_t)(x1 - x0), slot, err))) break;
+                st.bytes_used += x1 - x0;
+            }
+        }
+        if (ok && opt.after) ok = opt.after(slot, err);
+        st.sink_ms += ms_since(t);
+    }
+    {
+        std::lock_guard<std::mutex> l(mu);
+        stop = true;
+        queue.clear();
+    }
+    cv_work.notify_all();
+    for (auto& t : th) t.join();
+    st.read_ms = read_ms;
+    st.hash_ms = hash_ms;
+    if (stats) *stats = st;
+    return ok;
+}
+
 // ---- Saver
 
 Saver::Saver(Store& store, const Geometry& g, const SaverOptions& o, std::vector<uint8_t*> buffers)
@@ -1294,6 +1520,15 @@ void Saver::wait_slot(int slot) {
     cv_.wait(l, [&] { auto it = pending_.find(slot); return it == pending_.end() || it->second == 0; });
 }
 
+void Saver::wait_slot_rows(int slot, int64_t row) {
+    std::unique_lock<std::mutex> l(m_);
+    cv_.wait(l, [&] {
+        if (run_slot_ == slot && run_pos_ > row) return false;
+        for (const auto& j : q_) if (j.slot == slot && (int64_t)j.tokens.size() > row) return false;
+        return true;
+    });
+}
+
 void Saver::wait_idle() {
     std::unique_lock<std::mutex> l(m_);
     cv_.wait(l, [&] { for (const auto& [s, n] : pending_) if (n) return false; return true; });
@@ -1324,6 +1559,8 @@ void Saver::run() {
             if (q_.empty()) return;   // stop_ and nothing left
             j = std::move(q_.front());
             q_.pop_front();
+            run_slot_ = j.slot;
+            run_pos_ = (int64_t)j.tokens.size();
         }
         std::string err;
         const auto t0 = std::chrono::steady_clock::now();
@@ -1337,6 +1574,7 @@ void Saver::run() {
             std::lock_guard<std::mutex> l(m_);
             if (j.buf >= 0) buf_free_[(size_t)j.buf] = true;
             --pending_[j.slot];
+            run_slot_ = -1;
             st_.write_ms += ms;
             if (!ok) { ++st_.failed; st_.last_error = err; }
         }
