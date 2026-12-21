@@ -17,6 +17,7 @@
 #include <cmath>
 #include <condition_variable>
 #include <deque>
+#include <map>
 #include <mutex>
 #include <cstdio>
 #include <cstring>
@@ -247,6 +248,8 @@ struct HostExpertSlice {
     ExpertFmt fmt = ExpertFmt::MXFP4;
     size_t w1_off = 0, s1_off = 0, w2_off = 0, s2_off = 0;
     size_t nbytes = 0;
+    uint8_t* base = nullptr;   // the offsets count from here instead of the layer's arena (a place given out by STRATA_ADAPT_ASYNC)
+    bool base_pinned = false;  // that place is pinned
 };
 
 // Host memory in 2 MB pages (STRATA_HUGE_PAGES=1; off by default: shorter pauses, but no faster overall and slower on short prompts). Linux moves 4 KB pages around to defragment RAM; when the GPU has them
@@ -335,6 +338,7 @@ struct MoeLayerWeights {
 
     std::vector<int> expert_to_slot;
     std::vector<int> slot_to_expert;
+    std::vector<const uint8_t*> lent;  // STRATA_LEND: a copy of this expert in reading buffers lent out while writing (else nullptr)
     std::vector<uint64_t> slot_last_use;
     std::vector<uint32_t> expert_hits;
     std::vector<uint64_t> profile_hits;
@@ -359,10 +363,13 @@ struct MoeLayerWeights {
     int  promo_slots[MAX_PROMO_BATCH] = {};
     cudaEvent_t promo_ev = nullptr;
 
-    const uint8_t* host_w1_p(int e) const { return host_arena.get() + slices[(size_t)e].w1_off; }
-    const uint8_t* host_w1_s(int e) const { return slices[(size_t)e].fmt == ExpertFmt::MXFP4 ? (host_arena.get() + slices[(size_t)e].s1_off) : nullptr; }
-    const uint8_t* host_w2_p(int e) const { return host_arena.get() + slices[(size_t)e].w2_off; }
-    const uint8_t* host_w2_s(int e) const { return slices[(size_t)e].fmt == ExpertFmt::MXFP4 ? (host_arena.get() + slices[(size_t)e].s2_off) : nullptr; }
+    const uint8_t* host_base(int e) const { const uint8_t* b = slices[(size_t)e].base; return b ? b : host_arena.get(); }
+    bool host_pinned(int e) const { const HostExpertSlice& s = slices[(size_t)e]; return s.base ? s.base_pinned : arena_pinned; }
+    bool host_moved(int e) const { return slices[(size_t)e].base != nullptr; }
+    const uint8_t* host_w1_p(int e) const { return host_base(e) + slices[(size_t)e].w1_off; }
+    const uint8_t* host_w1_s(int e) const { return slices[(size_t)e].fmt == ExpertFmt::MXFP4 ? (host_base(e) + slices[(size_t)e].s1_off) : nullptr; }
+    const uint8_t* host_w2_p(int e) const { return host_base(e) + slices[(size_t)e].w2_off; }
+    const uint8_t* host_w2_s(int e) const { return slices[(size_t)e].fmt == ExpertFmt::MXFP4 ? (host_base(e) + slices[(size_t)e].s2_off) : nullptr; }
 
     uint8_t* gpu_slot_base(int slot, const ExpertBytes& eb) const { return d_expert_pool + (size_t)slot * eb.total(); }
     const uint8_t* gpu_w1_p(int slot, const ExpertBytes& eb) const { return gpu_slot_base(slot, eb); }
@@ -900,11 +907,12 @@ struct ColdPump {
                 s_full = s_full + std::chrono::duration<double>(t2 - t1).count();
                 const size_t n = std::min(j.ex.size() - base, (size_t)g->cold_stage_slots);
                 size_t i = 0;
-                while (i < n) {  // neighbours in host memory go as one copy
-                    const uint8_t* src = j.m->host_w1_p(j.ex[base + i]);
+                while (i < n) {  // neighbours in host memory go as one copy (only within the layer's own arena)
+                    const int e0 = j.ex[base + i];
+                    const uint8_t* src = j.m->host_w1_p(e0);
                     size_t k = 1;
-                    while (i + k < n && j.m->host_w1_p(j.ex[base + i + k]) == src + k * eb) ++k;
-                    if (j.m->arena_pinned) {
+                    while (!j.m->host_moved(e0) && i + k < n && !j.m->host_moved(j.ex[base + i + k]) && j.m->host_w1_p(j.ex[base + i + k]) == src + k * eb) ++k;
+                    if (j.m->host_pinned(e0)) {
                         cudaMemcpyAsync(g->d_cold_stage[buf] + i * eb, src, k * eb, cudaMemcpyHostToDevice, g->copy_stream);
                     } else {
                         std::memcpy(g->h_cold_stage[buf] + i * eb, src, k * eb);
@@ -2882,6 +2890,9 @@ struct NcEngine::Impl {
 
         cudaEventSynchronize(g.ev_router);
         const auto t_plan = std::chrono::steady_clock::now();
+        // STRATA_LEND: lent copies serve only writing passes (T < 32 uses the writing set; v_mode 2 needs a slot).
+        const bool use_lent = lend.writing && T < 32 && !m.lent.empty();
+        long long& lent_hits = lend.hits;
 
         plan.cpu_groups.clear();
         plan.cold_pcie.clear();
@@ -2943,23 +2954,28 @@ struct NcEngine::Impl {
                 if ((size_t)e < m.profile_hits.size()) m.profile_hits[(size_t)e]++;
                 if ((size_t)e < m.heat.size()) m.heat[(size_t)e] += heat_w;
                 int slot = m.expert_to_slot[(size_t)e];
+                const uint8_t* lent = (slot < 0 && use_lent) ? m.lent[(size_t)e] : nullptr;   // STRATA_LEND
                 int pslot = (slot < 0 && peer.active() && !m.peer_expert_to_slot.empty())
                             ? m.peer_expert_to_slot[(size_t)e] : -1;
-                if (slot >= 0) {
+                if (slot >= 0 || lent) {
                     stats.vram_expert_hits++;
-                    m.slot_last_use[(size_t)slot] = ++m.lru_clock;
+                    const uint8_t* xb = lent ? lent : m.gpu_slot_base(slot, m.eb);
+                    if (lent) ++lent_hits; else m.slot_last_use[(size_t)slot] = ++m.lru_clock;
+                    const uint8_t* xs1 = xb + m.eb.w1_packed;
+                    const uint8_t* xw2 = xs1 + m.eb.w1_scale;
+                    const uint8_t* xs2 = xw2 + m.eb.w2_packed;
                     if (hp) {
-                        hp->w1_ptrs[gcnt] = m.gpu_w1_p(slot, m.eb);
-                        hp->s1_ptrs[gcnt] = m.gpu_w1_s(slot, m.eb);
-                        hp->w2_ptrs[gcnt] = m.gpu_w2_p(slot, m.eb);
-                        hp->s2_ptrs[gcnt] = m.gpu_w2_s(slot, m.eb);
+                        hp->w1_ptrs[gcnt] = xb;
+                        hp->s1_ptrs[gcnt] = xs1;
+                        hp->w2_ptrs[gcnt] = xw2;
+                        hp->s2_ptrs[gcnt] = xs2;
                         hp->tok_idx[gcnt] = 0;
                         hp->weights[gcnt] = wt;
                     } else {
-                        g.h_w1_ptrs[gcnt] = m.gpu_w1_p(slot, m.eb);
-                        g.h_s1_ptrs[gcnt] = m.gpu_w1_s(slot, m.eb);
-                        g.h_w2_ptrs[gcnt] = m.gpu_w2_p(slot, m.eb);
-                        g.h_s2_ptrs[gcnt] = m.gpu_w2_s(slot, m.eb);
+                        g.h_w1_ptrs[gcnt] = xb;
+                        g.h_s1_ptrs[gcnt] = xs1;
+                        g.h_w2_ptrs[gcnt] = xw2;
+                        g.h_s2_ptrs[gcnt] = xs2;
                         g.h_task_tok[gcnt] = 0;
                         g.h_task_wt[gcnt]  = wt;
                     }
@@ -3047,11 +3063,12 @@ struct NcEngine::Impl {
                     if ((size_t)e < m.profile_hits.size()) m.profile_hits[(size_t)e]++;
                     if ((size_t)e < m.heat.size()) m.heat[(size_t)e] += heat_w;
                     int slot = m.expert_to_slot[(size_t)e];
+                    const bool lent = slot < 0 && use_lent && m.lent[(size_t)e];   // STRATA_LEND
                     int pslot = (slot < 0 && peer.active() && !m.peer_expert_to_slot.empty())
                                 ? m.peer_expert_to_slot[(size_t)e] : -1;
-                    if (slot >= 0) {
+                    if (slot >= 0 || lent) {
                         stats.vram_expert_hits++;
-                        m.slot_last_use[(size_t)slot] = ++m.lru_clock;
+                        if (lent) ++lent_hits; else m.slot_last_use[(size_t)slot] = ++m.lru_clock;
                         gpu_buckets[(size_t)e].push_back({t, wt});
                     } else if (pslot >= 0) {
                         stats.peer_expert_hits++;
@@ -3158,12 +3175,13 @@ struct NcEngine::Impl {
                 const auto& gb = gpu_buckets[(size_t)e];
                 if (!gb.empty()) {
                     int slot = m.expert_to_slot[(size_t)e];
+                    const uint8_t* xb = slot >= 0 ? m.gpu_slot_base(slot, m.eb) : m.lent[(size_t)e];   // a lent copy only while writing (v_mode < 2)
                     for (size_t i = 0; i < gb.size(); i += max_gpu_g) {
                         int c = (int)std::min<size_t>(max_gpu_g, gb.size() - i);
                         GpuExpertGroup grp;
-                        grp.w1_packed  = m.gpu_w1_p(slot, m.eb);
-                        grp.w1_scale   = m.gpu_w1_s(slot, m.eb);
-                        grp.w2_packed  = plan.v_mode == 2 ? g.d_w2_rows + (size_t)(slot % g.cold_stage_slots) * (m.eb.w2_packed + m.eb.w2_scale) : m.gpu_w2_p(slot, m.eb);
+                        grp.w1_packed  = xb;
+                        grp.w1_scale   = xb + m.eb.w1_packed;
+                        grp.w2_packed  = plan.v_mode == 2 ? g.d_w2_rows + (size_t)(slot % g.cold_stage_slots) * (m.eb.w2_packed + m.eb.w2_scale) : xb + m.eb.w1_packed + m.eb.w1_scale;
                         grp.w2_scale   = grp.w2_packed + m.eb.w2_packed;
                         grp.tok_offset = tok_off;
                         grp.count      = c;
@@ -3444,17 +3462,15 @@ struct NcEngine::Impl {
         return true;
     }
 
-    // Needs an idle pump. The victim's bytes go to the host place the promoted expert leaves, so RAM use stays the same.
-    void adapt_placement(GpuCtx& g, const NcConfig& cfg, const char* why) {
-        if (!adapt_on || g.cold_stage_slots <= 0) return;
-        struct Batch { MoeLayerWeights* m; std::vector<std::pair<int, int>> sw; };  // {promoted, victim}
-        std::vector<Batch> batches;
-        double uses = 0.0, hit0 = 0.0, hit1 = 0.0;
+    struct SwapBatch { MoeLayerWeights* m; std::vector<std::pair<int, int>> sw; };  // {promoted, victim}, one layer, at most cold_stage_slots
+    // The swaps worth making now, in batches. -1: a layer has copies posted for its next chunk (the pump is not idle).
+    int plan_swaps(const GpuCtx& g, std::vector<SwapBatch>& batches, double& uses, double& hit0, double& hit1) {
         int n_swaps = 0;
+        uses = hit0 = hit1 = 0.0;
         for (MoeLayerWeights* mp : moe_layers()) {
             MoeLayerWeights& m = *mp;
             if (m.heat.empty() || m.heat_T <= 0.0 || m.is_kquant || m.vram_slots <= 0) continue;
-            if (m.posted_valid) return;
+            if (m.posted_valid) return -1;
             std::vector<int> in, out;
             for (int e = 0; e < (int)m.heat.size(); ++e) {
                 uses += m.heat[(size_t)e];
@@ -3473,13 +3489,46 @@ struct NcEngine::Impl {
                 ++n_swaps;
             }
         }
-        if (n_swaps == 0) return;
+        return n_swaps;
+    }
+
+    // Every swapped expert must match the model file, on the GPU and in RAM (STRATA_ADAPT_VERIFY=1). The GPU must be idle.
+    void verify_swaps(const std::vector<SwapBatch>& batches, const NcConfig& cfg) const {
+        int ok = 0, bad = 0;
+        for (const SwapBatch& b : batches) {
+            const MoeLayerWeights& m = *b.m;
+            std::vector<uint8_t> ref(m.eb.total()), got(m.eb.total()), tmp;
+            for (auto& p : b.sw) for (int e : {p.first, p.second}) {
+                std::string lerr;
+                const int slot = m.expert_to_slot[(size_t)e];
+                const bool want_gpu = e == p.first;
+                if (slot >= 0) cudaMemcpy(got.data(), m.gpu_slot_base(slot, m.eb), m.eb.total(), cudaMemcpyDeviceToHost);
+                else std::memcpy(got.data(), m.host_w1_p(e), m.eb.total());
+                const bool good = (slot >= 0) == want_gpu && (slot < 0 || m.slot_to_expert[(size_t)slot] == e) &&
+                                  gguf_read_one_expert(m, e, cfg, ref.data(), lerr) && ((slot >= 0 && !m.v_cols) || turn_host_w2(m, cfg, ref.data(), tmp)) && ref == got;
+                good ? ++ok : ++bad;
+            }
+        }
+        std::fprintf(stderr, "[adapt] verify: %d match the model file, %d differ\n", ok, bad);
+    }
+
+    // Needs an idle pump. The victim's bytes go to the host place the promoted expert leaves, so RAM use stays the same.
+    // may_wait: the swaps can be copied while the model writes (STRATA_ADAPT_ASYNC), instead of now.
+    void adapt_placement(GpuCtx& g, const NcConfig& cfg, const char* why, bool may_wait = false) {
+        if (!adapt_on || g.cold_stage_slots <= 0) return;
+        if (may_wait && mover.swaps_on) { mover_plan(g, why); return; }
+        std::vector<SwapBatch> batches;
+        double uses = 0.0, hit0 = 0.0, hit1 = 0.0;
+        const int n_swaps = plan_swaps(g, batches, uses, hit0, hit1);
+        if (n_swaps <= 0) return;
         const auto t0 = std::chrono::steady_clock::now();
+        mover_finish(g, cfg);   // the staging buffers and the copy stream are ours now
         cudaStreamSynchronize(g.stream);
-        constexpr int LANES = GpuCtx::COLD_STAGE_BUFS / 2;
-        const Batch* busy[LANES] = {};
+        constexpr int LANES_ALL = GpuCtx::COLD_STAGE_BUFS / 2;
+        const int LANES = lend.writing ? 1 : LANES_ALL;   // while lending, buffers 2 and up hold experts
+        const SwapBatch* busy[LANES_ALL] = {};
         auto finish = [&](int l) {
-            const Batch* b = busy[l];
+            const SwapBatch* b = busy[l];
             if (!b) return;
             busy[l] = nullptr;
             MoeLayerWeights& m = *b->m;
@@ -3500,7 +3549,7 @@ struct NcEngine::Impl {
         for (size_t k = 0; k < batches.size(); ++k) {
             const int l = (int)(k % LANES), in = 2 * l + 1;
             finish(l);
-            const Batch& b = batches[k];
+            const SwapBatch& b = batches[k];
             MoeLayerWeights& m = *b.m;
             const size_t eb = m.eb.total();
             const size_t w1b = m.eb.w1_packed + m.eb.w1_scale, w2b = m.eb.w2_packed + m.eb.w2_scale;
@@ -3513,14 +3562,15 @@ struct NcEngine::Impl {
                 cudaMemcpyAsync(g.h_cold_stage[2 * l] + i * eb, slot, w1b, cudaMemcpyDeviceToHost, g.stream);
                 cudaMemcpyAsync(g.h_cold_stage[2 * l] + i * eb + w1b, turned, w2b, cudaMemcpyDeviceToHost, g.stream);
             }
-            if (m.arena_pinned) {
-                for (size_t i = 0; i < b.sw.size(); ++i)
-                    cudaMemcpyAsync(g.d_cold_stage[in] + i * eb, m.host_w1_p(b.sw[i].first), eb, cudaMemcpyHostToDevice, g.copy_stream);
-            } else {
-                std::vector<std::array<size_t, 3>> jobs;
-                for (size_t i = 0; i < b.sw.size(); ++i) jobs.push_back({(size_t)(g.h_cold_stage[in] + i * eb), (size_t)m.host_w1_p(b.sw[i].first), eb});
-                nc_par_memcpy(jobs);
-                cudaMemcpyAsync(g.d_cold_stage[in], g.h_cold_stage[in], b.sw.size() * eb, cudaMemcpyHostToDevice, g.copy_stream);
+            {
+                std::vector<std::array<size_t, 3>> jobs;   // experts in unpinned memory go through the pinned staging buffer
+                for (size_t i = 0; i < b.sw.size(); ++i) {
+                    if (m.host_pinned(b.sw[i].first)) cudaMemcpyAsync(g.d_cold_stage[in] + i * eb, m.host_w1_p(b.sw[i].first), eb, cudaMemcpyHostToDevice, g.copy_stream);
+                    else jobs.push_back({(size_t)(g.h_cold_stage[in] + i * eb), (size_t)m.host_w1_p(b.sw[i].first), eb});
+                }
+                if (!jobs.empty()) nc_par_memcpy(jobs);
+                if (jobs.size() == b.sw.size()) cudaMemcpyAsync(g.d_cold_stage[in], g.h_cold_stage[in], b.sw.size() * eb, cudaMemcpyHostToDevice, g.copy_stream);
+                else for (const auto& j : jobs) cudaMemcpyAsync(g.d_cold_stage[in] + (j[0] - (size_t)g.h_cold_stage[in]), (const void*)j[0], eb, cudaMemcpyHostToDevice, g.copy_stream);
             }
             cudaEventRecord(g.ev_cold_copy[in], g.copy_stream);
             cudaStreamWaitEvent(g.stream, g.ev_cold_copy[in], 0);
@@ -3536,23 +3586,542 @@ struct NcEngine::Impl {
         for (int l = 0; l < LANES; ++l) finish(l);
         std::fprintf(stderr, "[adapt] %s: %d swaps in %.0f ms, GPU share of recent expert use %.1f%% -> %.1f%%\n", why, n_swaps,
                      1e3 * std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(), 100.0 * hit0 / uses, 100.0 * hit1 / uses);
-        if (nc_env_int("STRATA_ADAPT_VERIFY", 0)) {  // every swapped expert must match the model file, on the GPU and in RAM
-            int ok = 0, bad = 0;
-            for (const Batch& b : batches) {
-                const MoeLayerWeights& m = *b.m;
-                std::vector<uint8_t> ref(m.eb.total()), got(m.eb.total()), tmp;
-                for (auto& p : b.sw) for (int e : {p.first, p.second}) {
-                    std::string lerr;
-                    const int slot = m.expert_to_slot[(size_t)e];
-                    const bool want_gpu = e == p.first;
-                    if (slot >= 0) cudaMemcpy(got.data(), m.gpu_slot_base(slot, m.eb), m.eb.total(), cudaMemcpyDeviceToHost);
-                    else std::memcpy(got.data(), m.host_w1_p(e), m.eb.total());
-                    const bool good = (slot >= 0) == want_gpu && (slot < 0 || m.slot_to_expert[(size_t)slot] == e) &&
-                                      gguf_read_one_expert(m, e, cfg, ref.data(), lerr) && ((slot >= 0 && !m.v_cols) || turn_host_w2(m, cfg, ref.data(), tmp)) && ref == got;
-                    good ? ++ok : ++bad;
+        if (nc_env_int("STRATA_ADAPT_VERIFY", 0)) { cudaStreamSynchronize(g.stream); verify_swaps(batches, cfg); }
+    }
+
+    // ---- STRATA_ADAPT_ASYNC=1: swaps chosen after a prompt (and while writing) are copied while the model writes ----
+    // The first token no longer waits for them. A helper thread copies each victim from VRAM to a free place in RAM and each promoted
+    // expert to a staging buffer in VRAM, on their own streams. Between two passes the engine commits a finished batch: one copy inside
+    // VRAM on the main stream (after the passes that still read the victim) and a table update. The promoted expert's old place in RAM
+    // becomes free. Nothing a pass in flight reads is changed: the victim stays in its slot and the promoted expert in its place until
+    // the commit, and the CPU is idle between passes. Any pass of 32 tokens or more first finishes the batches in flight and drops
+    // the rest, so reading runs as before.
+    struct FillItem { MoeLayerWeights* m; int e; int s; };   // expert e of layer m into lent place s
+    struct MoverLane {
+        int state = 0;          // 0 free, 1 handed to the thread, 2 copies queued
+        bool fill = false;      // a batch of lent copies (STRATA_LEND) instead of swaps
+        std::vector<FillItem> items;
+        std::vector<uint8_t*> dst;
+        SwapBatch b;
+        std::vector<const uint8_t*> vsrc, src;   // victim in VRAM, promoted expert in RAM
+        std::vector<char> src_pinned;
+        std::vector<std::pair<uint8_t*, bool>> place;   // victims' new places in RAM, pinned or not
+        int buf = 0;            // staging buffer in VRAM (and its pinned twin in RAM)
+        cudaEvent_t ev_d2h = nullptr, ev_h2d = nullptr;
+    };
+    struct Mover {
+        bool on = false;
+        GpuCtx* g = nullptr;
+        cudaStream_t d2h = nullptr;
+        static constexpr int LANES = 2;
+        MoverLane lane[LANES];
+        std::deque<SwapBatch> todo;
+        std::deque<std::vector<FillItem>> fills;               // STRATA_LEND
+        bool swaps_on = false;                                 // STRATA_ADAPT_ASYNC
+        bool last_fill = false;                                // alternate swaps and fills when both wait
+        std::vector<std::pair<uint8_t*, bool>> free_places;   // {place, pinned}
+        uint8_t* spare = nullptr;
+        size_t spare_bytes = 0;
+        std::thread th;
+        std::mutex mu;
+        std::condition_variable cv;
+        bool stop = false;
+        // the job being worked through, for the log
+        std::string why;
+        int job_swaps = 0, job_passes = 0, job_done = 0;
+        std::chrono::steady_clock::time_point job_t0;
+        double hit0 = 0, hit1 = 0;
+    } mover;
+    bool reading_now = false;   // a pass of 32 tokens or more is running (also while another conversation writes in its gaps)
+
+    // ---- STRATA_LEND=1: the reading buffers' VRAM holds extra experts while the model writes ----
+    // Every buffer whose size follows the chunk length (streams, activations, the shared work area, router and latent buffers) lives in one
+    // block, the reading set. A twin for passes of up to 256 rows, the writing set, is allocated next to it. A pass of fewer than 32 tokens
+    // points the engine at the writing set; nothing then reads or writes the block or the copy-ahead buffers 2 and up, and they hold copies of
+    // the hottest experts that are in RAM. Their RAM copies stay where they are, so a prompt only drops the copies: it waits for the GPU and
+    // the copies in flight, clears the table and points back at the reading set.
+    struct Lend {
+        bool on = false, writing = false, need_plan = false;
+        std::vector<void**> at;                  // the GpuCtx fields of both sets
+        std::vector<void*> ptr_read, ptr_write;
+        uint8_t* block = nullptr;
+        size_t block_bytes = 0, write_bytes = 0;
+        std::vector<uint8_t*> slot;              // lent places, one expert each
+        std::vector<std::pair<MoeLayerWeights*, int>> owner;   // expert copied there, or on its way ({nullptr, -1}: free)
+        std::vector<int> free_slots;
+        int n_block = 0, n_stage = 0;
+        double drop_ms = 0.0; int drops = 0, dropped = 0;
+        long long hits = 0;                      // expert uses served from a lent copy
+        long long filled = 0, plans = 0;         // copies made, plans made
+    } lend;
+
+    bool lend_wanted(const NcEngineOpts& opts, int n_gpus) const {
+        if (!nc_env_int("STRATA_LEND", 0)) return false;
+        const bool ok = n_gpus == 1 && opts.peer_device < 0 && !opts.elastic && !opts.load_mtp && opts.promote_thresh <= 0 && is_gguf &&
+                        nc_env_int("STRATA_MXFP4_ONLY", 0) && nc_env_int("STRATA_SHARE_SCRATCH", 1) && !seg_graphs_on && opts.max_chunk >= 1024;
+        if (!ok) std::fprintf(stderr, "[nc]   STRATA_LEND: needs one GPU, GGUF with STRATA_MXFP4_ONLY=1, no MTP, peer, --elastic, promotion or --cuda-graph; off\n");
+        return ok;
+    }
+
+    // The fields of one set and their offsets in its block, for passes of up to t rows. The work area part repeats the layout of the
+    // shared work area in load().
+    static size_t layout_rows(GpuCtx& g, const NcConfig& c, size_t t, bool mx_only, std::vector<std::pair<void**, size_t>>& at) {
+        constexpr size_t B = sizeof(__nv_bfloat16);
+        const size_t H = (size_t)c.dim, R = (size_t)c.num_residuals, L = (size_t)c.expert_latent_dim, I = (size_t)c.expert_hidden_dim,
+                     K = (size_t)c.num_experts_per_tok;
+        size_t off = 0;
+        auto put = [&](auto*& p, size_t bytes) { at.push_back({reinterpret_cast<void**>(&p), off}); off += (bytes + 4095) & ~(size_t)4095; };
+        put(g.d_streams, t * R * H * sizeof(float));
+        put(g.d_emb_in, t * H * B); put(g.d_normed, t * H * B); put(g.d_shortcut, t * H * B); put(g.d_mixer_out, t * H * B);
+        put(g.d_ffn_in, t * H * B); put(g.d_ffn_out, t * H * B); put(g.d_shared_out, t * H * B); put(g.d_routed_out, t * H * B);
+        put(g.d_final_h, t * H * B);
+        put(g.d_router_logits, t * (size_t)c.num_experts * sizeof(float));
+        put(g.d_topk_ids, t * K * sizeof(int32_t)); put(g.d_topk_wts, t * K * sizeof(float));
+        put(g.d_latent_in, t * L * B); put(g.d_latent_in_f32, t * L * sizeof(float)); put(g.d_latent_accum, t * L * sizeof(float));
+        put(g.d_latent_cpu_in, t * L * sizeof(float)); put(g.d_latent_normed, t * L * B);
+        put(g.d_moe_lat_q8, t * nc_act_img_col_bytes((int)L));
+        // the shared work area: groups that run one after another start at the same offset
+        const size_t gdp_fused_dim = (size_t)(c.gdp_q_dim() + c.gdp_k_dim() + c.gdp_v_dim() + c.gdp_o_dim() + c.gdp_n_v_heads + c.gdp_n_v_heads * c.gdp_num_householder);
+        const size_t dsa_fused_dim = (size_t)(c.n_heads * c.head_dim + 2 * c.n_kv_heads * c.head_dim + c.dsa_head_dim + c.dsa_n_heads);
+        const size_t w0 = off;
+        size_t end = off;
+        auto grp = [&] { end = std::max(end, off); off = w0; };
+        put(g.d_gdp_fused, gdp_fused_dim * B);
+        put(g.d_gdp_q_c, t * c.gdp_q_dim() * B); put(g.d_gdp_k_c, t * c.gdp_k_dim() * B); put(g.d_gdp_v_c, t * c.gdp_v_dim() * B);
+        off = std::max(off, w0 + ((t * gdp_fused_dim * B + 4095) & ~(size_t)4095));
+        put(g.d_gdp_q, t * c.gdp_q_dim() * B); put(g.d_gdp_k, t * c.gdp_k_dim() * B); put(g.d_gdp_v, t * c.gdp_v_dim() * B);
+        put(g.d_gdp_gate, t * c.gdp_o_dim() * B); put(g.d_gdp_decay, t * c.gdp_n_v_heads * B);
+        put(g.d_gdp_beta, t * c.gdp_n_v_heads * c.gdp_num_householder * B);
+        put(g.d_gdp_o, t * c.gdp_o_dim() * B); put(g.d_gdp_onorm, t * c.gdp_o_dim() * B);
+        grp();
+        put(g.d_dsa_fused, t * dsa_fused_dim * B);
+        put(g.d_dsa_q, t * c.n_heads * c.head_dim * B); put(g.d_dsa_k, t * c.head_dim * B); put(g.d_dsa_v, t * c.head_dim * B);
+        put(g.d_dsa_o, t * c.n_heads * c.head_dim * B);
+        put(g.d_idx_qin, t * H * B); put(g.d_idx_q, t * c.dsa_n_heads * c.dsa_head_dim * B);
+        put(g.d_idx_k, t * c.dsa_head_dim * B); put(g.d_idx_kn, t * c.dsa_head_dim * B); put(g.d_idx_w, t * c.dsa_n_heads * B);
+        put(g.d_idx_topk, t * c.dsa_topk * sizeof(int32_t));
+        put(g.d_attn_split_o, std::max<size_t>(t, 64) * c.n_heads * c.head_dim * sizeof(float));
+        put(g.d_attn_split_ml, std::max<size_t>(t, 64) * c.n_heads * 2 * sizeof(float));
+        grp();
+        put(g.d_dense_inter, t * c.hidden_dim * B);
+        grp();
+        put(g.d_shared_inter, t * I * B);
+        grp();
+        put(g.d_moe_inter, (mx_only ? std::min<size_t>(t * K, 16384) : t * K) * I * B);
+        grp();
+        return end;
+    }
+
+    bool lend_alloc_rows(GpuCtx& g, const NcConfig& c, int Tmax, std::string& err) {
+        const bool mx_only = nc_env_int("STRATA_MXFP4_ONLY", 0) && nc_expert_tc_ok(g.sm_version);
+        std::vector<std::pair<void**, size_t>> rd, wr;
+        lend.block_bytes = layout_rows(g, c, (size_t)Tmax, mx_only, rd);
+        lend.write_bytes = layout_rows(g, c, 256, mx_only, wr);
+        uint8_t* rb = g.dev_alloc<uint8_t>(lend.block_bytes, err);
+        uint8_t* wb = rb ? g.dev_alloc<uint8_t>(lend.write_bytes, err) : nullptr;
+        if (!rb || !wb) return false;
+        lend.block = rb;
+        for (size_t i = 0; i < rd.size(); ++i) {
+            lend.at.push_back(rd[i].first);
+            lend.ptr_read.push_back(rb + rd[i].second);
+            lend.ptr_write.push_back(wb + wr[i].second);
+            *rd[i].first = rb + rd[i].second;
+        }
+        lend.on = true;
+        return true;
+    }
+
+    // After loading: cut the block and the copy-ahead buffers 2 and up into places. Buffers 0 and 1 stay for the copies made while writing.
+    void lend_setup(GpuCtx& g) {
+        if (!lend.on) return;
+        if (!mover.on || g.cold_stage_slots <= 0) { std::fprintf(stderr, "[nc]   STRATA_LEND: needs the copy-ahead buffers; off\n"); lend.on = false; return; }
+        const size_t eb = max_eb_total;
+        for (size_t o = 0; o + eb <= lend.block_bytes; o += eb) lend.slot.push_back(lend.block + o);
+        lend.n_block = (int)lend.slot.size();
+        for (int b = Mover::LANES; b < GpuCtx::COLD_STAGE_BUFS; ++b)
+            for (int i = 0; i < g.cold_stage_slots; ++i) lend.slot.push_back(g.d_cold_stage[b] + (size_t)i * eb);
+        lend.n_stage = (int)lend.slot.size() - lend.n_block;
+        lend.owner.assign(lend.slot.size(), {nullptr, -1});
+        for (int i = (int)lend.slot.size() - 1; i >= 0; --i) lend.free_slots.push_back(i);
+        for (MoeLayerWeights* mp : moe_layers()) mp->lent.assign(mp->expert_to_slot.size(), nullptr);
+        std::fprintf(stderr, "[nc]   STRATA_LEND: %d places for experts while writing (%d in the reading set of %.0f MiB, %d in copy-ahead buffers), "
+                     "writing set %.0f MiB\n", (int)lend.slot.size(), lend.n_block, (double)lend.block_bytes / (1 << 20), lend.n_stage,
+                     (double)lend.write_bytes / (1 << 20));
+    }
+
+    void lend_apply(bool writing) {
+        const auto& v = writing ? lend.ptr_write : lend.ptr_read;
+        for (size_t i = 0; i < lend.at.size(); ++i) *lend.at[i] = v[i];
+        lend.writing = writing;
+    }
+
+    void lend_release(int s) {   // the place is free; the caller made sure no pass reads it any more
+        auto& o = lend.owner[(size_t)s];
+        if (o.first) o.first->lent[(size_t)o.second] = nullptr;
+        o = {nullptr, -1};
+        lend.free_slots.push_back(s);
+    }
+
+    // Which experts deserve the places: the hottest ones in RAM over all layers. Places of experts that dropped out are freed at once
+    // (the GPU is idle between passes); missing ones are queued for copying.
+    void lend_plan(GpuCtx& g) {
+        lend.need_plan = false;
+        if (!mover.fills.empty()) return;
+        const size_t N = lend.slot.size();
+        // STRATA_LEND_KEEP: a copy stays while its heat is at least this share of the coldest wanted one (fewer copies over the link)
+        static const double keep = std::max(0.0, std::min(1.0, nc_env_int("STRATA_LEND_KEEP_PCT", 50) / 100.0));
+        static const int bmax = std::max(1, std::min(g.cold_stage_slots, nc_env_int("STRATA_LEND_BATCH", 4)));
+        struct C { float h; MoeLayerWeights* m; int e; };
+        std::vector<C> cand;
+        for (MoeLayerWeights* mp : moe_layers()) {
+            MoeLayerWeights& m = *mp;
+            if (m.heat.empty() || m.lent.empty()) continue;
+            for (int e = 0; e < (int)m.heat.size(); ++e)
+                if (m.expert_to_slot[(size_t)e] < 0 && m.heat[(size_t)e] > 0.0f && m.slices[(size_t)e].fmt == ExpertFmt::MXFP4) cand.push_back({m.heat[(size_t)e], &m, e});
+        }
+        auto hotter = [](const C& a, const C& b) { return a.h > b.h; };
+        if (cand.size() > N) {
+            std::nth_element(cand.begin(), cand.begin() + (ptrdiff_t)N, cand.end(), hotter);
+            cand.resize(N);
+        }
+        std::sort(cand.begin(), cand.end(), hotter);
+        const float cut = cand.size() >= N && !cand.empty() ? cand.back().h : 0.0f;
+        std::map<std::pair<MoeLayerWeights*, int>, int> owned;   // copies held or on their way
+        for (size_t s = 0; s < N; ++s) {
+            auto& o = lend.owner[s];
+            if (!o.first) continue;
+            MoeLayerWeights& m = *o.first;
+            const bool mapped = m.lent[(size_t)o.second] != nullptr;
+            if (mapped && (m.expert_to_slot[(size_t)o.second] >= 0 || m.heat[(size_t)o.second] < keep * cut)) { lend_release((int)s); continue; }
+            owned[o] = 1;
+        }
+        std::vector<C> add;
+        for (auto& c : cand) {
+            if ((int)add.size() >= (int)lend.free_slots.size()) break;
+            if (!owned.count({c.m, c.e})) add.push_back(c);
+        }
+        std::stable_sort(add.begin(), add.end(), [](const C& a, const C& b) { return a.m < b.m; });   // one layer per batch
+        std::vector<FillItem> batch;
+        for (auto& c : add) {
+            const int s = lend.free_slots.back();
+            lend.free_slots.pop_back();
+            lend.owner[(size_t)s] = {c.m, c.e};
+            if (!batch.empty() && (batch.back().m != c.m || (int)batch.size() >= bmax)) { mover.fills.push_back(std::move(batch)); batch.clear(); }
+            batch.push_back({c.m, c.e, s});
+            ++lend.filled;
+        }
+        ++lend.plans;
+        if (!batch.empty()) mover.fills.push_back(std::move(batch));
+    }
+
+    // A prompt comes: every lent copy goes. Waits for the GPU and the copies in flight (the caller already finished the mover's lanes).
+    void lend_drop(GpuCtx& g) {
+        const auto t0 = std::chrono::steady_clock::now();
+        cudaStreamSynchronize(g.stream);
+        cudaStreamSynchronize(g.copy_stream);
+        int n = 0;
+        for (size_t s = 0; s < lend.slot.size(); ++s) if (lend.owner[s].first) { lend_release((int)s); ++n; }
+        mover.fills.clear();
+        lend_apply(false);
+        const double ms = 1e3 * std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        lend.drop_ms += ms; ++lend.drops; lend.dropped += n;
+        std::fprintf(stderr, "[lend] prompt: %d lent experts dropped in %.2f ms\n", n, ms);
+    }
+
+    bool place_pinned(const uint8_t* p) {
+        if (mover.spare && p >= mover.spare && p < mover.spare + mover.spare_bytes) return true;
+        for (MoeLayerWeights* mp : moe_layers())
+            if (mp->host_arena && p >= mp->host_arena.get() && p < mp->host_arena.get() + mp->host_arena_bytes) return mp->arena_pinned;
+        return false;
+    }
+
+    bool mover_start(GpuCtx& g, const NcConfig& cfg, std::string& err) {
+        const bool swaps = adapt_on && nc_env_int("STRATA_ADAPT_ASYNC", 1);
+        if ((!swaps && !lend.on) || g.cold_stage_slots <= 0) return true;
+        size_t eb = 0;
+        for (MoeLayerWeights* mp : moe_layers()) {
+            const MoeLayerWeights& m = *mp;
+            if (m.vram_slots <= 0) continue;
+            if (m.is_kquant || !m.pinned_mxfp4_no_host || m.w2_cols != m.v_cols || (eb && m.eb.total() != eb)) {   // experts in VRAM have no copy in RAM
+                std::fprintf(stderr, "[nc]   STRATA_ADAPT_ASYNC / STRATA_LEND: needs MXFP4 experts of one size, the same order in RAM and VRAM and no RAM copy of VRAM experts; off\n");
+                return true;
+            }
+            eb = m.eb.total();
+        }
+        (void)cfg;
+        if (!eb) return true;
+        const int n = Mover::LANES * g.cold_stage_slots;
+        mover.spare_bytes = (size_t)n * eb;
+        if (nc_malloc_host(&mover.spare, mover.spare_bytes) != cudaSuccess) { err = "STRATA_ADAPT_ASYNC: no pinned RAM for spare places"; return false; }
+        for (int i = 0; i < n; ++i) mover.free_places.push_back({mover.spare + (size_t)i * eb, true});
+        if (cudaStreamCreateWithFlags(&mover.d2h, cudaStreamNonBlocking) != cudaSuccess) { err = "STRATA_ADAPT_ASYNC: stream"; return false; }
+        for (auto& l : mover.lane) {
+            cudaEventCreateWithFlags(&l.ev_d2h, cudaEventDisableTiming);
+            cudaEventCreateWithFlags(&l.ev_h2d, cudaEventDisableTiming);
+        }
+        for (int i = 0; i < Mover::LANES; ++i) mover.lane[i].buf = i;
+        mover.g = &g;
+        mover.on = true;
+        mover.swaps_on = swaps;
+        mover.stop = false;
+        mover.th = std::thread([this] { mover_loop(); });
+        if (swaps) std::fprintf(stderr, "[nc]   STRATA_ADAPT_ASYNC: swaps are copied while writing, %d spare places in RAM (%.0f MiB pinned)\n",
+                                n, (double)mover.spare_bytes / (1 << 20));
+        return true;
+    }
+    void mover_shutdown() {
+        if (!mover.on) return;
+        { std::lock_guard<std::mutex> lk(mover.mu); mover.stop = true; }
+        mover.cv.notify_all();
+        if (mover.th.joinable()) mover.th.join();
+        cudaSetDevice(mover.g->dev_id);
+        cudaStreamSynchronize(mover.d2h);
+        cudaStreamSynchronize(mover.g->copy_stream);
+        for (auto& l : mover.lane) { cudaEventDestroy(l.ev_d2h); cudaEventDestroy(l.ev_h2d); }
+        cudaStreamDestroy(mover.d2h);
+        mover.on = false;   // the spare places stay allocated: experts may live there until the arenas go
+    }
+
+    void mover_loop() {   // helper thread: queue the copies of a handed-out batch
+        cudaSetDevice(mover.g->dev_id);
+        GpuCtx& g = *mover.g;
+        while (true) {
+            MoverLane* l = nullptr;
+            {
+                std::unique_lock<std::mutex> lk(mover.mu);
+                mover.cv.wait(lk, [&] {
+                    if (mover.stop) return true;
+                    for (auto& x : mover.lane) if (x.state == 1) return true;
+                    return false;
+                });
+                if (mover.stop) return;
+                for (auto& x : mover.lane) if (x.state == 1) { l = &x; break; }
+            }
+            if (l->fill) {   // RAM -> lent place, through the pinned staging buffer when the expert's place is not pinned
+                const size_t eb = max_eb_total;
+                for (size_t i = 0; i < l->dst.size(); ++i) {
+                    if (l->src_pinned[i]) {
+                        cudaMemcpyAsync(l->dst[i], l->src[i], eb, cudaMemcpyHostToDevice, g.copy_stream);
+                    } else {
+                        uint8_t* h = g.h_cold_stage[l->buf] + i * eb;
+                        std::memcpy(h, l->src[i], eb);
+                        cudaMemcpyAsync(l->dst[i], h, eb, cudaMemcpyHostToDevice, g.copy_stream);
+                    }
+                }
+                cudaEventRecord(l->ev_h2d, g.copy_stream);
+                cudaEventRecord(l->ev_d2h, mover.d2h);
+                { std::lock_guard<std::mutex> lk(mover.mu); l->state = 2; }
+                mover.cv.notify_all();
+                continue;
+            }
+            const size_t eb = l->b.m->eb.total();
+            cudaEventSynchronize(g.ev_cold_compute[l->buf]);   // the last commit from this staging buffer is done
+            for (size_t i = 0; i < l->place.size(); ++i)
+                cudaMemcpyAsync(l->place[i].first, l->vsrc[i], eb, cudaMemcpyDeviceToHost, mover.d2h);
+            cudaEventRecord(l->ev_d2h, mover.d2h);
+            for (size_t i = 0; i < l->src.size(); ++i) {
+                uint8_t* d = g.d_cold_stage[l->buf] + i * eb;
+                if (l->src_pinned[i]) {
+                    cudaMemcpyAsync(d, l->src[i], eb, cudaMemcpyHostToDevice, g.copy_stream);
+                } else {
+                    uint8_t* h = g.h_cold_stage[l->buf] + i * eb;
+                    std::memcpy(h, l->src[i], eb);
+                    cudaMemcpyAsync(d, h, eb, cudaMemcpyHostToDevice, g.copy_stream);
                 }
             }
-            std::fprintf(stderr, "[adapt] verify: %d match the model file, %d differ\n", ok, bad);
+            cudaEventRecord(l->ev_h2d, g.copy_stream);
+            { std::lock_guard<std::mutex> lk(mover.mu); l->state = 2; }
+            mover.cv.notify_all();
+        }
+    }
+
+    bool mover_busy() {   // swaps still to copy or in flight
+        if (!mover.on) return false;
+        if (!mover.todo.empty()) return true;
+        std::lock_guard<std::mutex> lk(mover.mu);
+        for (auto& l : mover.lane) if (l.state != 0 && !l.fill) return true;
+        return false;
+    }
+
+    void mover_plan(GpuCtx& g, const char* why) {
+        const bool after_prompt = reading_now;   // at the end of a prompt: the lanes were emptied when it began
+        if (after_prompt) mover.todo.clear();
+        else if (mover_busy()) return;           // the job before is still running; its successor comes with the next check
+        std::vector<SwapBatch> batches;
+        double uses = 0, hit0 = 0, hit1 = 0;
+        const int n = plan_swaps(g, batches, uses, hit0, hit1);
+        if (n <= 0) return;
+        for (auto& b : batches) mover.todo.push_back(std::move(b));
+        mover.why = why;
+        mover.job_swaps = n; mover.job_passes = 0; mover.job_done = 0;
+        mover.job_t0 = std::chrono::steady_clock::now();
+        mover.hit0 = 100.0 * hit0 / uses; mover.hit1 = 100.0 * hit1 / uses;
+    }
+
+    void mover_commit(GpuCtx& g, MoverLane& l, const NcConfig& cfg) {   // between passes, the copies of this lane are done
+        if (l.fill) {
+            for (const FillItem& it : l.items) {
+                auto& o = lend.owner[(size_t)it.s];
+                if (o.first != it.m || o.second != it.e) continue;
+                if (it.m->expert_to_slot[(size_t)it.e] >= 0) lend_release(it.s);   // swapped into VRAM meanwhile
+                else it.m->lent[(size_t)it.e] = lend.slot[(size_t)it.s];
+            }
+            std::lock_guard<std::mutex> lk(mover.mu);
+            l.state = 0;
+            l.items.clear();
+            return;
+        }
+        MoeLayerWeights& m = *l.b.m;
+        const size_t eb = m.eb.total();
+        for (size_t i = 0; i < l.b.sw.size(); ++i) {
+            const int p = l.b.sw[i].first, v = l.b.sw[i].second, slot = m.expert_to_slot[(size_t)v];
+            cudaMemcpyAsync(m.gpu_slot_base(slot, m.eb), g.d_cold_stage[l.buf] + i * eb, eb, cudaMemcpyDeviceToDevice, g.stream);
+            uint8_t* old = const_cast<uint8_t*>(m.host_w1_p(p));
+            mover.free_places.push_back({old, place_pinned(old)});
+            HostExpertSlice ps = m.slices[(size_t)v], vs = m.slices[(size_t)p];   // the victim gets the promoted one's layout, at its new place
+            vs.base = l.place[i].first;
+            vs.base_pinned = l.place[i].second;
+            vs.w2_off -= vs.w1_off; vs.s1_off -= vs.w1_off; vs.s2_off -= vs.w1_off; vs.w1_off = 0;
+            m.slices[(size_t)v] = vs;
+            m.slices[(size_t)p] = ps;
+            m.expert_to_slot[(size_t)v] = -1;
+            m.expert_to_slot[(size_t)p] = slot;
+            m.slot_to_expert[(size_t)slot] = p;
+            m.slot_last_use[(size_t)slot] = ++m.lru_clock;
+            if (!m.lent.empty() && m.lent[(size_t)p])   // its lent copy is not needed any more
+                for (size_t s = 0; s < lend.slot.size(); ++s) if (lend.owner[s].first == &m && lend.owner[s].second == p) { lend_release((int)s); break; }
+        }
+        cudaEventRecord(g.ev_cold_compute[l.buf], g.stream);   // the staging buffer is free again once this copy is done
+        mover.job_done += (int)l.b.sw.size();
+        if (nc_env_int("STRATA_ADAPT_VERIFY", 0)) { cudaStreamSynchronize(g.stream); verify_swaps({l.b}, cfg); }
+        std::lock_guard<std::mutex> lk(mover.mu);
+        l.state = 0;
+        l.b = SwapBatch{};
+    }
+
+    bool mover_hand_out_fill(MoverLane& l) {
+        {   // one batch of lent copies on the link at a time: writing passes share it
+            std::lock_guard<std::mutex> lk(mover.mu);
+            for (auto& x : mover.lane) if (&x != &l && x.fill && x.state != 0) return false;
+        }
+        while (!mover.fills.empty()) {
+            std::vector<FillItem> items = std::move(mover.fills.front());
+            mover.fills.pop_front();
+            l.items.clear(); l.dst.clear(); l.src.clear(); l.src_pinned.clear();
+            for (const FillItem& it : items) {
+                if (lend.owner[(size_t)it.s].first != it.m || lend.owner[(size_t)it.s].second != it.e) continue;
+                if (it.m->expert_to_slot[(size_t)it.e] >= 0) { lend_release(it.s); continue; }
+                l.items.push_back(it);
+                l.dst.push_back(lend.slot[(size_t)it.s]);
+                l.src.push_back(it.m->host_w1_p(it.e));
+                l.src_pinned.push_back(it.m->host_pinned(it.e));
+            }
+            if (l.items.empty()) continue;
+            l.fill = true;
+            { std::lock_guard<std::mutex> lk(mover.mu); l.state = 1; }
+            mover.cv.notify_all();
+            return true;
+        }
+        return false;
+    }
+    bool mover_hand_out(MoverLane& l) {   // the next batch to a free lane, swaps and lent copies in turn; false: nothing to hand out
+        const bool fill_first = !mover.last_fill || mover.todo.empty();
+        if (fill_first && mover_hand_out_fill(l)) { mover.last_fill = true; return true; }
+        mover.last_fill = false;
+        if (mover_hand_out_swap(l)) return true;
+        if (mover_hand_out_fill(l)) { mover.last_fill = true; return true; }
+        return false;
+    }
+    bool mover_hand_out_swap(MoverLane& l) {
+        while (!mover.todo.empty()) {
+            SwapBatch b = std::move(mover.todo.front());
+            mover.todo.pop_front();
+            MoeLayerWeights& m = *b.m;
+            std::vector<std::pair<int, int>> ok;   // still valid: promoted in RAM, victim in VRAM
+            for (auto& p : b.sw) if (m.expert_to_slot[(size_t)p.first] < 0 && m.expert_to_slot[(size_t)p.second] >= 0) ok.push_back(p);
+            if (ok.empty() || mover.free_places.size() < ok.size()) continue;
+            b.sw = std::move(ok);
+            l.b = std::move(b);
+            l.fill = false;
+            l.vsrc.clear(); l.src.clear(); l.src_pinned.clear(); l.place.clear();
+            for (auto& p : l.b.sw) {
+                l.vsrc.push_back(m.gpu_slot_base(m.expert_to_slot[(size_t)p.second], m.eb));
+                l.src.push_back(m.host_w1_p(p.first));
+                l.src_pinned.push_back(m.host_pinned(p.first));
+                size_t k = 0;   // a place as pinned as the layer, if there is one
+                while (k + 1 < mover.free_places.size() && mover.free_places[k].second != m.arena_pinned) ++k;
+                l.place.push_back(mover.free_places[k]);
+                mover.free_places.erase(mover.free_places.begin() + (ptrdiff_t)k);
+            }
+            { std::lock_guard<std::mutex> lk(mover.mu); l.state = 1; }
+            mover.cv.notify_all();
+            return true;
+        }
+        return false;
+    }
+
+    // Wait for every lane and commit it (the GPU may still run; commits go on its stream).
+    void mover_finish(GpuCtx& g, const NcConfig& cfg) {
+        if (!mover.on) return;
+        for (auto& l : mover.lane) {
+            { std::unique_lock<std::mutex> lk(mover.mu); mover.cv.wait(lk, [&] { return l.state != 1; }); }
+            if (l.state != 2) continue;
+            cudaEventSynchronize(l.ev_d2h);
+            cudaEventSynchronize(l.ev_h2d);
+            mover_commit(g, l, cfg);
+        }
+    }
+
+    // At the start of every pass. Writing: commit what is done, hand out more. Reading: finish what is in flight, drop the rest
+    // (and every lent copy).
+    void mover_tick(GpuCtx& g, const NcConfig& cfg, bool reading) {
+        if (!mover.on) return;
+        if (reading) {
+            mover_finish(g, cfg);
+            if (!mover.todo.empty())
+                std::fprintf(stderr, "[adapt] %s (async): %d of %d swaps dropped, a prompt came first\n", mover.why.c_str(),
+                             mover.job_swaps - mover.job_done, mover.job_swaps);
+            mover.todo.clear();
+            if (lend.writing) lend_drop(g);
+        } else {
+            bool synced = false;
+            bool posted = pump.on() && pump.backlog() > 0;   // copies ahead into the buffers 2 and up must all be used first
+            for (MoeLayerWeights* mp : moe_layers()) posted = posted || mp->posted_valid;
+            if (lend.on && !lend.writing && !posted) {   // the reading set is idle from here on: lend it out
+                cudaStreamSynchronize(g.stream);
+                cudaStreamSynchronize(g.copy_stream);
+                if (g.late_stream) cudaStreamSynchronize(g.late_stream);
+                synced = true;
+                lend_apply(true);
+                lend.need_plan = true;
+            }
+            if (mover.job_swaps > 0) ++mover.job_passes;
+            for (auto& l : mover.lane) {
+                int st;
+                { std::lock_guard<std::mutex> lk(mover.mu); st = l.state; }
+                if (st == 2 && cudaEventQuery(l.ev_d2h) == cudaSuccess && cudaEventQuery(l.ev_h2d) == cudaSuccess) {
+                    if (!synced) { cudaStreamSynchronize(g.stream); synced = true; }   // the pass before is over (normally it already is)
+                    mover_commit(g, l, cfg);
+                }
+            }
+            if (lend.writing && lend.need_plan && mover.fills.empty()) {
+                if (!synced) { cudaStreamSynchronize(g.stream); synced = true; }       // places may be freed: no pass may read them
+                lend_plan(g);
+            }
+            for (auto& l : mover.lane) {
+                int st;
+                { std::lock_guard<std::mutex> lk(mover.mu); st = l.state; }
+                if (st == 0 && !mover_hand_out(l)) break;
+            }
+        }
+        bool idle = mover.todo.empty();
+        { std::lock_guard<std::mutex> lk(mover.mu); for (auto& l : mover.lane) idle = idle && (l.state == 0 || l.fill); }
+        if (idle && mover.job_swaps > 0) {
+            std::fprintf(stderr, "[adapt] %s (async): %d swaps over %d passes in %.0f ms, GPU share of recent expert use %.1f%% -> %.1f%%\n",
+                         mover.why.c_str(), mover.job_done, mover.job_passes,
+                         1e3 * std::chrono::duration<double>(std::chrono::steady_clock::now() - mover.job_t0).count(), mover.hit0, mover.hit1);
+            mover.job_swaps = 0;
+            lend.need_plan = true;   // what is in VRAM changed
         }
     }
 
@@ -3680,7 +4249,8 @@ struct NcEngine::Impl {
                 const size_t w2_bytes = m.eb.w2_packed + m.eb.w2_scale;
                 int c_grps = 0, c_toks = 0;
                 uint8_t* h_stage_base = g.h_cold_stage[buf];
-                std::vector<std::array<size_t, 3>> copies;  // direct: contiguous arena runs; staged: memcpy jobs
+                std::vector<std::array<size_t, 4>> copies;  // direct: contiguous arena runs {dst, src, bytes, may grow}
+                std::vector<std::array<size_t, 3>> staged;  // through pinned staging: memcpy jobs
                 uint8_t* d_stage_base = g.d_cold_stage[buf];
                 for (int si = 0; si < n_exp; ++si) {
                     const int e = plan.cold_pcie[(size_t)(base + si)].first;
@@ -3688,9 +4258,9 @@ struct NcEngine::Impl {
                     const size_t off = (size_t)si * m.eb.total();
                     const size_t src = (size_t)m.host_w1_p(e);
                     if (pumped) {}
-                    else if (!m.arena_pinned) copies.push_back({(size_t)(h_stage_base + off), src, m.eb.total()});
-                    else if (!copies.empty() && copies.back()[1] + copies.back()[2] == src) copies.back()[2] += m.eb.total();
-                    else copies.push_back({(size_t)(d_stage_base + off), src, m.eb.total()});
+                    else if (!m.host_pinned(e)) staged.push_back({(size_t)(h_stage_base + off), src, m.eb.total()});
+                    else if (!m.host_moved(e) && !copies.empty() && copies.back()[1] + copies.back()[2] == src && copies.back()[3]) copies.back()[2] += m.eb.total();
+                    else copies.push_back({(size_t)(d_stage_base + off), src, m.eb.total(), (size_t)!m.host_moved(e)});
                     const uint8_t* dw1_p = d_stage_base + off;
                     const uint8_t* dw1_s = dw1_p + m.eb.w1_packed;
                     const uint8_t* dw2_p = dw1_s + m.eb.w1_scale;
@@ -3714,12 +4284,15 @@ struct NcEngine::Impl {
                 }
                 const cudaStream_t gs = pumped ? g.stream : cs;
                 if (pumped) {
-                } else if (m.arena_pinned) {
-                    for (const auto& c : copies) cudaMemcpyAsync((void*)c[0], (const void*)c[1], c[2], cudaMemcpyHostToDevice, cs);
                 } else {
-                    nc_par_memcpy(copies);
-                    cudaMemcpyAsync(g.d_cold_stage[buf], g.h_cold_stage[buf], (size_t)n_exp * m.eb.total(),
-                                    cudaMemcpyHostToDevice, cs);
+                    for (const auto& c : copies) cudaMemcpyAsync((void*)c[0], (const void*)c[1], c[2], cudaMemcpyHostToDevice, cs);
+                    if (!staged.empty()) nc_par_memcpy(staged);
+                    if ((int)staged.size() == n_exp) {
+                        cudaMemcpyAsync(g.d_cold_stage[buf], g.h_cold_stage[buf], (size_t)n_exp * m.eb.total(), cudaMemcpyHostToDevice, cs);
+                    } else {   // some experts of this batch sit in pinned memory, some not (places moved by STRATA_ADAPT_ASYNC)
+                        for (const auto& c : staged)
+                            cudaMemcpyAsync(g.d_cold_stage[buf] + (c[0] - (size_t)h_stage_base), (const void*)c[0], c[2], cudaMemcpyHostToDevice, cs);
+                    }
                 }
                 if (c_grps > 0) {
                     upload_small(g.d_cold_groups[buf], g.h_cold_groups[buf], (size_t)c_grps * sizeof(GpuExpertGroup), gs);
@@ -3922,6 +4495,10 @@ NcEngine::~NcEngine() { unload(); }
 
 void NcEngine::unload() {
     if (!impl_) return;
+    if (impl_->lend.on)
+        std::fprintf(stderr, "[lend] totals: %lld expert uses from lent copies, %lld copies made in %lld plans, %d drops of %d copies in %.1f ms\n",
+                     impl_->lend.hits, impl_->lend.filled, impl_->lend.plans, impl_->lend.drops, impl_->lend.dropped, impl_->lend.drop_ms);
+    impl_->mover_shutdown();
     impl_->pump.shutdown();
     g_prof.report();
     for (auto& bw : impl_->blocks) {
@@ -3968,6 +4545,7 @@ void NcEngine::unload() {
     for (auto& g : impl_->gpus) g.free_all();
     impl_->gpus.clear();
     impl_->blocks.clear();
+    if (impl_->mover.spare) { cudaFreeHost(impl_->mover.spare); impl_->mover.spare = nullptr; impl_->mover.free_places.clear(); }
     impl_->gdp_states.clear();
     impl_->dsa_caches.clear();
     impl_->mtp = MtpWeights{};
@@ -4340,15 +4918,18 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         size_t fb0 = 0, tb = 0;
         cudaMemGetInfo(&fb0, &tb);
 
-        if (!(g.d_streams       = g.dev_alloc<float>((size_t)Tmax * R * H, err))) return false;
-        if (!(g.d_emb_in        = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * H, err))) return false;
-        if (!(g.d_normed        = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * H, err))) return false;
-        if (!(g.d_shortcut      = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * H, err))) return false;
-        if (!(g.d_mixer_out     = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * H, err))) return false;
-        if (!(g.d_ffn_in        = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * H, err))) return false;
-        if (!(g.d_ffn_out       = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * H, err))) return false;
-        if (!(g.d_shared_out    = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * H, err))) return false;
-        if (!(g.d_routed_out    = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * H, err))) return false;
+        // STRATA_LEND=1: the buffers sized by the chunk length live in one block (the reading set), with a twin for passes of up to 256 rows
+        // (the writing set). While the model writes, the engine points at the twin and lends the block to experts (Impl::lend_*).
+        if (gi == 0 && impl_->lend_wanted(opts, n_gpus) && !impl_->lend_alloc_rows(g, cfg_, Tmax, err)) return false;
+        if (!g.d_streams && !(g.d_streams       = g.dev_alloc<float>((size_t)Tmax * R * H, err))) return false;
+        if (!g.d_emb_in && !(g.d_emb_in        = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * H, err))) return false;
+        if (!g.d_normed && !(g.d_normed        = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * H, err))) return false;
+        if (!g.d_shortcut && !(g.d_shortcut      = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * H, err))) return false;
+        if (!g.d_mixer_out && !(g.d_mixer_out     = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * H, err))) return false;
+        if (!g.d_ffn_in && !(g.d_ffn_in        = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * H, err))) return false;
+        if (!g.d_ffn_out && !(g.d_ffn_out       = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * H, err))) return false;
+        if (!g.d_shared_out && !(g.d_shared_out    = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * H, err))) return false;
+        if (!g.d_routed_out && !(g.d_routed_out    = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * H, err))) return false;
 
         const int gdp_fused_dim = cfg_.gdp_q_dim() + cfg_.gdp_k_dim() + cfg_.gdp_v_dim() + cfg_.gdp_o_dim()
                                 + cfg_.gdp_n_v_heads + cfg_.gdp_n_v_heads * cfg_.gdp_num_householder;
@@ -4360,7 +4941,7 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         // Mixers, dense and shared layers and the GPU experts run one after another on g.stream and keep nothing in their scratch, so they can
         // share one area (STRATA_SHARE_SCRATCH=0 gives each its own). With T == 1 the GDP convolution still reads d_gdp_fused, so its outputs start
         // one row further; for T > 1 the fused rows are dead once they are split.
-        if (nc_env_int("STRATA_SHARE_SCRATCH", 1)) {
+        if (nc_env_int("STRATA_SHARE_SCRATCH", 1) && !impl_->lend.on) {
             constexpr size_t B = sizeof(__nv_bfloat16);
             const size_t t = (size_t)Tmax;
             std::vector<std::pair<void**, size_t>> at;
@@ -4438,14 +5019,14 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
 
         if (!g.d_dense_inter && !(g.d_dense_inter = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * cfg_.hidden_dim, err))) return false;
         if (!g.d_shared_inter && !(g.d_shared_inter = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * I, err))) return false;
-        if (!(g.d_router_logits = g.dev_alloc<float>((size_t)Tmax * cfg_.num_experts, err))) return false;
-        if (!(g.d_topk_ids      = g.dev_alloc<int32_t>((size_t)Tmax * K, err))) return false;
-        if (!(g.d_topk_wts      = g.dev_alloc<float>((size_t)Tmax * K, err))) return false;
-        if (!(g.d_latent_in     = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * L, err))) return false;
-        if (!(g.d_latent_in_f32 = g.dev_alloc<float>((size_t)Tmax * L, err))) return false;
-        if (!(g.d_latent_accum  = g.dev_alloc<float>((size_t)Tmax * L, err))) return false;
-        if (!(g.d_latent_cpu_in = g.dev_alloc<float>((size_t)Tmax * L, err))) return false;
-        if (!(g.d_latent_normed = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * L, err))) return false;
+        if (!g.d_router_logits && !(g.d_router_logits = g.dev_alloc<float>((size_t)Tmax * cfg_.num_experts, err))) return false;
+        if (!g.d_topk_ids && !(g.d_topk_ids      = g.dev_alloc<int32_t>((size_t)Tmax * K, err))) return false;
+        if (!g.d_topk_wts && !(g.d_topk_wts      = g.dev_alloc<float>((size_t)Tmax * K, err))) return false;
+        if (!g.d_latent_in && !(g.d_latent_in     = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * L, err))) return false;
+        if (!g.d_latent_in_f32 && !(g.d_latent_in_f32 = g.dev_alloc<float>((size_t)Tmax * L, err))) return false;
+        if (!g.d_latent_accum && !(g.d_latent_accum  = g.dev_alloc<float>((size_t)Tmax * L, err))) return false;
+        if (!g.d_latent_cpu_in && !(g.d_latent_cpu_in = g.dev_alloc<float>((size_t)Tmax * L, err))) return false;
+        if (!g.d_latent_normed && !(g.d_latent_normed = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * L, err))) return false;
         if (!g.d_moe_inter && !(g.d_moe_inter = g.dev_alloc<__nv_bfloat16>((mx_only ? g.moe_task_cap : (size_t)Tmax * K) * I, err))) return false;
 
         if (!(g.d_w1_ptrs  = g.dev_alloc<const uint8_t*>((size_t)Tmax * K, err))) return false;
@@ -4458,7 +5039,7 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         if (impl_->is_gguf) {
             const int max_act_k = std::max({2 * H, cfg_.hidden_dim, I, cfg_.n_heads * cfg_.head_dim, cfg_.gdp_o_dim()});
             if (!(g.d_act_q8       = g.dev_alloc<uint8_t>((size_t)6 * nc_act_img_col_bytes(max_act_k), err))) return false;
-            if (!(g.d_moe_lat_q8   = g.dev_alloc<uint8_t>((size_t)Tmax * nc_act_img_col_bytes(L), err))) return false;
+            if (!g.d_moe_lat_q8 && !(g.d_moe_lat_q8   = g.dev_alloc<uint8_t>((size_t)Tmax * nc_act_img_col_bytes(L), err))) return false;
             if (!(g.d_moe_glat_q8  = g.dev_alloc<uint8_t>((size_t)(mx_only ? 8 : Tmax) * K * nc_act_img_col_bytes(L), err))) return false;
             if (!(g.d_moe_inter_q8 = g.dev_alloc<uint8_t>((size_t)(mx_only ? 8 : Tmax) * K * nc_act_img_col_bytes(I), err))) return false;
         }
@@ -4668,7 +5249,7 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
             if (!impl_->upload_bf16(gl, "norm.weight", H, gl.d_final_norm_w, err)) return false;
             if (!impl_->upload_linear(gl, "output.weight", cfg_.vocab_size, H, gl.output_w, err, false)) return false;
         }
-        if (!(gl.d_final_h      = gl.dev_alloc<__nv_bfloat16>((size_t)Tmax * H, err))) return false;
+        if (!gl.d_final_h && !(gl.d_final_h = gl.dev_alloc<__nv_bfloat16>((size_t)Tmax * H, err))) return false;
         if (!(gl.d_saved_last_h = gl.dev_alloc<__nv_bfloat16>(H, err))) return false;
         if (!(gl.d_logits       = gl.dev_alloc<float>((size_t)6 * cfg_.vocab_size, err))) return false;
         if (!(gl.d_argmax_id    = gl.dev_alloc<int32_t>(64, err))) return false;
@@ -5222,6 +5803,8 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         return false;
     }
     if (n_gpus == 1 && opts.peer_device < 0 && impl_->gpus[0].cold_stage_slots > 0 && nc_env_int("STRATA_PUMP", 1)) impl_->pump.start(impl_->gpus[0]);
+    if (n_gpus == 1 && opts.peer_device < 0 && opts.promote_thresh <= 0 && !opts.elastic && !impl_->mover_start(impl_->gpus[0], cfg_, err)) return false;
+    if (impl_->lend.on) impl_->lend_setup(impl_->gpus[0]);
 
     impl_->cpu_pool = std::make_unique<CpuMxfp4Pool>(opts.cpu_threads);
     if (opts.lookup_min_match > 0) {
@@ -5742,6 +6325,16 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
         return false;
     }
 
+    // STRATA_ADAPT_ASYNC: between passes, commit finished swaps and start more while writing; a prompt first finishes those in flight.
+    // A short pass inside a long prompt's gap (another conversation writing) leaves them alone.
+    struct ReadingFlag {
+        bool& f; bool old;
+        ReadingFlag(bool& flag, bool on) : f(flag), old(flag) { if (on) f = true; }
+        ~ReadingFlag() { f = old; }
+    };
+    if (impl_->mover.on && !impl_->reading_now) impl_->mover_tick(impl_->gpus[0], cfg_, T >= 32);
+    ReadingFlag reading_flag(impl_->reading_now, T >= 32);
+
     const bool do_dump = !opts_.dump_taps_dir.empty() && !impl_->taps_dumped;
     int done = 0;
     // While another conversation writes, chunks are smaller so that it never waits long.
@@ -5801,7 +6394,11 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
         auto& g0 = impl_->gpus[0];
         g_prof.begin(chunk);
         // Placement changes need an idle pump, so nothing is copied ahead across them.
-        const bool adapt_here = impl_->adapt_on && n_gpus == 1 && (is_last_chunk ? T >= 256 : done == 0);
+        // STRATA_ADAPT_FIRST_REST=n: no placement change after the first chunk when fewer than n tokens follow it (the after-prompt one
+        // still comes), so the second chunk's experts can be copied ahead.
+        static const int first_rest = nc_env_int("STRATA_ADAPT_FIRST_REST", 0);
+        const bool adapt_here = impl_->adapt_on && n_gpus == 1 &&
+                                (is_last_chunk ? T >= 256 : done == 0 && !(first_rest > 0 && T - chunk < first_rest));
         impl_->heat_begin(chunk);
         // Nothing may be copied ahead when another conversation runs after this chunk.
         int next_chunk = is_last_chunk || adapt_here || others != 0 || impl_->mtp.loaded ? 0 : nc_next_chunk(T - done - chunk, opts_.max_chunk);
@@ -6017,11 +6614,12 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
 
         g_prof.lap("rest", gl.stream);
         if (adapt_here) {
-            impl_->adapt_placement(g0, cfg_, is_last_chunk ? "after prompt" : "after first chunk");
+            impl_->adapt_placement(g0, cfg_, is_last_chunk ? "after prompt" : "after first chunk", is_last_chunk);
             impl_->adapt_since = 0;
         } else if (T < 32 && n_gpus == 1 && impl_->adapt_every > 0 && (impl_->adapt_since += T) >= impl_->adapt_every) {
-            impl_->adapt_placement(g0, cfg_, "while writing");
+            if (!(impl_->mover.on && impl_->reading_now)) impl_->adapt_placement(g0, cfg_, "while writing", true);   // not in a long prompt's gap
             impl_->adapt_since = 0;
+            impl_->lend.need_plan = true;
         }
         g_prof.lap("swapping experts", gl.stream);
         done += chunk;
