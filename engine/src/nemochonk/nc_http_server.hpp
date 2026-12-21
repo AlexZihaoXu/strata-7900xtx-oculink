@@ -7,6 +7,7 @@
 #include <thread>
 #include "nc_engine.hpp"
 #include "nc_tekken.hpp"
+#include "nc_mmproj.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -607,10 +608,15 @@ static inline bool read_http_request(nc_sock_t fd, HttpRequest& req) {
     return true;
 }
 
-static inline std::string extract_message_text(const JVal& content_val, std::vector<std::string>* out_image_urls = nullptr) {
+// Text of a message (text parts joined with a newline, as before). Image parts go to out_image_urls, and when the message
+// has any, out_parts gets every part in order (text parts that follow each other joined the same way).
+static inline std::string extract_message_text(const JVal& content_val, std::vector<std::string>* out_image_urls = nullptr,
+                                               std::vector<TekkenTokenizer::ChatPart>* out_parts = nullptr) {
     if (content_val.type == JVal::Str) return content_val.s;
     if (content_val.type == JVal::Arr) {
         std::string out;
+        std::vector<TekkenTokenizer::ChatPart> parts;
+        bool any_image = false;
         for (const auto& part : content_val.arr) {
             if (part.type != JVal::Obj) continue;
             const auto* t = part.get("type");
@@ -620,18 +626,23 @@ static inline std::string extract_message_text(const JVal& content_val, std::vec
                 if (txt && txt->type == JVal::Str) {
                     if (!out.empty()) out.push_back('\n');
                     out += txt->s;
+                    if (!parts.empty() && parts.back().image < 0) parts.back().text += "\n" + txt->s;
+                    else parts.push_back({-1, txt->s});
                 }
             } else if ((tp == "image_url" || tp == "input_image") && out_image_urls) {
                 const auto* iu = part.get("image_url");
+                std::string url;
                 if (iu && iu->type == JVal::Obj) {
-                    if (const auto* u = iu->get("url"); u && u->type == JVal::Str && !u->s.empty()) {
-                        out_image_urls->push_back(u->s);
-                    }
-                } else if (iu && iu->type == JVal::Str && !iu->s.empty()) {
-                    out_image_urls->push_back(iu->s);
+                    if (const auto* u = iu->get("url"); u && u->type == JVal::Str) url = u->s;
+                } else if (iu && iu->type == JVal::Str) {
+                    url = iu->s;
                 }
+                parts.push_back({(int)out_image_urls->size(), {}});
+                out_image_urls->push_back(url);   // an empty URL is refused later with the others
+                any_image = true;
             }
         }
+        if (any_image && out_parts) *out_parts = std::move(parts);
         return out;
     }
     return {};
@@ -831,12 +842,18 @@ inline int run_openai_http_server(NcEngine& engine,
 
         std::vector<TekkenTokenizer::ChatMessage> msgs;
         std::vector<std::string> image_urls;
+        std::string img_err;
         msgs.reserve(jmsgs->arr.size());
         for (const auto& jm : jmsgs->arr) {
             if (jm.type != JVal::Obj) continue;
             TekkenTokenizer::ChatMessage m;
             if (const auto* r = jm.get("role")) m.role = r->as_str("user");
-            if (const auto* c = jm.get("content")) m.content = extract_message_text(*c, &image_urls);
+            if (const auto* c = jm.get("content")) {
+                const size_t before = image_urls.size();
+                m.content = extract_message_text(*c, &image_urls, &m.parts);
+                if (image_urls.size() > before && m.role != "user" && img_err.empty())
+                    img_err = "images are only allowed in user messages (found one in a " + m.role + " message)";
+            }
             if (const auto* rc = jm.get("reasoning_content")) m.reasoning_content = rc->as_str();
             if (const auto* tcs = jm.get("tool_calls"); tcs && tcs->type == JVal::Arr) {
                 for (const auto& jtc : tcs->arr) {
@@ -895,7 +912,39 @@ inline int run_openai_http_server(NcEngine& engine,
             }
         }
 
-        std::vector<int> prompt_ids = tok.encode_chat_v15_messages(msgs, reasoning_effort, tools_json);
+        // Images: checked here (format, size, identity from the header and the bytes), read after the prefix is known.
+        std::vector<NcImage> images(image_urls.size());
+        std::vector<std::vector<int>> image_ids(image_urls.size());
+        if (img_err.empty() && !image_urls.empty() && !engine.has_mmproj())
+            img_err = "this model reads no images (the engine was started without --mmproj)";
+        for (size_t k = 0; k < image_urls.size() && img_err.empty(); ++k) {
+            std::string e;
+            if (!nc_decode_data_url(image_urls[k], images[k].file, e) || !engine.image_inspect(images[k], e)) {
+                img_err = "image " + std::to_string(k + 1) + ": " + e;
+                break;
+            }
+            image_ids[k].resize((size_t)images[k].geom.tokens);
+            nc_image_token_ids(images[k].id, images[k].geom.tokens, image_ids[k].data());
+            image_ids[k].push_back(TekkenTokenizer::ID_IMG_END);
+        }
+        if (!img_err.empty()) {
+            send_json_response(cli, 400, "Bad Request", "{\"error\":{\"message\":\"" + json_escape(img_err) + "\",\"type\":\"invalid_request_error\",\"code\":\"invalid_image\"}}", cors_hdrs);
+            nc_close_sock(cli);
+            continue;
+        }
+        std::vector<std::string>().swap(image_urls);   // the base64 copies are no longer needed
+        std::vector<int> image_pos;
+        std::vector<int> prompt_ids = tok.encode_chat_v15_messages(msgs, reasoning_effort, tools_json, &image_ids, &image_pos);
+        for (size_t k = 0; k < images.size(); ++k)
+            if (image_pos[k] < 0) {   // cannot happen: every image part is in a user message
+                img_err = "image " + std::to_string(k + 1) + " has no place in the prompt";
+                break;
+            }
+        if (!img_err.empty()) {
+            send_json_response(cli, 400, "Bad Request", "{\"error\":{\"message\":\"" + json_escape(img_err) + "\",\"type\":\"invalid_request_error\"}}", cors_hdrs);
+            nc_close_sock(cli);
+            continue;
+        }
         if ((int)prompt_ids.size() >= opts.max_ctx) {
             send_json_response(cli, 400, "Bad Request", "{\"error\":{\"message\":\"Prompt exceeds configured max_ctx\",\"type\":\"invalid_request_error\"}}", cors_hdrs);
             nc_close_sock(cli);
@@ -917,6 +966,36 @@ inline int run_openai_http_server(NcEngine& engine,
             continue;
         }
         const int delta_n = (int)prompt_ids.size() - cache_n;
+        // Images whose rows reach past the reused prefix are read now (decode and resize on this thread, the encoder in a
+        // turn); the others are covered by the prefix or a checkpoint. Their rows stay with this slot for the prompt passes.
+        std::vector<std::vector<uint16_t>> img_rows(images.size());
+        std::vector<NcImageRows> spans;
+        int images_read = 0;
+        double images_ms = 0.0;
+        {
+            bool img_ok = true;
+            int status = 500;
+            for (size_t k = 0; k < images.size() && img_ok; ++k) {
+                const int pos = image_pos[k], n = images[k].geom.tokens;
+                if (pos + n <= cache_n) continue;
+                const auto ti = std::chrono::steady_clock::now();
+                if (!engine.image_prepare(images[k], err)) { img_ok = false; status = 400; err = "image " + std::to_string(k + 1) + ": " + err; break; }
+                img_ok = eng.encode_image(images[k], img_rows[k], err);
+                std::vector<float>().swap(images[k].chw);
+                images_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ti).count();
+                ++images_read;
+                if (img_ok) spans.push_back({pos, n, img_rows[k].data()});
+            }
+            eng.set_image_rows(spans);   // always: replaces whatever an earlier request left in this slot
+            if (!img_ok) {
+                eng.set_image_rows({});
+                send_json_response(cli, status, status == 400 ? "Bad Request" : "Internal Server Error",
+                                   "{\"error\":{\"message\":\"" + json_escape(err) + "\",\"type\":\"" +
+                                   (status == 400 ? "invalid_request_error" : "server_error") + "\"}}", cors_hdrs);
+                nc_close_sock(cli);
+                continue;
+            }
+        }
         eng.reset_stats();
         std::mt19937_64 rng(seed);
         std::vector<float> logits;
@@ -932,7 +1011,7 @@ inline int run_openai_http_server(NcEngine& engine,
         // --ckpt-dir: more save points on disk (the shared start, the end of the last message, message starts). The
         // old split and the end of the last message also go into the prefix checkpoint ring; the others only to disk.
         std::vector<std::pair<int, int>> splits;
-        if (engine.ckpt_on() && image_urls.empty()) {
+        if (engine.ckpt_on()) {
             const NcChatIds ci{TekkenTokenizer::ID_EOS, TekkenTokenizer::ID_INST, TekkenTokenizer::ID_INST_END,
                                TekkenTokenizer::ID_TOOL_RESULTS, TekkenTokenizer::ID_TOOL_RESULTS_END,
                                TekkenTokenizer::ID_THINK, TekkenTokenizer::ID_THINK_END};
@@ -971,33 +1050,7 @@ inline int run_openai_http_server(NcEngine& engine,
                 continue;
             }
         } else {
-            if (!image_urls.empty() && eng.has_mmproj() && cache_n == 0) {
-                int inst_split = 1;
-                for (int i = (int)prompt_ids.size() - 1; i >= 0; --i) {
-                    if (prompt_ids[(size_t)i] == TekkenTokenizer::ID_INST) { inst_split = i + 1; break; }
-                }
-                bool img_ok = eng.forward_tokens(prompt_ids.data(), inst_split, false, nullptr, nullptr, err);
-                for (const auto& u : image_urls) {
-                    if (!img_ok) break;
-                    std::vector<uint16_t> img_bf16;
-                    int img_toks = 0;
-                    img_ok = eng.encode_image_url(u, img_bf16, img_toks, err) &&
-                             eng.forward_embeddings_bf16(img_bf16.data(), img_toks, false, nullptr, nullptr, err);
-                    if (img_ok) {
-                        const int img_end_id = 13; // [IMG_END]
-                        img_ok = eng.forward_tokens(&img_end_id, 1, false, nullptr, nullptr, err);
-                    }
-                }
-                if (img_ok) {
-                    img_ok = eng.forward_and_sample(prompt_ids.data() + inst_split, (int)prompt_ids.size() - inst_split,
-                                                    temp, top_p, min_p, top_k, rng(), &next_id, err);
-                }
-                if (!img_ok) {
-                    send_json_response(cli, 500, "Internal Server Error", "{\"error\":{\"message\":\"" + json_escape(err) + "\",\"type\":\"server_error\"}}", cors_hdrs);
-                    nc_close_sock(cli);
-                    continue;
-                }
-            } else if (!eng.forward_and_sample(prompt_ids.data() + cache_n, delta_n,
+            if (!eng.forward_and_sample(prompt_ids.data() + cache_n, delta_n,
                                                temp, top_p, min_p, top_k, rng(), &next_id, err)) {
                 send_json_response(cli, 500, "Internal Server Error", "{\"error\":{\"message\":\"" + json_escape(err) + "\",\"type\":\"server_error\"}}", cors_hdrs);
                 nc_close_sock(cli);
@@ -1005,7 +1058,8 @@ inline int run_openai_http_server(NcEngine& engine,
             }
         }
         auto t_pp1 = std::chrono::steady_clock::now();
-        double pp_ms = std::chrono::duration<double, std::milli>(t_pp1 - t_pp0).count();
+        double pp_ms = std::chrono::duration<double, std::milli>(t_pp1 - t_pp0).count() + images_ms;   // images count as reading
+        if (!spans.empty()) eng.set_image_rows({});   // the prompt is read: the rows are not needed for writing
         if ((int)prompt_ids.size() >= 16) eng.save_prefix_checkpoint();
 
         bool client_alive = true;
@@ -1275,6 +1329,7 @@ inline int run_openai_http_server(NcEngine& engine,
              << ",\"predicted_ms\":" << tg_ms
              << ",\"predicted_per_second\":" << tg_tps
              << ",\"vram_hit_pct\":" << hit_pct
+             << ",\"images\":" << images.size() << ",\"images_read\":" << images_read << ",\"images_ms\":" << images_ms
              << ",\"mtp_accept_pct\":" << mtp_pct << "}";
 
         eng.close();   // free the slot before the client can send its next turn, so that the turn finds it

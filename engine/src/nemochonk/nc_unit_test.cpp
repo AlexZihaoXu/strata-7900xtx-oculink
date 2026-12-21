@@ -1831,13 +1831,104 @@ static bool test_mxfp4_tc_grouped_parity() {
     return cos_sim > 0.999;
 }
 
+static bool test_mmproj_cpu() {
+    bool ok = true;
+    auto check = [&](bool c, const char* what) { if (!c) { std::printf("[FAIL] mmproj cpu: %s\n", what); ok = false; } };
+    NcMmprojConfig c;
+    auto g = nc_image_geom(c, 512, 512);
+    check(g.dst_w == 532 && g.rows == 19 && g.cols == 19 && g.tokens == 19 * 19 + 18, "512x512 -> 19x19, 379 rows");
+    g = nc_image_geom(c, 1540, 1540);
+    check(g.tokens == 55 * 55 + 54, "1540x1540 -> 3079 rows");
+    g = nc_image_geom(c, 4032, 3024);
+    check(g.dst_w == 1540 && g.dst_h == 1176 && g.tokens == 55 * 42 + 41, "4032x3024 -> 1540x1176");
+    g = nc_image_geom(c, 8000, 6000);
+    check(g.dst_w == 1540 && g.dst_h == 1176, "8000x6000 scaled to 1540 wide");
+    g = nc_image_geom(c, 20, 12);
+    check(g.dst_w == 28 && g.dst_h == 28 && g.tokens == 1, "20x12 -> one patch");
+    std::vector<uint8_t> raw;
+    std::string err;
+    check(nc_decode_data_url("data:image/png;base64,aGVsbG8=", raw, err) && std::string(raw.begin(), raw.end()) == "hello", "base64 with padding");
+    check(nc_decode_data_url("data:image/png;base64,aGVsbG8", raw, err) && raw.size() == 5, "base64 without padding");
+    check(!nc_decode_data_url("https://example.com/a.png", raw, err), "remote URL refused");
+    check(nc_decode_data_url("DATA:Image/PNG;BASE64,aGVsbG8=", raw, err) && raw.size() == 5, "scheme and type are case-insensitive");
+    check(!nc_decode_data_url("data:text/plain;base64,aGVsbG8=", raw, err), "non-image media type refused");
+    check(!nc_decode_data_url("data:image/png,hello", raw, err), "not base64 refused");
+    check(!nc_decode_data_url("data:image/png;base64,aGV sbG8=", raw, err), "space in base64 refused");
+    check(!nc_decode_data_url("data:image/png;base64,", raw, err), "empty data refused");
+    std::vector<int> a(64), b(64), a2(64);
+    nc_image_token_ids(0x1234, 64, a.data());
+    nc_image_token_ids(0x1234, 64, a2.data());
+    nc_image_token_ids(0x1235, 64, b.data());
+    bool all_img = true, differ_all = true;
+    for (int i = 0; i < 64; ++i) { all_img &= nc_is_image_token(a[(size_t)i]) && a[(size_t)i] > 0; differ_all &= a[(size_t)i] != b[(size_t)i]; }
+    check(a == a2, "image ids are deterministic");
+    check(all_img, "image ids are positive and above the vocabulary");
+    check(differ_all, "two images differ in every row id");
+    check(!nc_is_image_token(262143) && !nc_is_image_token(-1), "text ids are not image ids");
+    // JPEG with an APP1 Exif block: orientation 6, little and big endian; none without the tag
+    auto jpeg = [](bool le, int orient) {
+        std::vector<uint8_t> t = le ? std::vector<uint8_t>{'I', 'I', 42, 0, 8, 0, 0, 0, 1, 0, 0x12, 0x01, 3, 0, 1, 0, 0, 0, (uint8_t)orient, 0, 0, 0}
+                                    : std::vector<uint8_t>{'M', 'M', 0, 42, 0, 0, 0, 8, 0, 1, 0x01, 0x12, 0, 3, 0, 0, 0, 1, 0, (uint8_t)orient, 0, 0};
+        std::vector<uint8_t> j = {0xFF, 0xD8, 0xFF, 0xE1};
+        const size_t len = 2 + 6 + t.size();
+        j.push_back((uint8_t)(len >> 8)); j.push_back((uint8_t)len);
+        for (char ch : std::string("Exif\0\0", 6)) j.push_back((uint8_t)ch);
+        j.insert(j.end(), t.begin(), t.end());
+        j.push_back(0xFF); j.push_back(0xDA);
+        return j;
+    };
+    auto j1 = jpeg(true, 6), j2 = jpeg(false, 8);
+    check(nc_jpeg_exif_orientation(j1.data(), j1.size()) == 6, "exif orientation 6 (little endian)");
+    check(nc_jpeg_exif_orientation(j2.data(), j2.size()) == 8, "exif orientation 8 (big endian)");
+    const uint8_t png[8] = {0x89, 'P', 'N', 'G', 13, 10, 26, 10};
+    check(nc_jpeg_exif_orientation(png, 8) == 1, "no orientation for a PNG");
+    // 3x2 image, pixel value = its index; orientation 6 (turn 90 degrees clockwise) -> 2x3
+    std::vector<uint8_t> src(18), out;
+    for (int i = 0; i < 6; ++i) src[(size_t)i * 3] = src[(size_t)i * 3 + 1] = src[(size_t)i * 3 + 2] = (uint8_t)i;
+    nc_apply_orientation(src.data(), 3, 2, 6, out);
+    // source rows: [0 1 2] / [3 4 5]; clockwise: rows [3 0] / [4 1] / [5 2]
+    const uint8_t want6[6] = {3, 0, 4, 1, 5, 2};
+    bool r6 = out.size() == 18;
+    for (int i = 0; i < 6 && r6; ++i) r6 &= out[(size_t)i * 3] == want6[i];
+    check(r6, "orientation 6 turns clockwise");
+    nc_apply_orientation(src.data(), 3, 2, 8, out);
+    const uint8_t want8[6] = {2, 5, 1, 4, 0, 3};
+    bool r8 = out.size() == 18;
+    for (int i = 0; i < 6 && r8; ++i) r8 &= out[(size_t)i * 3] == want8[i];
+    check(r8, "orientation 8 turns counter-clockwise");
+    nc_apply_orientation(src.data(), 3, 2, 3, out);
+    bool r3 = true;
+    for (int i = 0; i < 6; ++i) r3 &= out[(size_t)i * 3] == 5 - i;
+    check(r3, "orientation 3 turns half way");
+    std::printf("[%s] mmproj CPU parts (geometry, data URLs, image ids, EXIF orientation)\n", ok ? "PASS/CHECK" : "FAIL");
+    return ok;
+}
+
+// A 24-bit BMP (bottom-up rows) of w x h, pixel (x, y) = f(x, y).
+template <typename Fn>
+static std::vector<uint8_t> make_bmp(int w, int h, Fn f) {
+    const int row = (w * 3 + 3) & ~3;
+    const uint32_t size = 54 + (uint32_t)row * h;
+    std::vector<uint8_t> b(size, 0);
+    auto u32 = [&](size_t o, uint32_t v) { for (int i = 0; i < 4; ++i) b[o + i] = (uint8_t)(v >> (8 * i)); };
+    b[0] = 'B'; b[1] = 'M'; u32(2, size); u32(10, 54); u32(14, 40); u32(18, (uint32_t)w); u32(22, (uint32_t)h);
+    b[26] = 1; b[28] = 24; u32(34, (uint32_t)row * h);
+    for (int y = 0; y < h; ++y)
+        for (int x = 0; x < w; ++x) {
+            const auto px = f(x, y);
+            uint8_t* d = &b[54 + (size_t)(h - 1 - y) * row + (size_t)x * 3];
+            d[0] = px[2]; d[1] = px[1]; d[2] = px[0];
+        }
+    return b;
+}
+
 static bool test_mmproj_gguf() {
     NcMmprojEncoder enc;
-    std::vector<uint16_t> out;
-    int toks = 0;
     std::string err;
-    if (enc.encode_rgb(nullptr, 0, 0, out, toks, err)) {
-        std::printf("[FAIL] mmproj encode_rgb should fail when unloaded\n");
+    NcImage none;
+    none.file = make_bmp(4, 4, [](int, int) { return std::array<uint8_t, 3>{1, 2, 3}; });
+    if (enc.inspect(none, err)) {
+        std::printf("[FAIL] mmproj inspect should fail when unloaded\n");
         return false;
     }
     const char* mp = std::getenv("STRATA_TEST_MMPROJ");
@@ -1851,14 +1942,33 @@ static bool test_mmproj_gguf() {
         std::printf("[FAIL] mmproj load failed: %s\n", err.c_str());
         return false;
     }
-    std::vector<uint8_t> rgb(56 * 56 * 3, 128);
-    if (!enc.encode_rgb(rgb.data(), 56, 56, out, toks, err)) {
-        std::printf("[FAIL] mmproj encode_rgb(56x56) failed: %s\n", err.c_str());
+    NcImage img;
+    img.file = make_bmp(120, 70, [](int x, int y) { return std::array<uint8_t, 3>{(uint8_t)(x * 2), (uint8_t)(y * 3), (uint8_t)((x + y) & 255)}; });
+    std::vector<uint16_t> out, out2;
+    if (!enc.inspect(img, err) || !enc.prepare(img, err) || !enc.encode(img, out, nullptr, 0, nullptr, err)) {
+        std::printf("[FAIL] mmproj encode (120x70) failed: %s\n", err.c_str());
         return false;
     }
-    bool pass = (toks == 5 && (int)out.size() == 5 * 3072);
-    std::printf("[%s] mmproj GGUF Pixtral (56x56 -> %d vision tokens, dim=%d)\n",
-                pass ? "PASS/CHECK" : "FAIL", toks, enc.config().projection_dim);
+    // the same image again, with a borrowed scratch that holds only part of the layout: the same rows
+    const size_t need = enc.scratch_bytes(img.geom);
+    void* scratch = nullptr;
+    cudaMalloc(&scratch, need / 2);
+    const bool ok2 = enc.encode(img, out2, scratch, need / 2, nullptr, err);
+    cudaFree(scratch);
+    // the same image read through the page cache instead of O_DIRECT: the same rows
+    std::vector<uint16_t> out3;
+    bool ok3 = false;
+    {
+        setenv("STRATA_MMPROJ_DIRECT", "0", 1);
+        NcMmprojEncoder enc2;
+        ok3 = enc2.load(mp, 0, err) && enc2.encode(img, out3, nullptr, 0, nullptr, err) && out3 == out;
+        unsetenv("STRATA_MMPROJ_DIRECT");
+        std::printf("[%s] mmproj page-cache reads give the same rows as O_DIRECT\n", ok3 ? "PASS/CHECK" : "FAIL");
+    }
+    const int toks = img.geom.tokens;   // 140x84 after alignment: 5 x 3 merged patches + 2 breaks
+    const bool pass = ok2 && ok3 && toks == 5 * 3 + 2 && (int)out.size() == toks * 3072 && out == out2;
+    std::printf("[%s] mmproj GGUF Pixtral (120x70 -> %d image rows, dim=%d, borrowed scratch gives the same rows: %s)\n",
+                pass ? "PASS/CHECK" : "FAIL", toks, enc.config().projection_dim, ok2 && out == out2 ? "yes" : "no");
     return pass;
 }
 
@@ -3850,6 +3960,7 @@ int main() {
     ok &= test_gpu_sampling();
     ok &= test_gumbel_top_draw_clamp();
     ok &= test_mxfp4_tc_grouped_parity();
+    ok &= test_mmproj_cpu();
     ok &= test_mmproj_gguf();
     ok &= test_dsa_indexer_tc_parity() && test_dsa_indexer_tc_parity(64, 393216) && test_dsa_indexer_tc_parity(40, 3000);
     ok &= test_dense_bf16_prefill_cache();

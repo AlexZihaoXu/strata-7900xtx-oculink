@@ -7,6 +7,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <mutex>
 #include <random>
@@ -218,6 +219,7 @@ public:
 
     void close() {
         if (slot_ < 0) return;
+        if (image_rows_) set_image_rows({});   // the rows belong to this request: never leave them in the slot
         t_.close(slot_);
         slot_ = -1;
     }
@@ -264,6 +266,24 @@ public:
         Turn r(*this, 0);
         return t_.eng.encode_image_url(u, out, n, err);
     }
+    // Reads one prepared image on the GPU. First beside the other conversation's work, with no turn (the encoder's own
+    // stream and VRAM; STRATA_MMPROJ_SIDE=0 skips this); when VRAM is short, in this conversation's turn with the idle
+    // prompt buffers borrowed (the other conversation then waits for the whole image).
+    bool encode_image(const NcImage& img, std::vector<uint16_t>& out, std::string& err) {
+        static const bool side = [] { const char* v = std::getenv("STRATA_MMPROJ_SIDE"); return !v || std::atoi(v) != 0; }();
+        if (side) {
+            if (t_.eng.encode_image_side(img, out, err)) return true;
+            if (err.rfind("not enough free VRAM", 0) != 0) return false;
+            std::fprintf(stderr, "[mmproj] %s: reading it in the turn with borrowed buffers\n", err.c_str());
+        }
+        Turn r(*this, 0);
+        return t_.eng.encode_image(img, out, err);
+    }
+    void set_image_rows(std::vector<NcImageRows> rows) {
+        image_rows_ = !rows.empty();
+        Turn r(*this, 0);
+        t_.eng.set_image_rows(std::move(rows));
+    }
     void reset_stats() { want_reset_ = true; st_.reset(); }
     const NcStats& stats() const { return st_; }
     int cur_pos() const { return pos_; }
@@ -292,6 +312,7 @@ private:
     };
     NcTurns& t_;
     int slot_ = -1, pos_ = 0;
+    bool image_rows_ = false;   // set_image_rows gave this slot rows that point into the request
     bool want_reset_ = false;
     NcStats st_;
 };
