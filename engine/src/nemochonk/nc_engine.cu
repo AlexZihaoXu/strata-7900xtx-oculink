@@ -3625,13 +3625,15 @@ struct NcEngine::Impl {
     // may_wait: the swaps can be copied while the model writes (STRATA_ADAPT_ASYNC), instead of now.
     void adapt_placement(GpuCtx& g, const NcConfig& cfg, const char* why, bool may_wait = false) {
         if (!adapt_on || g.cold_stage_slots <= 0) return;
-        if (may_wait && mover.swaps_on) { mover_plan(g, why); return; }
+        if (may_wait && mover.swaps_on) { mover_plan(g, cfg, why); return; }
+        // Swaps in flight are committed before planning: a plan made before their commit could pick a victim they move to RAM
+        // (its slot is then -1, and the table writes land before the vector). The staging buffers and the copy stream are ours then.
+        mover_finish(g, cfg);
         std::vector<SwapBatch> batches;
         double uses = 0.0, hit0 = 0.0, hit1 = 0.0;
         const int n_swaps = plan_swaps(g, batches, uses, hit0, hit1);
         if (n_swaps <= 0) return;
         const auto t0 = std::chrono::steady_clock::now();
-        mover_finish(g, cfg);   // the staging buffers and the copy stream are ours now
         cudaStreamSynchronize(g.stream);
         constexpr int LANES_ALL = GpuCtx::COLD_STAGE_BUFS / 2;
         const int LANES = lend.writing ? 1 : LANES_ALL;   // while lending, buffers 2 and up hold experts
@@ -4054,10 +4056,12 @@ struct NcEngine::Impl {
         return false;
     }
 
-    void mover_plan(GpuCtx& g, const char* why) {
+    void mover_plan(GpuCtx& g, const NcConfig& cfg, const char* why) {
         const bool after_prompt = reading_now > 0;   // at the end of a prompt: the lanes were emptied when it began
-        if (after_prompt) mover.todo.clear();
-        else if (mover_busy()) return;           // the job before is still running; its successor comes with the next check
+        if (after_prompt) {
+            mover_finish(g, cfg);   // normally nothing to do; a plan must never be made while swaps are in flight
+            mover.todo.clear();
+        } else if (mover_busy()) return;         // the job before is still running; its successor comes with the next check
         std::vector<SwapBatch> batches;
         double uses = 0, hit0 = 0, hit1 = 0;
         const int n = plan_swaps(g, batches, uses, hit0, hit1);
@@ -4148,8 +4152,16 @@ struct NcEngine::Impl {
             SwapBatch b = std::move(mover.todo.front());
             mover.todo.pop_front();
             MoeLayerWeights& m = *b.m;
-            std::vector<std::pair<int, int>> ok;   // still valid: promoted in RAM, victim in VRAM
-            for (auto& p : b.sw) if (m.expert_to_slot[(size_t)p.first] < 0 && m.expert_to_slot[(size_t)p.second] >= 0) ok.push_back(p);
+            // Experts of this layer in the other lane's batch, not committed yet: the table does not show their move until then.
+            std::vector<int> moving;
+            for (auto& x : mover.lane)
+                if (&x != &l && !x.fill && x.state != 0 && x.b.m == &m)
+                    for (auto& q : x.b.sw) { moving.push_back(q.first); moving.push_back(q.second); }
+            auto in_flight = [&](int e) { return std::find(moving.begin(), moving.end(), e) != moving.end(); };
+            std::vector<std::pair<int, int>> ok;   // still valid: promoted in RAM, victim in VRAM, neither moving now
+            for (auto& p : b.sw)
+                if (m.expert_to_slot[(size_t)p.first] < 0 && m.expert_to_slot[(size_t)p.second] >= 0 && !in_flight(p.first) && !in_flight(p.second))
+                    ok.push_back(p);
             if (ok.empty() || mover.free_places.size() < ok.size()) continue;
             b.sw = std::move(ok);
             l.b = std::move(b);
