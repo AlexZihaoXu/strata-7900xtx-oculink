@@ -161,6 +161,7 @@ void print_usage() {
         "  --ckpt-messages N      Save points at the starts of the last N messages a request adds; each costs\n"
         "                         one more prefill piece, about 0.45 s (default: 0)\n"
         "  --ckpt-min-piece N     No extra message save point closer than N tokens to another (default: 2048)\n"
+        "  --ckpt-shared-min N    Save the shared start (system prompt + tools) only if at least N tokens (default: 0 = min-piece)\n"
         "  --dump-taps DIR        Dump FP32 layer taps & top-32 logits for parity verification\n"
         "  --bench                Run official pp/tg benchmark sweep\n"
         "  --pp CSV               Prefill lengths for --bench (default: 512,2048)\n"
@@ -958,6 +959,7 @@ int main(int argc, char** argv) {
         else if (a == "--ckpt-max-back") opts.ckpt_max_back = std::max(0LL, std::atoll(nx().c_str()));
         else if (a == "--ckpt-messages") opts.ckpt_messages = std::max(0, std::atoi(nx().c_str()));
         else if (a == "--ckpt-min-piece") opts.ckpt_min_piece = std::max(16, std::atoi(nx().c_str()));
+        else if (a == "--ckpt-shared-min") opts.ckpt_shared_min = std::max(0, std::atoi(nx().c_str()));
         else if (a == "--dump-taps") opts.dump_taps_dir = nx();
         else if (a == "--pp") pp_csv = nx();
         else if (a == "--tg") bench_tg = std::atoi(nx().c_str());

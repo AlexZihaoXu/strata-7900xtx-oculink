@@ -9,7 +9,7 @@
 // --ckpt-dir save points of a prompt: where to split the forward pass of tokens [cache_n, L). Returns (pos, kind)
 // pairs in order, all in (cache_n, L), kinds as nc_ckpt.hpp NodeKind:
 // - 5 shared: the start of the first message (the system prompt and tools before it are shared by sessions), when
-//   at least `min_piece` tokens;
+//   at least `shared_min` tokens (0: `min_piece`);
 // - 1 prompt: the end of the last message, before a trailing [THINK][/THINK] (the next request continues there);
 // - 0 turn: the start of the last user message;
 // - 0 turn / 6 message: starts of other messages (user / assistant or tool results), newest first, while fewer than
@@ -17,7 +17,7 @@
 //   from cache_n and from every split already taken.
 struct NcChatIds { int eos, inst, inst_end, tool_results, tool_results_end, think, think_end; };
 inline std::vector<std::pair<int, int>> nc_ckpt_splits(const int* ids, int L, int cache_n, const NcChatIds& t,
-                                                       int min_piece, int max_msgs) {
+                                                       int min_piece, int max_msgs, int shared_min = 0) {
     std::vector<std::pair<int, int>> out;
     if (!ids || L < 3 || cache_n < 0 || cache_n >= L) return out;
     auto take = [&](int p, int kind) {
@@ -31,7 +31,7 @@ inline std::vector<std::pair<int, int>> nc_ckpt_splits(const int* ids, int L, in
         if (ids[i] == t.inst || ids[i] == t.tool_results) { shared = i; break; }
         if (ids[i] == t.eos || ids[i] == t.inst_end || ids[i] == t.tool_results_end) break;
     }
-    if (shared >= min_piece && shared >= 16) take(shared, 5);   // a short system prompt is not worth a split
+    if (shared >= (shared_min > 0 ? shared_min : min_piece) && shared >= 16) take(shared, 5);   // a short system prompt is not worth a split
     const int end_msg = (ids[L - 2] == t.think && ids[L - 1] == t.think_end) ? L - 2 : L;
     take(end_msg, 1);
     std::vector<std::pair<int, int>> starts;   // message starts in (cache_n, end_msg), in order

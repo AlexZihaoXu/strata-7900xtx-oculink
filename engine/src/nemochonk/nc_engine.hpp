@@ -66,6 +66,7 @@ struct NcEngineOpts {
     // --ckpt-messages: save points at the starts of the last N messages a request adds. Off by default: each one is
     // one more prefill piece, about 0.45 s each (measured), for little gain (NOTES.md, phase 3).
     int ckpt_messages = 0;
+    int ckpt_shared_min = 0;            // --ckpt-shared-min: save the shared start (system prompt + tools) only from this size (0: ckpt_min_piece)
     int ckpt_min_piece = 2048;          // --ckpt-min-piece: no extra message save point closer than this to another
 };
 
@@ -312,6 +313,7 @@ public:
     bool ckpt_on() const;
     int ckpt_messages() const { return opts_.ckpt_messages; }
     int ckpt_min_piece() const { return opts_.ckpt_min_piece; }
+    int ckpt_shared_min() const { return opts_.ckpt_shared_min; }
     // One JSON object with the saver's counters (for /health); "null" when off.
     std::string ckpt_stats_json() const;
 

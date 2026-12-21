@@ -350,6 +350,7 @@ struct MoeLayerWeights {
     double heat_T = 0.0;
     std::vector<uint32_t> cold_prev;   // tokens per expert in the last prompt chunk, and that chunk's size
     int cold_prev_T = 0;
+    uint64_t cold_prev_call = 0;       // the forward call that counted cold_prev
     std::vector<int> posted;           // experts already being copied ahead for this layer's next chunk
     bool posted_valid = false;
     double cpu_budget_us = 0.0;        // CPU share that goes with `posted`
@@ -1056,6 +1057,7 @@ struct NcEngine::Impl {
     double cpu_tok_us = nc_env_int("STRATA_CPU_TOKEN_NS", cpu_merge ? 14300 : 16000) * 1e-3;
     double cpu_scale = 1.3;
     double cpu_pred_us = 0.0;  // unscaled estimate for the work just handed to the CPU
+    uint64_t call_seq = 0;     // forward calls so far; tells a guess from this prompt apart from one left by an earlier prompt
     double cpu_cost(uint32_t c) const { return c ? cpu_exp_us * ((c + cpu_grp - 1) / cpu_grp) + cpu_tok_us * c : 0.0; }
     void learn_cpu_cost(double measured_us) {
         if (cpu_pred_us > 2000.0 && measured_us > 0.0) cpu_scale = std::clamp(0.8 * cpu_scale + 0.2 * measured_us / cpu_pred_us, 0.3, 6.0);
@@ -1091,10 +1093,16 @@ struct NcEngine::Impl {
     void prefetch_cold(GpuCtx& g, MoeLayerWeights& m, int T, double need_by_us) {
         if (!pump.on() || m.posted_valid || T < 1024 || m.is_kquant || m.slices.empty() || m.slices[0].fmt != ExpertFmt::MXFP4) return;
         const int E = (int)m.expert_to_slot.size();
+        // STRATA_PREFETCH_CAP_PCT (off: 0): when the guess was counted on an earlier, shorter prompt, scale it up by at
+        // most this much (100: not at all). Which experts a longer prompt needs more of is not known from a short one.
+        static const int cap_pct = nc_env_int("STRATA_PREFETCH_CAP_PCT", 0);
+        int scale_T = T;
+        if (cap_pct > 0 && m.cold_prev_T > 0 && m.cold_prev_call != call_seq && T > m.cold_prev_T)
+            scale_T = (int)std::min<int64_t>(T, (int64_t)m.cold_prev_T * cap_pct / 100);
         std::vector<std::pair<int, uint32_t>> cand;
         for (int e = 0; e < E; ++e) {
             if (m.expert_to_slot[(size_t)e] >= 0) continue;
-            const uint32_t c = m.cold_prev_T > 0 ? (uint32_t)((uint64_t)m.cold_prev[(size_t)e] * (uint64_t)T / (uint64_t)m.cold_prev_T) : 1u << 20;
+            const uint32_t c = m.cold_prev_T > 0 ? (uint32_t)((uint64_t)m.cold_prev[(size_t)e] * (uint64_t)scale_T / (uint64_t)m.cold_prev_T) : 1u << 20;
             cand.push_back({e, c});
         }
         const double ring_us = (double)(GpuCtx::PUMP_BUFS * g.cold_stage_slots) * g.cold_copy_us;
@@ -3279,6 +3287,7 @@ struct NcEngine::Impl {
                 m.cold_prev.assign((size_t)E, 0);
                 for (int e = 0; e < E; ++e) m.cold_prev[(size_t)e] = (uint32_t)(cpu_buckets[(size_t)e].size() + gpu_buckets[(size_t)e].size());
                 m.cold_prev_T = T;
+                m.cold_prev_call = call_seq;
             }
             auto add_gpu_expert = [&](int e) {
                 const auto& gb = gpu_buckets[(size_t)e];
@@ -6765,6 +6774,7 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
                                   int* out_greedy_id,
                                   std::string& err) {
     if (T <= 0) return true;
+    ++impl_->call_seq;
     if (!token_ids && !emb_bf16) {
         err = "forward_input_impl: both token_ids and emb_bf16 are null";
         return false;

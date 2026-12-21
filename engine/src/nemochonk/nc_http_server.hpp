@@ -937,7 +937,7 @@ inline int run_openai_http_server(NcEngine& engine,
                                TekkenTokenizer::ID_TOOL_RESULTS, TekkenTokenizer::ID_TOOL_RESULTS_END,
                                TekkenTokenizer::ID_THINK, TekkenTokenizer::ID_THINK_END};
             splits = nc_ckpt_splits(prompt_ids.data(), (int)prompt_ids.size(), cache_n, ci,
-                                    engine.ckpt_min_piece(), engine.ckpt_messages());
+                                    engine.ckpt_min_piece(), engine.ckpt_messages(), engine.ckpt_shared_min());
             if (split_pos > cache_n && split_pos < (int)prompt_ids.size()) {
                 bool have = false;
                 for (const auto& sp : splits) have |= sp.first == split_pos;

@@ -1129,6 +1129,10 @@ static void test_splits() {
     // from scratch: shared start, end of the last message, the last user start, and message starts >= 512 apart
     auto v = nc_ckpt_splits(p.data(), L, 0, ci, 512, 4);
     CHECK(has(v, st[0], 5) && has(v, L - 2, 1));
+    // --ckpt-shared-min: a 2,000-token shared start is kept from 2,000, dropped from 4,096; 0 follows min_piece
+    CHECK(has(nc_ckpt_splits(p.data(), L, 0, ci, 512, 4, 2000), st[0], 5));
+    for (const auto& x : nc_ckpt_splits(p.data(), L, 0, ci, 512, 4, 4096)) CHECK(x.second != 5);
+    for (const auto& x : nc_ckpt_splits(p.data(), L, 0, ci, 4096, 4, 0)) CHECK(x.second != 5);
     CHECK(has(v, st[7], 6) && has(v, st[5], 6) && has(v, st[4], 6) && !has(v, st[6], 6));   // st[6]: 31 tokens before st[7]
     // st[3] is 22 tokens before st[4], st[2] 153 after the shared start (= the user start), st[1] past the cap
     CHECK(v.size() == 5 && std::is_sorted(v.begin(), v.end()) && !has(v, st[2], 6) && !has(v, st[1], 6));
