@@ -1942,14 +1942,6 @@ static bool test_mmproj_gguf() {
         std::printf("[FAIL] mmproj load failed: %s\n", err.c_str());
         return false;
     }
-    {   // prefetch: the projector's pages into the page cache; a second call finds (nearly) all of them there
-        double ms1 = 0, ms2 = 0;
-        size_t b1 = 0, b2 = 0;
-        const bool p1 = enc.prefetch(ms1, b1, err), p2 = p1 && enc.prefetch(ms2, b2, err);
-        std::printf("[%s] mmproj prefetch (first %.0f MiB in %.0f ms, again %.0f MiB in %.0f ms)\n",
-                    p1 && p2 && b2 <= b1 ? "PASS/CHECK" : "FAIL", b1 / 1048576.0, ms1, b2 / 1048576.0, ms2);
-        if (!(p1 && p2 && b2 <= b1)) return false;
-    }
     NcImage img;
     img.file = make_bmp(120, 70, [](int x, int y) { return std::array<uint8_t, 3>{(uint8_t)(x * 2), (uint8_t)(y * 3), (uint8_t)((x + y) & 255)}; });
     std::vector<uint16_t> out, out2;

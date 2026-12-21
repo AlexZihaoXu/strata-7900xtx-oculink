@@ -13,14 +13,10 @@
 #include <cublas_v2.h>
 #include <cuda_runtime.h>
 
-#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <thread>
-#include <fcntl.h>
-#include <sys/mman.h>
-#include <unistd.h>
 
 namespace strata::nemochonk {
 
@@ -194,8 +190,6 @@ struct NcMmprojEncoder::Impl {
     // into a ring of pinned staging buffers.
     bool pinned = false;
     NcGgufDir gguf;
-    std::string path;              // the projector file (prefetch)
-    uint64_t data_lo = 0, data_hi = 0;   // byte range of the streamed weights in the file
     uint8_t* host = nullptr;
     size_t host_size = 0;
     struct W { size_t off = 0, bytes = 0; int out = 0, in = 0; bool f32 = false; std::string name; };
@@ -270,8 +264,6 @@ bool NcMmprojEncoder::load(const std::string& path, int cuda_dev, std::string& e
     auto& I = *p_;
     I.release();
     I.dev = cuda_dev;
-    I.path = path;
-    I.data_lo = I.data_hi = 0;
     const auto t0 = std::chrono::steady_clock::now();
     NcGgufDir& g = I.gguf;
     if (!g.open(path, err)) return false;
@@ -301,10 +293,6 @@ bool NcMmprojEncoder::load(const std::string& path, int cuda_dev, std::string& e
         if (ti->dims.size() < 2 || ti->dims[0] != in || ti->dims[1] != out) { err = "mmproj: unexpected shape of " + name; return false; }
         if (ti->gguf_type != 30 && ti->gguf_type != 0) { err = "mmproj: " + name + " must be BF16 or F32"; return false; }
         w.off = off; w.bytes = (size_t)out * in * 2; w.out = out; w.in = in; w.f32 = ti->gguf_type == 0; w.name = name;
-        if (ti->shard_idx == 0) {
-            I.data_lo = I.data_hi == 0 ? ti->file_offset : std::min<uint64_t>(I.data_lo, ti->file_offset);
-            I.data_hi = std::max<uint64_t>(I.data_hi, ti->file_offset + ti->nbytes);
-        }
         off += (w.bytes + 4095) & ~(size_t)4095;
         I.ring_slot = std::max(I.ring_slot, w.bytes);
         return true;
@@ -368,62 +356,6 @@ bool NcMmprojEncoder::load(const std::string& path, int cuda_dev, std::string& e
     std::fprintf(stderr, "[mmproj] loaded %s: %d blocks, hidden %d, weights %.0f MiB %s, %.0f MiB pinned, no VRAM held, %.1f s\n",
                  path.c_str(), c.block_count, H, (double)off / (1 << 20), I.pinned ? "in pinned RAM" : "read from the file per image",
                  (double)I.host_size / (1 << 20), std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
-    return true;
-}
-
-bool NcMmprojEncoder::prefetch(double& ms, size_t& read_bytes, std::string& err) const {
-    const auto& I = *p_;
-    ms = 0.0;
-    read_bytes = 0;
-    if (!I.loaded || I.pinned || I.data_hi <= I.data_lo) return true;
-    const auto t0 = std::chrono::steady_clock::now();
-    const int fd = ::open(I.path.c_str(), O_RDONLY | O_CLOEXEC);
-    if (fd < 0) { err = "mmproj prefetch: cannot open " + I.path; return false; }
-    const size_t pg = (size_t)sysconf(_SC_PAGESIZE);
-    const uint64_t a = I.data_lo / pg * pg;
-    const size_t len = (size_t)(I.data_hi - a);
-    std::vector<unsigned char> vec((len + pg - 1) / pg, 1);
-    void* m = mmap(nullptr, len, PROT_READ, MAP_SHARED, fd, (off_t)a);
-    if (m != MAP_FAILED) {   // pages already in the page cache are skipped; mapping touches nothing
-        if (mincore(m, len, vec.data()) != 0) std::fill(vec.begin(), vec.end(), 0);
-        munmap(m, len);
-    } else {
-        std::fill(vec.begin(), vec.end(), 0);
-    }
-    // runs of missing pages, read with 4 threads in pieces of up to 4 MiB (the reads only fill the page cache)
-    std::vector<std::pair<size_t, size_t>> runs;   // (first page, pages)
-    const size_t max_pages = (4u << 20) / pg;
-    for (size_t i = 0; i < vec.size();) {
-        if (vec[i] & 1) { ++i; continue; }
-        size_t j = i;
-        while (j < vec.size() && !(vec[j] & 1) && j - i < max_pages) ++j;
-        runs.push_back({i, j - i});
-        i = j;
-    }
-    std::atomic<size_t> next{0}, bytes{0};
-    std::atomic<bool> bad{false};
-    auto work = [&] {
-        std::vector<uint8_t> buf(4u << 20);
-        for (size_t k; (k = next.fetch_add(1)) < runs.size() && !bad;) {
-            const size_t n = std::min(runs[k].second * pg, len - runs[k].first * pg);
-            size_t done = 0;
-            while (done < n) {
-                const ssize_t r = ::pread(fd, buf.data(), n - done, (off_t)(a + runs[k].first * pg + done));
-                if (r <= 0) { bad = true; break; }
-                done += (size_t)r;
-            }
-            bytes += done;
-        }
-    };
-    {
-        std::vector<std::thread> th;
-        for (int t = 0; t < 4; ++t) th.emplace_back(work);
-        for (auto& t : th) t.join();
-    }
-    ::close(fd);
-    read_bytes = bytes;
-    ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-    if (bad) { err = "mmproj prefetch: read failed on " + I.path; return false; }
     return true;
 }
 

@@ -7542,11 +7542,6 @@ bool NcEngine::image_prepare(NcImage& img, std::string& err) const {
     return impl_->mmproj.prepare(img, err);
 }
 
-bool NcEngine::image_prefetch(double& ms, size_t& read_bytes, std::string& err) const {
-    if (!has_mmproj()) { err = "this server reads no images (started without --mmproj)"; return false; }
-    return impl_->mmproj.prefetch(ms, read_bytes, err);
-}
-
 bool NcEngine::encode_image(const NcImage& img, std::vector<uint16_t>& out, std::string& err) {
     if (!has_mmproj()) { err = "this server reads no images (started without --mmproj)"; return false; }
     auto& g = impl_->gpus[0];

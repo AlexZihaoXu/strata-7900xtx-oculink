@@ -366,7 +366,6 @@ public:
     // engine. set_image_rows gives the selected conversation the rows of its image tokens for the passes that follow.
     bool image_inspect(NcImage& img, std::string& err) const;
     bool image_prepare(NcImage& img, std::string& err) const;
-    bool image_prefetch(double& ms, size_t& read_bytes, std::string& err) const;   // the projector file into the page cache
     bool encode_image(const NcImage& img, std::vector<uint16_t>& out, std::string& err);
     void set_image_rows(std::vector<NcImageRows> rows);
     // false (and err) when an image token of ids (positions first_pos...) has no rows.
