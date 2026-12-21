@@ -35,6 +35,9 @@ set(_nc_cu ${_nc_dir}/nc_kernels.cu ${_nc_dir}/nc_kquant_kernels.cu ${_nc_dir}/n
 set_source_files_properties(${_nc_cu} PROPERTIES LANGUAGE HIP)
 
 set(_nc_cpp ${_nc_dir}/nc_cpu_mxfp4.cpp ${_engine_root}/src/spec/suffix_drafter.cpp)
+if(NOT WIN32)   # --ckpt-dir (on-disk checkpoints): POSIX only for now
+  list(APPEND _nc_cpp ${_nc_dir}/nc_ckpt.cpp ${_engine_root}/src/core/conversation_file.cpp)
+endif()
 set(_nc_is_x86 OFF)
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64|x86|i686)$")
   set(_nc_is_x86 ON)
@@ -87,6 +90,12 @@ target_link_libraries(nc_unit_test PRIVATE nemochonk_core)
 
 add_executable(nc_dbg ${CMAKE_CURRENT_SOURCE_DIR}/nc_dbg.cpp)
 target_link_libraries(nc_dbg PRIVATE nemochonk_core)
+
+# On-disk conversation checkpoints (nc_ckpt.cpp): host code only, POSIX only for now, with a CPU test.
+if(NOT WIN32)
+  add_executable(nc_ckpt_test ${_nc_dir}/nc_ckpt_test.cpp ${_nc_dir}/nc_ckpt.cpp ${_engine_root}/src/core/conversation_file.cpp)
+  target_include_directories(nc_ckpt_test PRIVATE ${_nc_dir} ${_engine_root}/include)
+endif()
 
 # ---- ncx: the .strata v3.1 pack runtime (nc-cuda lane) on the same HIP core ----
 enable_language(C)

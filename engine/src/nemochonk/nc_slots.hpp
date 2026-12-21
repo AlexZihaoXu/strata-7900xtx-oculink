@@ -127,6 +127,10 @@ public:
             r.out.assign(1, 0);
             r.ok = eng.forward_and_sample(&r.tok, 1, r.sp.temp, r.sp.top_p, r.sp.min_p, r.sp.top_k, r.seed, r.out.data(), r.err);
         }
+        if (r.ok) {   // --ckpt-dir: a save point every --ckpt-chunk written tokens (no-op when off)
+            eng.ckpt_tick(r.slot);
+            if (other) eng.ckpt_tick(other->slot);
+        }
         l.lock();
         r.st = eng.stats();
         r.pos = eng.cur_pos();
@@ -253,7 +257,8 @@ public:
     bool step_mtp_sample(int last, int depth, const NcSamplingParams& sp, std::mt19937_64& rng, std::vector<int>& out, std::string& err) {
         return step(last, depth, true, sp, rng(), out, err);
     }
-    bool save_prefix_checkpoint() { Turn r(*this, 0); return t_.eng.save_prefix_checkpoint(); }
+    bool save_prefix_checkpoint(int ckpt_kind = 1) { Turn r(*this, 0); return t_.eng.save_prefix_checkpoint(ckpt_kind); }
+    void ckpt_mark(int ckpt_kind) { Turn r(*this, 0); t_.eng.ckpt_mark(ckpt_kind); }
     bool has_mmproj() const { return t_.eng.has_mmproj(); }
     bool encode_image_url(const std::string& u, std::vector<uint16_t>& out, int& n, std::string& err) {
         Turn r(*this, 0);

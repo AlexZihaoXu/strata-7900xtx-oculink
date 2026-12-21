@@ -114,6 +114,10 @@ else()
 endif()
 
 list(APPEND _nc_core_srcs ${_engine_root}/src/spec/suffix_drafter.cpp)
+# --ckpt-dir (on-disk checkpoints): POSIX only for now
+if(NOT WIN32)
+  list(APPEND _nc_core_srcs ${CMAKE_CURRENT_SOURCE_DIR}/nc_ckpt.cpp ${_engine_root}/src/core/conversation_file.cpp)
+endif()
 add_library(nemochonk_core STATIC ${_nc_core_srcs})
 target_include_directories(nemochonk_core PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR}
@@ -204,6 +208,15 @@ if(_nc_standalone)
 endif()
 if(_nc_standalone OR STRATA_BUILD_TESTS)
   add_test(NAME nc_unit_test COMMAND nc_unit_test)
+endif()
+
+# On-disk conversation checkpoints (nc_ckpt.cpp): host code only, POSIX only for now, with a CPU test.
+if(NOT WIN32)
+  add_executable(nc_ckpt_test nc_ckpt_test.cpp nc_ckpt.cpp ${_engine_root}/src/core/conversation_file.cpp)
+  target_include_directories(nc_ckpt_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${_engine_root}/include)
+  if(_nc_standalone OR STRATA_BUILD_TESTS)
+    add_test(NAME nc_ckpt_test COMMAND nc_ckpt_test)
+  endif()
 endif()
 
 # ---- ncx: .strata v3.1 pack runtime (nc-cuda lane): PR kernels + codec-aware routed experts ----

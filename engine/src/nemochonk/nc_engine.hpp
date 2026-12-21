@@ -3,6 +3,7 @@
 #include <functional>
 #include <cmath>
 
+#include "nc_ckpt_splits.hpp"
 #include "nc_config.hpp"
 #include "nc_cpu_mxfp4.hpp"
 #include "nc_kernels.cuh"
@@ -14,6 +15,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <cstdlib>
 #include <cstdint>
 #include <memory>
 #include <random>
@@ -52,6 +54,19 @@ struct NcEngineOpts {
     std::string dump_taps_dir;          // optional directory to dump FP32 layer taps for parity checks
     bool quiet = false;
     int slots = 1;                      // --slots N: separate conversations, each with max_ctx tokens (HTTP server)
+    // --ckpt-dir DIR: save conversations to disk and load the deepest saved prefix of any prompt (empty = off).
+    std::string ckpt_dir;
+    double ckpt_pool_gib = 64.0;        // --ckpt-pool-gb: least recently used branches are deleted above this
+    double ckpt_min_free_gib = 20.0;    // --ckpt-min-free-gb: never fill the disk past this much free space
+    int ckpt_chunk = 2048;              // --ckpt-chunk: a save point every this many tokens of a prompt or answer
+    bool ckpt_strict_build = true;      // checkpoints of another engine build are not loaded (STRATA_CKPT_ANY_BUILD=1: off)
+    int ckpt_keep_turns = 8;            // --ckpt-keep-turns: the starts and ends of the last N user turns stay loadable as is
+    int64_t ckpt_max_back = 0;          // --ckpt-max-back: no thinned-out states further back than this (tokens; 0: no limit)
+    int ckpt_per_doubling = 4;          // --ckpt-per-doubling: states kept per doubling of distance behind a branch's end
+    // --ckpt-messages: save points at the starts of the last N messages a request adds. Off by default: each one is
+    // one more prefill piece, about 0.45 s each (measured), for little gain (NOTES.md, phase 3).
+    int ckpt_messages = 0;
+    int ckpt_min_piece = 2048;          // --ckpt-min-piece: no extra message save point closer than this to another
 };
 
 struct NcStats {
@@ -285,8 +300,20 @@ public:
     // Reset sequence state (KV caches, indexer K caches, GDP conv+ssm states, pos=0)
     void reset_state();
 
-    // Snapshot current KV+GDP state at cur_pos() into the prefix checkpoint ring (up to 4).
-    bool save_prefix_checkpoint();
+    // Snapshot current KV+GDP state at cur_pos() into the prefix checkpoint ring (up to 4). With --ckpt-dir also a
+    // save point on disk; `ckpt_kind` says why (nc_ckpt.hpp NodeKind: 0 a message starts, 1 prompt end, 3 answer end).
+    bool save_prefix_checkpoint(int ckpt_kind = 1);
+
+    // --ckpt-dir: a save point of slot `slot` (selected or not) when it has grown by --ckpt-chunk tokens since its
+    // last one. No-op when off.
+    void ckpt_tick(int slot);
+    // --ckpt-dir: a save point on disk at cur_pos() (no prefix checkpoint ring entry). No-op when off.
+    void ckpt_mark(int ckpt_kind);
+    bool ckpt_on() const;
+    int ckpt_messages() const { return opts_.ckpt_messages; }
+    int ckpt_min_piece() const { return opts_.ckpt_min_piece; }
+    // One JSON object with the saver's counters (for /health); "null" when off.
+    std::string ckpt_stats_json() const;
 
     // Reuse the longest matching KV+GDP prefix for `token_ids[0..prompt_len)` (always leaving >= 1
     // token to evaluate for logits). Restores GDP state from a checkpoint if needed, or resets to 0.
@@ -379,6 +406,12 @@ private:
                             std::string& err);
 
     bool sample_row(int row, const NcSamplingParams& sp, uint64_t seed, int* out_id, std::string& err);
+    bool ckpt_open(std::string& err);
+    void ckpt_point(int slot, int kind);
+    void ckpt_wait(int slot);
+    // Loads the deepest saved prefix of the prompt into the selected slot when it is at least `min_gain` tokens past
+    // `have`. Returns the restored position, 0 when nothing was loaded, -1 when the slot's state is now unusable.
+    int ckpt_restore(const int* ids, int max_match, int have, std::string& err);
 
     struct Impl;
     std::unique_ptr<Impl> impl_;

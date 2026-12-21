@@ -772,7 +772,8 @@ inline int run_openai_http_server(NcEngine& engine,
                 << ",\"vram_experts\":" << pl.total_vram_experts
                 << ",\"total_experts\":" << pl.total_moe_experts
                 << ",\"requests_served\":" << req_counter.load()
-                << ",\"slots\":" << engine.slots() << ",\"slots_busy\":" << turns.busy_slots() << ",\"steps_shared\":" << shared << ",\"steps_single\":" << single << "}";
+                << ",\"slots\":" << engine.slots() << ",\"slots_busy\":" << turns.busy_slots() << ",\"steps_shared\":" << shared << ",\"steps_single\":" << single
+                << ",\"ckpt\":" << engine.ckpt_stats_json() << "}";
             send_json_response(cli, 200, "OK", oss.str(), cors_hdrs);
             nc_close_sock(cli);
             continue;
@@ -928,14 +929,42 @@ inline int run_openai_http_server(NcEngine& engine,
         const int split_pos = nc_prefix_split_pos(
             prompt_ids.data(), (int)prompt_ids.size(), cache_n,
             TekkenTokenizer::ID_EOS, TekkenTokenizer::ID_INST_END);
-        if (split_pos > cache_n && split_pos < (int)prompt_ids.size()) {
-            if (!eng.forward_tokens(prompt_ids.data() + cache_n, split_pos - cache_n, false, nullptr, nullptr, err)) {
+        // --ckpt-dir: more save points on disk (the shared start, the end of the last message, message starts). The
+        // old split and the end of the last message also go into the prefix checkpoint ring; the others only to disk.
+        std::vector<std::pair<int, int>> splits;
+        if (engine.ckpt_on() && image_urls.empty()) {
+            const NcChatIds ci{TekkenTokenizer::ID_EOS, TekkenTokenizer::ID_INST, TekkenTokenizer::ID_INST_END,
+                               TekkenTokenizer::ID_TOOL_RESULTS, TekkenTokenizer::ID_TOOL_RESULTS_END,
+                               TekkenTokenizer::ID_THINK, TekkenTokenizer::ID_THINK_END};
+            splits = nc_ckpt_splits(prompt_ids.data(), (int)prompt_ids.size(), cache_n, ci,
+                                    engine.ckpt_min_piece(), engine.ckpt_messages());
+            if (split_pos > cache_n && split_pos < (int)prompt_ids.size()) {
+                bool have = false;
+                for (const auto& sp : splits) have |= sp.first == split_pos;
+                if (!have) splits.push_back({split_pos, prompt_ids[(size_t)split_pos - 1] == TekkenTokenizer::ID_INST_END ? 1 : 6});
+                std::sort(splits.begin(), splits.end());
+            }
+        } else if (split_pos > cache_n && split_pos < (int)prompt_ids.size()) {
+            splits.push_back({split_pos, 0});
+        }
+        if (!splits.empty()) {
+            const int L = (int)prompt_ids.size();
+            const int end_msg = (prompt_ids[(size_t)L - 2] == TekkenTokenizer::ID_THINK &&
+                                 prompt_ids[(size_t)L - 1] == TekkenTokenizer::ID_THINK_END) ? L - 2 : L;
+            bool fwd_ok = true;
+            int at = cache_n;
+            for (const auto& sp : splits) {
+                if (!(fwd_ok = eng.forward_tokens(prompt_ids.data() + at, sp.first - at, false, nullptr, nullptr, err))) break;
+                at = sp.first;
+                if (at == split_pos || at == end_msg) eng.save_prefix_checkpoint(sp.second);
+                else eng.ckpt_mark(sp.second);
+            }
+            if (!fwd_ok) {
                 send_json_response(cli, 500, "Internal Server Error", "{\"error\":{\"message\":\"" + json_escape(err) + "\",\"type\":\"server_error\"}}", cors_hdrs);
                 nc_close_sock(cli);
                 continue;
             }
-            eng.save_prefix_checkpoint();
-            if (!eng.forward_and_sample(prompt_ids.data() + split_pos, (int)prompt_ids.size() - split_pos,
+            if (!eng.forward_and_sample(prompt_ids.data() + at, (int)prompt_ids.size() - at,
                                         temp, top_p, min_p, top_k, rng(), &next_id, err)) {
                 send_json_response(cli, 500, "Internal Server Error", "{\"error\":{\"message\":\"" + json_escape(err) + "\",\"type\":\"server_error\"}}", cors_hdrs);
                 nc_close_sock(cli);
@@ -1221,7 +1250,7 @@ inline int run_openai_http_server(NcEngine& engine,
         }
 
         auto t_tg1 = std::chrono::steady_clock::now();
-        if (gen_cnt > 0 && eng.cur_pos() >= 16) eng.save_prefix_checkpoint();
+        if (gen_cnt > 0 && eng.cur_pos() >= 16) eng.save_prefix_checkpoint(3);   // end of the answer
         double tg_ms = std::chrono::duration<double, std::milli>(t_tg1 - t_tg0).count();
         const int pp_total_n = (int)prompt_ids.size();
         const int pp_n = delta_n;
