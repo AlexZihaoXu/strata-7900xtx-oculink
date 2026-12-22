@@ -1134,7 +1134,10 @@ inline int run_openai_http_server(NcEngine& engine,
                 std::ostringstream c0;
                 c0 << "data: {\"id\":\"" << comp_id << "\",\"object\":\"chat.completion.chunk\",\"created\":"
                    << created_ts << ",\"model\":\"" << json_escape(model_id)
-                   << "\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"},\"finish_reason\":null}]}\n\n";
+                   << "\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"},\"finish_reason\":null}]";
+                // The prompt is read: its size, long before the usage at the end. A resumed part has nothing new to say.
+                if (!resumed) c0 << ",\"prompt\":{\"tokens\":" << turn_n << ",\"cached_tokens\":" << cache_n << "}";
+                c0 << "}\n\n";
                 client_alive = send_str(cli, c0.str());
             }
         }
