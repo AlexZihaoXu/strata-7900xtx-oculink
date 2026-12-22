@@ -463,6 +463,16 @@ inline int nc_prefix_split_pos(const int* ids, int prompt_len, int reused, int i
     return 0;
 }
 
+// How many of a prompt's tokens are new in this turn: what stands after the last assistant message (it ends with EOS), or
+// in a new chat after the system prompt and tools (from the first [INST] on). It doesn't depend on what is cached.
+inline int nc_new_tokens(const int* ids, int prompt_len, int id_eos, int id_inst) {
+    for (int i = prompt_len - 1; i >= 0; --i)
+        if (ids[i] == id_eos) return prompt_len - i - 1;
+    for (int i = 0; i < prompt_len; ++i)
+        if (ids[i] == id_inst) return prompt_len - i;
+    return prompt_len;
+}
+
 // Assign top VRAM + Peer VRAM expert slots from a priority-ordered expert list `ordered`.
 // When `interleave_peer` is true (expert-profile hot-sorted order on 2-GPU Peer-Direct),
 // alternate 1:1 between GPU 0 and Peer GPU 1 while both have free slots, then fill remaining

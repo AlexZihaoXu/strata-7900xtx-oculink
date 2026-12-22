@@ -998,6 +998,7 @@ inline int run_openai_http_server(NcEngine& engine,
         const auto t_resume = std::chrono::steady_clock::now();
         std::vector<int> prompt_ids = resumed ? job.prompt_ids : std::move(job.prompt_ids);
         const int turn_n = (int)prompt_ids.size();
+        const int new_n = nc_new_tokens(prompt_ids.data(), turn_n, TekkenTokenizer::ID_EOS, TekkenTokenizer::ID_INST);
         if (resumed) {
             prompt_ids.insert(prompt_ids.end(), job.state.written.begin(), job.state.written.end());
             prompt_ids.push_back(job.next);
@@ -1137,7 +1138,7 @@ inline int run_openai_http_server(NcEngine& engine,
                    << created_ts << ",\"model\":\"" << json_escape(model_id)
                    << "\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"},\"finish_reason\":null}]";
                 // The prompt is read: its size, long before the usage at the end. A resumed part has nothing new to say.
-                if (!resumed) c0 << ",\"prompt\":{\"tokens\":" << turn_n << ",\"cached_tokens\":" << cache_n << ",\"disk_tokens\":" << disk_n << "}";
+                if (!resumed) c0 << ",\"prompt\":{\"tokens\":" << turn_n << ",\"cached_tokens\":" << cache_n << ",\"disk_tokens\":" << disk_n << ",\"new_tokens\":" << new_n << "}";
                 c0 << "}\n\n";
                 client_alive = send_str(cli, c0.str());
             }
@@ -1240,7 +1241,7 @@ inline int run_openai_http_server(NcEngine& engine,
         tail << "\"usage\":{\"prompt_tokens\":" << pp_total_n
              << ",\"completion_tokens\":" << gen_cnt
              << ",\"total_tokens\":" << (pp_total_n + gen_cnt)
-             << ",\"prompt_tokens_details\":{\"cached_tokens\":" << cache_n << ",\"disk_tokens\":" << disk_n << "}}"
+             << ",\"prompt_tokens_details\":{\"cached_tokens\":" << cache_n << ",\"disk_tokens\":" << disk_n << ",\"new_tokens\":" << new_n << "}}"
              << ",\"timings\":{\"cache_n\":" << cache_n << ",\"prompt_n\":" << pp_n
              << ",\"prompt_ms\":" << pp_ms
              << ",\"prompt_per_second\":" << pp_tps

@@ -3852,6 +3852,11 @@ static bool test_prefix_split_pos() {
     // Boundary/empty cases
     ok &= (nc_prefix_split_pos(nullptr, 0, 0, EOS, INST_END) == 0);
     ok &= (nc_prefix_split_pos(t1_low.data(), 2, 0, EOS, INST_END) == 0);
+    // New tokens of a turn: from the first [INST] in a new chat, else after the last assistant message
+    ok &= (nc_new_tokens(t1_none.data(), (int)t1_none.size(), EOS, INST) == 6);
+    ok &= (nc_new_tokens(t2_none.data(), (int)t2_none.size(), EOS, INST) == 5);
+    ok &= (nc_new_tokens(t2_low.data(), (int)t2_low.size(), EOS, INST) == 3);
+    ok &= (nc_new_tokens(nullptr, 0, EOS, INST) == 0);
     std::printf("[%s] Prefix split boundary (reasoning=none / low, turn 1-2): %s\n",
                 ok ? "PASS/CHECK" : "FAIL", ok ? "OK" : "FAIL");
     return ok;
