@@ -97,6 +97,10 @@ if(NOT WIN32)
   target_include_directories(nc_ckpt_test PRIVATE ${_nc_dir} ${_engine_root}/include)
 endif()
 
+# Replies, pausing and resuming (nc_reply.hpp): host code only, with a CPU test.
+add_executable(nc_reply_test ${_nc_dir}/nc_reply_test.cpp)
+target_include_directories(nc_reply_test PRIVATE ${_nc_dir})
+
 # ---- ncx: the .strata v3.1 pack runtime (nc-cuda lane) on the same HIP core ----
 enable_language(C)
 set(_ncx_zd "${_engine_root}/third_party/zstd-dec")

@@ -40,7 +40,8 @@ public:
 
     // Waits for a free slot and returns it. A prompt that continues most of what a slot holds goes
     // back to that slot; anything else replaces the slot that was used longest ago.
-    int open(const int* ids, int n) {
+    // `turn` is the length of the turn's prompt: less than n when a paused reply goes on (its own text counts as written).
+    int open(const int* ids, int n, int turn) {
         std::unique_lock<std::mutex> l(m_);
         cv_.wait(l, [&] { return free_ > 0; });
         --free_;
@@ -57,7 +58,7 @@ public:
         slots_[(size_t)s].busy = true;
         slots_[(size_t)s].phase = READING;   // visible to a long prompt while this one waits for its turn
         slots_[(size_t)s].left = n - best_match;
-        slots_[(size_t)s].prompt = n;
+        slots_[(size_t)s].prompt = turn;
         return s;
     }
     void close(int s) {
@@ -224,8 +225,8 @@ public:
         slot_ = -1;
     }
 
-    int reuse_prefix(const int* ids, int n, std::string& err) {
-        slot_ = t_.open(ids, n);
+    int reuse_prefix(const int* ids, int n, std::string& err, int turn) {
+        slot_ = t_.open(ids, n, turn);
         t_.take(slot_);
         const int r = t_.eng.reuse_prefix(ids, n, err);
         pos_ = t_.eng.cur_pos();

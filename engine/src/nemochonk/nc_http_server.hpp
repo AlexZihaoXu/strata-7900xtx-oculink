@@ -3,6 +3,7 @@
 #pragma once
 
 #include "nc_slots.hpp"
+#include "nc_reply.hpp"
 #include <atomic>
 #include <thread>
 #include "nc_engine.hpp"
@@ -380,30 +381,6 @@ static inline std::string json_escape(const std::string& in) {
     return out;
 }
 
-// Split any incomplete trailing UTF-8 multibyte sequence into `pending` so every SSE chunk is 100% valid UTF-8.
-static inline std::string flush_complete_utf8(std::string& pending) {
-    if (pending.empty()) return {};
-    size_t n = pending.size();
-    size_t cut = n;
-    size_t start = (n >= 3) ? (n - 3) : 0;
-    for (size_t i = n; i > start; --i) {
-        unsigned char b = (unsigned char)pending[i - 1];
-        if ((b & 0x80) == 0) break;
-        if ((b & 0xC0) == 0xC0) {
-            size_t need = 1;
-            if ((b & 0xE0) == 0xC0) need = 2;
-            else if ((b & 0xF0) == 0xE0) need = 3;
-            else if ((b & 0xF8) == 0xF0) need = 4;
-            size_t have = n - (i - 1);
-            if (have < need) cut = i - 1;
-            break;
-        }
-    }
-    std::string ready = pending.substr(0, cut);
-    pending.erase(0, cut);
-    return ready;
-}
-
 static inline bool send_all(nc_sock_t fd, const char* data, size_t len) {
     size_t off = 0;
     while (off < len) {
@@ -724,6 +701,155 @@ inline int run_openai_http_server(NcEngine& engine,
     std::atomic<uint64_t> req_counter{0};
     NcTurns turns(engine);
 
+    // A reply that is being written or is paused: all it takes to go on besides the KV cache. A paused one is small (token
+    // ids and text), except for its images' files, which are kept so that they can be read again if the cache is gone.
+    struct Job {
+        std::vector<int> prompt_ids;
+        NcReplyState state;
+        int next = 0;   // sampled, not read by the model yet
+        std::mt19937_64 rng;
+        NcSamplingParams sp;
+        std::vector<NcImage> images;
+        std::vector<int> image_pos;
+        uint64_t req_id = 0;       // of the first part: the reply and its tool calls keep their ids
+        int64_t created_ts = 0;
+        size_t bytes() const {
+            size_t n = sizeof(*this) + prompt_ids.capacity() * sizeof(int) + state.bytes();
+            for (const auto& im : images) n += sizeof(im) + im.file.capacity();
+            return n;
+        }
+    };
+    auto env_or = [](const char* name, long def) { const char* v = std::getenv(name); return v ? std::max(0L, std::atol(v)) : def; };
+    NcPausedStore<Job> paused((size_t)env_or("STRATA_PAUSE_MAX", 64), (size_t)env_or("STRATA_PAUSE_MAX_MB", 128) << 20,
+                              std::chrono::seconds(env_or("STRATA_PAUSE_TTL_S", 3600)));
+    static const char* const kNoSuchReply =
+        "{\"error\":{\"message\":\"No paused reply with this resume_id: it is unknown, was already resumed, or has expired\","
+        "\"type\":\"invalid_request_error\",\"code\":\"resume_not_found\"}}";
+    const NcReplyIds reply_ids{TekkenTokenizer::ID_EOS, TekkenTokenizer::ID_THINK, TekkenTokenizer::ID_THINK_END,
+                               TekkenTokenizer::ID_TOOL_CALLS, TekkenTokenizer::ID_ARGS};
+
+    // Everything a new request says about its reply. Returns the error body (400) when it cannot be written, else "".
+    auto read_request = [&](const JVal& jreq, Job& job) -> std::string {
+        const JVal* jmsgs = jreq.get("messages");
+        if (!jmsgs || jmsgs->type != JVal::Arr || jmsgs->arr.empty()) {
+            return "{\"error\":{\"message\":\"Missing messages array\",\"type\":\"invalid_request_error\"}}";
+        }
+        if (const JVal* jrf = jreq.get("response_format"); jrf && jrf->type != JVal::Null) {
+            const bool is_text = (jrf->type == JVal::Obj && jrf->get("type") && jrf->get("type")->as_str() == "text");
+            if (!is_text) {
+                return "{\"error\":{\"message\":\"response_format is not supported by standalone --port; use serve.server for structured outputs\",\"type\":\"invalid_request_error\"}}";
+            }
+        }
+
+        std::vector<TekkenTokenizer::ChatMessage> msgs;
+        std::vector<std::string> image_urls;
+        std::string img_err;
+        msgs.reserve(jmsgs->arr.size());
+        for (const auto& jm : jmsgs->arr) {
+            if (jm.type != JVal::Obj) continue;
+            TekkenTokenizer::ChatMessage m;
+            if (const auto* r = jm.get("role")) m.role = r->as_str("user");
+            if (const auto* c = jm.get("content")) {
+                const size_t before = image_urls.size();
+                m.content = extract_message_text(*c, &image_urls, &m.parts);
+                if (image_urls.size() > before && m.role != "user" && img_err.empty())
+                    img_err = "images are only allowed in user messages (found one in a " + m.role + " message)";
+            }
+            if (const auto* rc = jm.get("reasoning_content")) m.reasoning_content = rc->as_str();
+            if (const auto* tcs = jm.get("tool_calls"); tcs && tcs->type == JVal::Arr) {
+                for (const auto& jtc : tcs->arr) {
+                    if (jtc.type != JVal::Obj) continue;
+                    const JVal* jfn = jtc.get("function");
+                    const JVal* src = (jfn && jfn->type == JVal::Obj) ? jfn : &jtc;
+                    TekkenTokenizer::ToolCall tc;
+                    if (const auto* nm = src->get("name")) tc.name = nm->as_str();
+                    if (const auto* ar = src->get("arguments")) {
+                        tc.arguments = (ar->type == JVal::Str) ? ar->s : ar->dump();
+                    }
+                    if (tc.arguments.empty()) tc.arguments = "{}";
+                    if (!tc.name.empty()) m.tool_calls.push_back(std::move(tc));
+                }
+            }
+            msgs.push_back(std::move(m));
+        }
+
+        std::string tools_json;
+        const JVal* jtc_choice = jreq.get("tool_choice");
+        const bool tools_disabled = (jtc_choice && jtc_choice->type == JVal::Str && jtc_choice->s == "none");
+        if (!tools_disabled) {
+            if (const auto* jtools = jreq.get("tools"); jtools && jtools->type == JVal::Arr && !jtools->arr.empty()) {
+                tools_json = jtools->dump();
+            }
+        }
+
+        int max_tokens = scfg.default_max_tokens;
+        if (const auto* mt = jreq.get("max_completion_tokens")) max_tokens = mt->as_int(max_tokens);
+        else if (const auto* mt2 = jreq.get("max_tokens")) max_tokens = mt2->as_int(max_tokens);
+        if (max_tokens < 1) max_tokens = 1;
+
+        job.sp.temp = jreq.get("temperature") ? (float)jreq.get("temperature")->as_num(scfg.default_temp) : scfg.default_temp;
+        job.sp.top_p = jreq.get("top_p") ? (float)jreq.get("top_p")->as_num(scfg.default_top_p) : scfg.default_top_p;
+        job.sp.min_p = jreq.get("min_p") ? (float)jreq.get("min_p")->as_num(scfg.default_min_p) : scfg.default_min_p;
+        job.sp.top_k = jreq.get("top_k") ? jreq.get("top_k")->as_int(scfg.default_top_k) : scfg.default_top_k;
+        const uint64_t seed = jreq.get("seed") ? (uint64_t)std::llround(jreq.get("seed")->as_num((double)scfg.default_seed)) : scfg.default_seed;
+
+        std::string reasoning_effort = scfg.default_reasoning_effort;
+        if (const auto* re = jreq.get("reasoning_effort")) reasoning_effort = re->as_str(reasoning_effort);
+        if (const auto* ctk = jreq.get("chat_template_kwargs")) {
+            if (const auto* et = ctk->get("enable_thinking")) {
+                if (et->type == JVal::Bool && !et->b) reasoning_effort = "none";
+            }
+            if (const auto* re2 = ctk->get("reasoning_effort")) reasoning_effort = re2->as_str(reasoning_effort);
+        }
+
+        if (const auto* js = jreq.get("stop")) {
+            if (js->type == JVal::Str && !js->s.empty()) job.state.stop_seqs.push_back(js->s);
+            else if (js->type == JVal::Arr) {
+                for (const auto& it : js->arr) {
+                    if (it.type == JVal::Str && !it.s.empty()) job.state.stop_seqs.push_back(it.s);
+                }
+            }
+        }
+
+        // Images: checked here (format, size, identity from the header and the bytes), read after the prefix is known.
+        auto& images = job.images;
+        images.resize(image_urls.size());
+        std::vector<std::vector<int>> image_ids(image_urls.size());
+        if (img_err.empty() && !image_urls.empty() && !engine.has_mmproj())
+            img_err = "this model reads no images (the engine was started without --mmproj)";
+        for (size_t k = 0; k < image_urls.size() && img_err.empty(); ++k) {
+            std::string e;
+            if (!nc_decode_data_url(image_urls[k], images[k].file, e) || !engine.image_inspect(images[k], e)) {
+                img_err = "image " + std::to_string(k + 1) + ": " + e;
+                break;
+            }
+            image_ids[k].resize((size_t)images[k].geom.tokens);
+            nc_image_token_ids(images[k].id, images[k].geom.tokens, image_ids[k].data());
+            image_ids[k].push_back(TekkenTokenizer::ID_IMG_END);
+        }
+        if (!img_err.empty()) {
+            return "{\"error\":{\"message\":\"" + json_escape(img_err) + "\",\"type\":\"invalid_request_error\",\"code\":\"invalid_image\"}}";
+        }
+        std::vector<std::string>().swap(image_urls);   // the base64 copies are no longer needed
+        auto& image_pos = job.image_pos;
+        auto& prompt_ids = job.prompt_ids;
+        prompt_ids = tok.encode_chat_v15_messages(msgs, reasoning_effort, tools_json, &image_ids, &image_pos);
+        for (size_t k = 0; k < images.size(); ++k)
+            if (image_pos[k] < 0) {   // cannot happen: every image part is in a user message
+                img_err = "image " + std::to_string(k + 1) + " has no place in the prompt";
+                break;
+            }
+        if (!img_err.empty()) {
+            return "{\"error\":{\"message\":\"" + json_escape(img_err) + "\",\"type\":\"invalid_request_error\"}}";
+        }
+        if ((int)prompt_ids.size() >= opts.max_ctx) {
+            return "{\"error\":{\"message\":\"Prompt exceeds configured max_ctx\",\"type\":\"invalid_request_error\"}}";
+        }
+        job.state.max_tokens = std::min(max_tokens, opts.max_ctx - (int)prompt_ids.size());
+        job.rng.seed(seed);
+        return "";
+    };
+
     // Every worker handles one connection at a time. A few more than there are slots, so that /health and waiting
     // requests do not block each other.
     auto serve_connections = [&]() {
@@ -784,7 +910,7 @@ inline int run_openai_http_server(NcEngine& engine,
                 << ",\"total_experts\":" << pl.total_moe_experts
                 << ",\"requests_served\":" << req_counter.load()
                 << ",\"slots\":" << engine.slots() << ",\"slots_busy\":" << turns.busy_slots() << ",\"steps_shared\":" << shared << ",\"steps_single\":" << single
-                << ",\"ckpt\":" << engine.ckpt_stats_json() << "}";
+                << ",\"paused\":" << paused.count() << ",\"ckpt\":" << engine.ckpt_stats_json() << "}";
             send_json_response(cli, 200, "OK", oss.str(), cors_hdrs);
             nc_close_sock(cli);
             continue;
@@ -809,6 +935,15 @@ inline int run_openai_http_server(NcEngine& engine,
             continue;
         }
 
+        // A paused reply that nobody will resume (the user pressed Stop): free it now instead of when it expires.
+        const std::string chat_path = "/v1/chat/completions/";
+        if (req.method == "DELETE" && req.path.rfind(chat_path, 0) == 0) {
+            const bool ok = paused.drop(req.path.substr(chat_path.size()));
+            send_json_response(cli, ok ? 200 : 404, ok ? "OK" : "Not Found", ok ? "{\"deleted\":true}" : kNoSuchReply, cors_hdrs);
+            nc_close_sock(cli);
+            continue;
+        }
+
         if (req.method != "POST" || (req.path != "/v1/chat/completions" && req.path != "/chat/completions")) {
             send_json_response(cli, 404, "Not Found", "{\"error\":{\"message\":\"Not found\",\"type\":\"not_found\"}}", cors_hdrs);
             nc_close_sock(cli);
@@ -823,143 +958,55 @@ inline int run_openai_http_server(NcEngine& engine,
             continue;
         }
 
-        const JVal* jmsgs = jreq.get("messages");
-        if (!jmsgs || jmsgs->type != JVal::Arr || jmsgs->arr.empty()) {
-            send_json_response(cli, 400, "Bad Request", "{\"error\":{\"message\":\"Missing messages array\",\"type\":\"invalid_request_error\"}}", cors_hdrs);
+        // pause_after: n      pause once this response has n tokens; it then ends with finish_reason "paused" and a resume_id.
+        // resume_id: "..."    go on with that reply. The rest of the request is the first one's; only stream (required) and
+        //                     pause_after are read again.
+        const bool stream = jreq.get("stream") ? jreq.get("stream")->as_bool(false) : false;
+        const JVal* jpause = jreq.get("pause_after");
+        const JVal* jresume = jreq.get("resume_id");
+        if (jpause && jpause->type == JVal::Null) jpause = nullptr;
+        if (jresume && jresume->type == JVal::Null) jresume = nullptr;
+        const bool resumed = jresume != nullptr;
+        const int pause_after = jpause ? jpause->as_int(0) : 0;
+        Job job;
+        std::string bad;
+        if (jpause && pause_after < 1) bad = "{\"error\":{\"message\":\"pause_after must be a whole number above 0\",\"type\":\"invalid_request_error\"}}";
+        else if ((jpause || resumed) && !stream) bad = "{\"error\":{\"message\":\"pause_after and resume_id need stream: true\",\"type\":\"invalid_request_error\"}}";
+        else if (!resumed) bad = read_request(jreq, job);
+        if (!bad.empty()) {
+            send_json_response(cli, 400, "Bad Request", bad, cors_hdrs);
             nc_close_sock(cli);
             continue;
         }
-        if (const JVal* jrf = jreq.get("response_format"); jrf && jrf->type != JVal::Null) {
-            const bool is_text = (jrf->type == JVal::Obj && jrf->get("type") && jrf->get("type")->as_str() == "text");
-            if (!is_text) {
-                send_json_response(cli, 400, "Bad Request",
-                    "{\"error\":{\"message\":\"response_format is not supported by standalone --port; use serve.server for structured outputs\",\"type\":\"invalid_request_error\"}}",
-                    cors_hdrs);
-                nc_close_sock(cli);
-                continue;
-            }
-        }
-
-        std::vector<TekkenTokenizer::ChatMessage> msgs;
-        std::vector<std::string> image_urls;
-        std::string img_err;
-        msgs.reserve(jmsgs->arr.size());
-        for (const auto& jm : jmsgs->arr) {
-            if (jm.type != JVal::Obj) continue;
-            TekkenTokenizer::ChatMessage m;
-            if (const auto* r = jm.get("role")) m.role = r->as_str("user");
-            if (const auto* c = jm.get("content")) {
-                const size_t before = image_urls.size();
-                m.content = extract_message_text(*c, &image_urls, &m.parts);
-                if (image_urls.size() > before && m.role != "user" && img_err.empty())
-                    img_err = "images are only allowed in user messages (found one in a " + m.role + " message)";
-            }
-            if (const auto* rc = jm.get("reasoning_content")) m.reasoning_content = rc->as_str();
-            if (const auto* tcs = jm.get("tool_calls"); tcs && tcs->type == JVal::Arr) {
-                for (const auto& jtc : tcs->arr) {
-                    if (jtc.type != JVal::Obj) continue;
-                    const JVal* jfn = jtc.get("function");
-                    const JVal* src = (jfn && jfn->type == JVal::Obj) ? jfn : &jtc;
-                    TekkenTokenizer::ToolCall tc;
-                    if (const auto* nm = src->get("name")) tc.name = nm->as_str();
-                    if (const auto* ar = src->get("arguments")) {
-                        tc.arguments = (ar->type == JVal::Str) ? ar->s : ar->dump();
-                    }
-                    if (tc.arguments.empty()) tc.arguments = "{}";
-                    if (!tc.name.empty()) m.tool_calls.push_back(std::move(tc));
-                }
-            }
-            msgs.push_back(std::move(m));
-        }
-
-        std::string tools_json;
-        const JVal* jtc_choice = jreq.get("tool_choice");
-        const bool tools_disabled = (jtc_choice && jtc_choice->type == JVal::Str && jtc_choice->s == "none");
-        if (!tools_disabled) {
-            if (const auto* jtools = jreq.get("tools"); jtools && jtools->type == JVal::Arr && !jtools->arr.empty()) {
-                tools_json = jtools->dump();
-            }
-        }
-
-        bool stream = jreq.get("stream") ? jreq.get("stream")->as_bool(false) : false;
-        int max_tokens = scfg.default_max_tokens;
-        if (const auto* mt = jreq.get("max_completion_tokens")) max_tokens = mt->as_int(max_tokens);
-        else if (const auto* mt2 = jreq.get("max_tokens")) max_tokens = mt2->as_int(max_tokens);
-        if (max_tokens < 1) max_tokens = 1;
-
-        float temp = jreq.get("temperature") ? (float)jreq.get("temperature")->as_num(scfg.default_temp) : scfg.default_temp;
-        float top_p = jreq.get("top_p") ? (float)jreq.get("top_p")->as_num(scfg.default_top_p) : scfg.default_top_p;
-        float min_p = jreq.get("min_p") ? (float)jreq.get("min_p")->as_num(scfg.default_min_p) : scfg.default_min_p;
-        int top_k = jreq.get("top_k") ? jreq.get("top_k")->as_int(scfg.default_top_k) : scfg.default_top_k;
-        uint64_t seed = jreq.get("seed") ? (uint64_t)std::llround(jreq.get("seed")->as_num((double)scfg.default_seed)) : scfg.default_seed;
-
-        std::string reasoning_effort = scfg.default_reasoning_effort;
-        if (const auto* re = jreq.get("reasoning_effort")) reasoning_effort = re->as_str(reasoning_effort);
-        if (const auto* ctk = jreq.get("chat_template_kwargs")) {
-            if (const auto* et = ctk->get("enable_thinking")) {
-                if (et->type == JVal::Bool && !et->b) reasoning_effort = "none";
-            }
-            if (const auto* re2 = ctk->get("reasoning_effort")) reasoning_effort = re2->as_str(reasoning_effort);
-        }
-
-        std::vector<std::string> stop_seqs;
-        if (const auto* js = jreq.get("stop")) {
-            if (js->type == JVal::Str && !js->s.empty()) stop_seqs.push_back(js->s);
-            else if (js->type == JVal::Arr) {
-                for (const auto& it : js->arr) {
-                    if (it.type == JVal::Str && !it.s.empty()) stop_seqs.push_back(it.s);
-                }
-            }
-        }
-
-        // Images: checked here (format, size, identity from the header and the bytes), read after the prefix is known.
-        std::vector<NcImage> images(image_urls.size());
-        std::vector<std::vector<int>> image_ids(image_urls.size());
-        if (img_err.empty() && !image_urls.empty() && !engine.has_mmproj())
-            img_err = "this model reads no images (the engine was started without --mmproj)";
-        for (size_t k = 0; k < image_urls.size() && img_err.empty(); ++k) {
-            std::string e;
-            if (!nc_decode_data_url(image_urls[k], images[k].file, e) || !engine.image_inspect(images[k], e)) {
-                img_err = "image " + std::to_string(k + 1) + ": " + e;
-                break;
-            }
-            image_ids[k].resize((size_t)images[k].geom.tokens);
-            nc_image_token_ids(images[k].id, images[k].geom.tokens, image_ids[k].data());
-            image_ids[k].push_back(TekkenTokenizer::ID_IMG_END);
-        }
-        if (!img_err.empty()) {
-            send_json_response(cli, 400, "Bad Request", "{\"error\":{\"message\":\"" + json_escape(img_err) + "\",\"type\":\"invalid_request_error\",\"code\":\"invalid_image\"}}", cors_hdrs);
+        if (resumed && !paused.take(jresume->as_str(), job)) {
+            send_json_response(cli, 404, "Not Found", kNoSuchReply, cors_hdrs);
             nc_close_sock(cli);
             continue;
         }
-        std::vector<std::string>().swap(image_urls);   // the base64 copies are no longer needed
-        std::vector<int> image_pos;
-        std::vector<int> prompt_ids = tok.encode_chat_v15_messages(msgs, reasoning_effort, tools_json, &image_ids, &image_pos);
-        for (size_t k = 0; k < images.size(); ++k)
-            if (image_pos[k] < 0) {   // cannot happen: every image part is in a user message
-                img_err = "image " + std::to_string(k + 1) + " has no place in the prompt";
-                break;
-            }
-        if (!img_err.empty()) {
-            send_json_response(cli, 400, "Bad Request", "{\"error\":{\"message\":\"" + json_escape(img_err) + "\",\"type\":\"invalid_request_error\"}}", cors_hdrs);
-            nc_close_sock(cli);
-            continue;
+        if (!resumed) {
+            job.req_id = ++req_counter;
+            job.created_ts = std::chrono::duration_cast<std::chrono::seconds>(
+                std::chrono::system_clock::now().time_since_epoch()).count();
         }
-        if ((int)prompt_ids.size() >= opts.max_ctx) {
-            send_json_response(cli, 400, "Bad Request", "{\"error\":{\"message\":\"Prompt exceeds configured max_ctx\",\"type\":\"invalid_request_error\"}}", cors_hdrs);
-            nc_close_sock(cli);
-            continue;
-        }
-        int room = opts.max_ctx - (int)prompt_ids.size();
-        if (max_tokens > room) max_tokens = room;
-
-        const uint64_t req_id = ++req_counter;
-        const int64_t created_ts = std::chrono::duration_cast<std::chrono::seconds>(
-            std::chrono::system_clock::now().time_since_epoch()).count();
+        const uint64_t req_id = job.req_id;
+        const int64_t created_ts = job.created_ts;
         std::string comp_id = "chatcmpl-nc-" + std::to_string(created_ts) + "-" + std::to_string(req_id);
 
+        // What the model has to have read before the next step. A resumed reply: its prompt and all it wrote, without the
+        // token that comes next. Usually the slot still holds exactly that; when another conversation took the slot, the
+        // save point made at the pause is loaded; without one, the rest is read again.
+        const auto t_resume = std::chrono::steady_clock::now();
+        std::vector<int> prompt_ids = resumed ? job.prompt_ids : std::move(job.prompt_ids);
+        const int turn_n = (int)prompt_ids.size();
+        if (resumed) {
+            prompt_ids.insert(prompt_ids.end(), job.state.written.begin(), job.state.written.end());
+            prompt_ids.push_back(job.next);
+        }
         std::string err;
-        const int cache_n = eng.reuse_prefix(prompt_ids.data(), (int)prompt_ids.size(), err);
+        const int cache_n = eng.reuse_prefix(prompt_ids.data(), (int)prompt_ids.size(), err, turn_n);
+        if (resumed) prompt_ids.pop_back();
+        auto& images = job.images;
+        const auto& image_pos = job.image_pos;
         if (cache_n < 0) {
             send_json_response(cli, 500, "Internal Server Error", "{\"error\":{\"message\":\"" + json_escape(err) + "\",\"type\":\"server_error\"}}", cors_hdrs);
             nc_close_sock(cli);
@@ -997,10 +1044,10 @@ inline int run_openai_http_server(NcEngine& engine,
             }
         }
         eng.reset_stats();
-        std::mt19937_64 rng(seed);
-        std::vector<float> logits;
-        int next_id = 0;
-        auto t_pp0 = std::chrono::steady_clock::now();
+        const auto [temp, top_p, min_p, top_k] = job.sp;
+        auto& rng = job.rng;
+        int& next_id = job.next;
+        const auto t_pp0 = resumed ? t_resume : std::chrono::steady_clock::now();   // resuming counts from the load on
 
         // Save a prefix checkpoint at the deepest turn boundary ([/INST] or EOS) before the tail so
         // follow-up turns and branched retries reuse the KV+GDP prefix even when Mistral v15 appends
@@ -1011,7 +1058,13 @@ inline int run_openai_http_server(NcEngine& engine,
         // --ckpt-dir: more save points on disk (the shared start, the end of the last message, message starts). The
         // old split and the end of the last message also go into the prefix checkpoint ring; the others only to disk.
         std::vector<std::pair<int, int>> splits;
-        if (engine.ckpt_on()) {
+        if (resumed) {
+            if (delta_n > 0 && !eng.forward_tokens(prompt_ids.data() + cache_n, delta_n, false, nullptr, nullptr, err)) {
+                send_json_response(cli, 500, "Internal Server Error", "{\"error\":{\"message\":\"" + json_escape(err) + "\",\"type\":\"server_error\"}}", cors_hdrs);
+                nc_close_sock(cli);
+                continue;
+            }
+        } else if (engine.ckpt_on()) {
             const NcChatIds ci{TekkenTokenizer::ID_EOS, TekkenTokenizer::ID_INST, TekkenTokenizer::ID_INST_END,
                                TekkenTokenizer::ID_TOOL_RESULTS, TekkenTokenizer::ID_TOOL_RESULTS_END,
                                TekkenTokenizer::ID_THINK, TekkenTokenizer::ID_THINK_END};
@@ -1026,7 +1079,9 @@ inline int run_openai_http_server(NcEngine& engine,
         } else if (split_pos > cache_n && split_pos < (int)prompt_ids.size()) {
             splits.push_back({split_pos, 0});
         }
-        if (!splits.empty()) {
+        if (resumed) {
+            // nothing to sample: the next token is known
+        } else if (!splits.empty()) {
             const int L = (int)prompt_ids.size();
             const int end_msg = (prompt_ids[(size_t)L - 2] == TekkenTokenizer::ID_THINK &&
                                  prompt_ids[(size_t)L - 1] == TekkenTokenizer::ID_THINK_END) ? L - 2 : L;
@@ -1058,9 +1113,12 @@ inline int run_openai_http_server(NcEngine& engine,
             }
         }
         auto t_pp1 = std::chrono::steady_clock::now();
-        double pp_ms = std::chrono::duration<double, std::milli>(t_pp1 - t_pp0).count() + images_ms;   // images count as reading
+        double pp_ms = std::chrono::duration<double, std::milli>(t_pp1 - t_pp0).count() + (resumed ? 0.0 : images_ms);   // images count as reading
         if (!spans.empty()) eng.set_image_rows({});   // the prompt is read: the rows are not needed for writing
-        if ((int)prompt_ids.size() >= 16) eng.save_prefix_checkpoint();
+        if (!resumed) {
+            if ((int)prompt_ids.size() >= 16) eng.save_prefix_checkpoint();
+            job.prompt_ids = std::move(prompt_ids);
+        }
 
         bool client_alive = true;
         if (stream) {
@@ -1083,24 +1141,14 @@ inline int run_openai_http_server(NcEngine& engine,
 
         eng.reset_stats();
         auto t_tg0 = std::chrono::steady_clock::now();
-        bool in_think = false;
-        bool in_tool_call = false;
-        bool in_tool_args = false;
-        std::string cur_call_name;
-        std::string cur_call_args;
+        const size_t images_n = job.images.size();
         struct OutToolCall {
             std::string id;
             std::string name;
             std::string arguments;
         };
-        std::vector<OutToolCall> tool_calls_acc;
-        bool tool_call_sent = false;   // the current call's id and name are out; its arguments follow as they are written
-        std::string utf8_pending;
-        std::string stop_pending;
+        std::vector<OutToolCall> tool_calls_acc;   // for a JSON response
         std::string reasoning_acc, content_acc;
-        int gen_cnt = 0;
-        const char* finish_reason = "length";
-        bool hit_stop_seq = false;
 
         // One tool call delta. The first of a call has its id and name, the later ones only more of the arguments.
         auto send_tool_delta = [&](size_t idx, const std::string& id, const std::string& name, const std::string& args) -> bool {
@@ -1116,44 +1164,18 @@ inline int run_openai_http_server(NcEngine& engine,
         };
         auto tool_call_id = [&](size_t idx) { return "call_nc_" + std::to_string(req_id) + "_" + std::to_string(idx); };
 
-        // More of the current call's arguments. Long ones (a whole file) take minutes, so they are sent as they come;
-        // that is also how a client that went away is noticed.
-        auto feed_tool_args = [&](const std::string& piece) -> bool {
-            cur_call_args += piece;
-            if (!stream || cur_call_name.empty() || piece.empty()) return true;
-            const size_t idx = tool_calls_acc.size();
-            const bool first = !tool_call_sent;
-            tool_call_sent = true;
-            return send_tool_delta(idx, first ? tool_call_id(idx) : std::string(), cur_call_name, piece);
+        NcReplySink sink;
+        sink.tool = [&](size_t idx, bool first, const std::string& name, const std::string& args) -> bool {
+            if (stream) return send_tool_delta(idx, first ? tool_call_id(idx) : std::string(), name, args);
+            if (first) tool_calls_acc.push_back({tool_call_id(idx), name, args});
+            else tool_calls_acc.back().arguments += args;
+            return true;
         };
-
-        auto flush_current_tool_call = [&]() -> bool {
-            if (!in_tool_call) return true;
-            in_tool_call = false;
-            in_tool_args = false;
-            const bool sent = tool_call_sent;
-            tool_call_sent = false;
-            if (cur_call_name.empty()) {
-                cur_call_args.clear();
+        sink.text = [&](const std::string& piece, bool is_reasoning) -> bool {
+            if (!stream) {
+                (is_reasoning ? reasoning_acc : content_acc) += piece;
                 return true;
             }
-            OutToolCall tc;
-            const size_t idx = tool_calls_acc.size();
-            tc.id = tool_call_id(idx);
-            tc.name = std::move(cur_call_name);
-            tc.arguments = cur_call_args.empty() ? "{}" : std::move(cur_call_args);
-            cur_call_name.clear();
-            cur_call_args.clear();
-            tool_calls_acc.push_back(tc);
-            if (!stream || sent) return true;
-            return send_tool_delta(idx, tc.id, tc.name, tc.arguments);   // a call without arguments
-        };
-
-        auto emit_piece = [&](const std::string& piece, bool is_reasoning) -> bool {
-            if (piece.empty()) return true;
-            if (is_reasoning) reasoning_acc += piece;
-            else content_acc += piece;
-            if (!stream) return true;
             std::ostringstream ev;
             ev << "data: {\"id\":\"" << comp_id << "\",\"object\":\"chat.completion.chunk\",\"created\":"
                << created_ts << ",\"model\":\"" << json_escape(model_id)
@@ -1163,176 +1185,45 @@ inline int run_openai_http_server(NcEngine& engine,
             return send_str(cli, ev.str());
         };
 
-        // Process visible content through stop_pending holdback so stop sequences NEVER leak to SSE.
-        // Returns true if generation should continue, false if a stop sequence matched or socket closed.
-        auto feed_visible_piece = [&](const std::string& piece) -> bool {
-            if (piece.empty()) return true;
-            if (stop_seqs.empty()) {
-                if (!emit_piece(piece, false)) { client_alive = false; return false; }
-                return true;
-            }
-            stop_pending += piece;
-            size_t earliest = std::string::npos;
-            for (const auto& s : stop_seqs) {
-                if (s.empty()) continue;
-                size_t p = stop_pending.find(s);
-                if (p != std::string::npos && (earliest == std::string::npos || p < earliest)) {
-                    earliest = p;
-                }
-            }
-            if (earliest != std::string::npos) {
-                if (earliest > 0) {
-                    if (!emit_piece(stop_pending.substr(0, earliest), false)) client_alive = false;
-                }
-                stop_pending.clear();
-                finish_reason = "stop";
-                hit_stop_seq = true;
-                return false;
-            }
-            size_t hold = 0;
-            for (const auto& s : stop_seqs) {
-                if (s.size() <= 1) continue;
-                const size_t max_k = std::min(stop_pending.size(), s.size() - 1);
-                for (size_t k = max_k; k > hold; --k) {
-                    if (stop_pending.compare(stop_pending.size() - k, k, s, 0, k) == 0) {
-                        hold = k;
-                        break;
-                    }
-                }
-            }
-            size_t emit_len = stop_pending.size() - hold;
-            // Never split a multi-byte UTF-8 sequence when holding back a suffix
-            while (emit_len > 0 && (((unsigned char)stop_pending[emit_len] & 0xC0u) == 0x80u)) {
-                --emit_len;
-            }
-            if (emit_len > 0) {
-                std::string safe_out = stop_pending.substr(0, emit_len);
-                stop_pending.erase(0, emit_len);
-                if (!emit_piece(safe_out, false)) { client_alive = false; return false; }
-            }
-            return true;
-        };
-
-        auto flush_stop_pending = [&]() -> bool {
-            if (stop_pending.empty()) return true;
-            std::string rem = std::move(stop_pending);
-            stop_pending.clear();
-            if (!emit_piece(rem, false)) { client_alive = false; return false; }
-            return true;
-        };
-
-        auto consume_token = [&](int tid) -> bool {
-            if (tid == TekkenTokenizer::ID_EOS) {
-                finish_reason = "stop";
-                return false;
-            }
-            ++gen_cnt;
-            if (tid == TekkenTokenizer::ID_THINK) {
-                if (!utf8_pending.empty()) {
-                    bool ok_p = in_think ? emit_piece(utf8_pending, true) : feed_visible_piece(utf8_pending);
-                    utf8_pending.clear();
-                    if (!ok_p) { if (!hit_stop_seq) client_alive = false; return false; }
-                }
-                if (!in_think && !flush_stop_pending()) return false;
-                in_think = true;
-                return gen_cnt < max_tokens;
-            }
-            if (tid == TekkenTokenizer::ID_THINK_END) {
-                if (!utf8_pending.empty()) {
-                    if (!emit_piece(utf8_pending, in_think)) { client_alive = false; return false; }
-                    utf8_pending.clear();
-                }
-                in_think = false;
-                return gen_cnt < max_tokens;
-            }
-            if (!in_think && tid == TekkenTokenizer::ID_TOOL_CALLS) {
-                if (!utf8_pending.empty()) {
-                    if (in_tool_call) {
-                        if (!in_tool_args) cur_call_name += utf8_pending;
-                        else if (!feed_tool_args(utf8_pending)) { client_alive = false; return false; }
-                    } else if (!feed_visible_piece(utf8_pending)) {
-                        return false;
-                    }
-                    utf8_pending.clear();
-                }
-                if (!in_tool_call && !flush_stop_pending()) return false;
-                if (!flush_current_tool_call()) { client_alive = false; return false; }
-                in_tool_call = true;
-                in_tool_args = false;
-                return gen_cnt < max_tokens;
-            }
-            if (!in_think && in_tool_call && tid == TekkenTokenizer::ID_ARGS) {
-                if (!utf8_pending.empty()) {
-                    cur_call_name += utf8_pending;
-                    utf8_pending.clear();
-                }
-                in_tool_args = true;
-                return gen_cnt < max_tokens;
-            }
-            utf8_pending += tok.decode_token(tid, false);
-            std::string ready = flush_complete_utf8(utf8_pending);
-            if (!ready.empty()) {
-                if (in_think) {
-                    if (!emit_piece(ready, true)) { client_alive = false; return false; }
-                } else if (in_tool_call) {
-                    if (!in_tool_args) cur_call_name += ready;
-                    else if (!feed_tool_args(ready)) { client_alive = false; return false; }
-                } else {
-                    if (!feed_visible_piece(ready)) return false;
-                }
-            }
-            return gen_cnt < max_tokens;
-        };
-
-        while (client_alive && gen_cnt < max_tokens) {
-            if (!consume_token(next_id)) break;
+        const int gen_before = (int)job.state.written.size();
+        NcReply reply(job.state, reply_ids, [&](int tid) { return tok.decode_token(tid, false); }, std::move(sink));
+        auto step = [&](int last, std::vector<int>& out) -> bool {
             if ((pl.mtp_loaded || opts.lookup_min_match > 0) && (temp <= 0.0f || opts.mtp_sample)) {
-                std::vector<int> step_toks;
-                const bool step_ok = temp <= 0.0f
-                    ? eng.step_mtp_greedy(next_id, opts.mtp_depth, step_toks, err)
-                    : eng.step_mtp_sample(next_id, opts.mtp_depth, NcSamplingParams{temp, top_p, min_p, top_k}, rng,
-                                          step_toks, err);
-                if (!step_ok) {
-                    std::fprintf(stderr, "[nc-http] MTP step error: %s\n", err.c_str());
-                    break;
-                }
-                bool keep_going = true;
-                for (size_t si = 0; si + 1 < step_toks.size() && client_alive; ++si) {
-                    if (!consume_token(step_toks[si])) { keep_going = false; break; }
-                }
-                if (!keep_going || !client_alive || gen_cnt >= max_tokens) break;
-                next_id = step_toks.back();
-            } else {
-                if (!eng.forward_and_sample(&next_id, 1, temp, top_p, min_p, top_k, rng(), &next_id, err)) {
-                    std::fprintf(stderr, "[nc-http] decode error: %s\n", err.c_str());
-                    break;
-                }
+                const bool ok = temp <= 0.0f ? eng.step_mtp_greedy(last, opts.mtp_depth, out, err)
+                                             : eng.step_mtp_sample(last, opts.mtp_depth, job.sp, rng, out, err);
+                if (!ok) std::fprintf(stderr, "[nc-http] MTP step error: %s\n", err.c_str());
+                return ok;
+            }
+            out.assign(1, 0);
+            const bool ok = eng.forward_and_sample(&last, 1, temp, top_p, min_p, top_k, rng(), out.data(), err);
+            if (!ok) std::fprintf(stderr, "[nc-http] decode error: %s\n", err.c_str());
+            return ok;
+        };
+        std::string resume_id;
+        int gen_cnt = 0;   // of this response
+        if (client_alive) {
+            while (nc_write_reply(reply, reply_ids, next_id, pause_after, step)) {
+                gen_cnt = reply.count() - gen_before;
+                resume_id = paused.put(job, job.bytes());   // `job` is empty from here on
+                if (!resume_id.empty()) break;
+                // no room to keep it: it goes on, and tries again after as many tokens
             }
         }
-        if (client_alive && !hit_stop_seq) {
-            if (!utf8_pending.empty()) {
-                const std::string rep = "\xEF\xBF\xBD";
-                if (in_think) emit_piece(rep, true);
-                else if (in_tool_call && in_tool_args) feed_tool_args(rep);
-                else if (in_tool_call) cur_call_name += rep;
-                else feed_visible_piece(rep);
-                utf8_pending.clear();
-            }
-            if (in_tool_call && !flush_current_tool_call()) client_alive = false;
-            if (client_alive && !hit_stop_seq) {
-                flush_stop_pending();
-            }
-        }
-        if (!tool_calls_acc.empty() && std::string(finish_reason) == "stop") {
-            finish_reason = "tool_calls";
+        const char* finish_reason = "paused";
+        if (resume_id.empty()) {
+            finish_reason = reply.finish();
+            gen_cnt = reply.count() - gen_before;
+            client_alive = client_alive && reply.alive();
         }
 
         auto t_tg1 = std::chrono::steady_clock::now();
-        if (gen_cnt > 0 && eng.cur_pos() >= 16) eng.save_prefix_checkpoint(3);   // end of the answer
+        // The end of the answer; at a pause only a save point on disk (--ckpt-dir), in case another conversation takes the slot.
+        if (!resume_id.empty()) eng.ckpt_mark(4);
+        else if (gen_cnt > 0 && eng.cur_pos() >= 16) eng.save_prefix_checkpoint(3);
         double tg_ms = std::chrono::duration<double, std::milli>(t_tg1 - t_tg0).count();
-        const int pp_total_n = (int)prompt_ids.size();
+        const int pp_total_n = cache_n + delta_n;
         const int pp_n = delta_n;
-        const int pred_n = std::max(0, gen_cnt - 1);
+        const int pred_n = resume_id.empty() ? std::max(0, gen_cnt - 1) : gen_cnt;   // paused: the token that comes next is made too
         const double pp_tps = (double)pp_n / std::max(pp_ms / 1000.0, 1e-9);
         const double tg_tps = (double)pred_n / std::max(tg_ms / 1000.0, 1e-9);
         const auto& st = eng.stats();
@@ -1353,7 +1244,7 @@ inline int run_openai_http_server(NcEngine& engine,
              << ",\"predicted_ms\":" << tg_ms
              << ",\"predicted_per_second\":" << tg_tps
              << ",\"vram_hit_pct\":" << hit_pct
-             << ",\"images\":" << images.size() << ",\"images_read\":" << images_read << ",\"images_ms\":" << images_ms
+             << ",\"images\":" << images_n << ",\"images_read\":" << images_read << ",\"images_ms\":" << images_ms
              << ",\"mtp_accept_pct\":" << mtp_pct << "}";
 
         eng.close();   // free the slot before the client can send its next turn, so that the turn finds it
@@ -1362,10 +1253,12 @@ inline int run_openai_http_server(NcEngine& engine,
                 std::ostringstream fin;
                 fin << "data: {\"id\":\"" << comp_id << "\",\"object\":\"chat.completion.chunk\",\"created\":"
                     << created_ts << ",\"model\":\"" << json_escape(model_id)
-                    << "\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"" << finish_reason << "\"}],"
-                    << tail.str() << "}\n\ndata: [DONE]\n\n";
-                send_str(cli, fin.str());
+                    << "\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"" << finish_reason << "\"";
+                if (!resume_id.empty()) fin << ",\"resume_id\":\"" << resume_id << "\"";
+                fin << "}]," << tail.str() << "}\n\ndata: [DONE]\n\n";
+                client_alive = send_str(cli, fin.str());
             }
+            if (!client_alive && !resume_id.empty()) paused.drop(resume_id);   // nobody knows the id
         } else {
             std::ostringstream body;
             body << "{\"id\":\"" << comp_id << "\",\"object\":\"chat.completion\",\"created\":"
