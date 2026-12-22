@@ -1094,6 +1094,7 @@ inline int run_openai_http_server(NcEngine& engine,
             std::string arguments;
         };
         std::vector<OutToolCall> tool_calls_acc;
+        bool tool_call_sent = false;   // the current call's id and name are out; its arguments follow as they are written
         std::string utf8_pending;
         std::string stop_pending;
         std::string reasoning_acc, content_acc;
@@ -1101,31 +1102,51 @@ inline int run_openai_http_server(NcEngine& engine,
         const char* finish_reason = "length";
         bool hit_stop_seq = false;
 
+        // One tool call delta. The first of a call has its id and name, the later ones only more of the arguments.
+        auto send_tool_delta = [&](size_t idx, const std::string& id, const std::string& name, const std::string& args) -> bool {
+            std::ostringstream ev;
+            ev << "data: {\"id\":\"" << comp_id << "\",\"object\":\"chat.completion.chunk\",\"created\":"
+               << created_ts << ",\"model\":\"" << json_escape(model_id)
+               << "\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":" << idx;
+            if (!id.empty()) ev << ",\"id\":\"" << id << "\",\"type\":\"function\"";
+            ev << ",\"function\":{";
+            if (!id.empty()) ev << "\"name\":\"" << json_escape(name) << "\",";
+            ev << "\"arguments\":\"" << json_escape(args) << "\"}}]},\"finish_reason\":null}]}\n\n";
+            return send_str(cli, ev.str());
+        };
+        auto tool_call_id = [&](size_t idx) { return "call_nc_" + std::to_string(req_id) + "_" + std::to_string(idx); };
+
+        // More of the current call's arguments. Long ones (a whole file) take minutes, so they are sent as they come;
+        // that is also how a client that went away is noticed.
+        auto feed_tool_args = [&](const std::string& piece) -> bool {
+            cur_call_args += piece;
+            if (!stream || cur_call_name.empty() || piece.empty()) return true;
+            const size_t idx = tool_calls_acc.size();
+            const bool first = !tool_call_sent;
+            tool_call_sent = true;
+            return send_tool_delta(idx, first ? tool_call_id(idx) : std::string(), cur_call_name, piece);
+        };
+
         auto flush_current_tool_call = [&]() -> bool {
             if (!in_tool_call) return true;
             in_tool_call = false;
             in_tool_args = false;
+            const bool sent = tool_call_sent;
+            tool_call_sent = false;
             if (cur_call_name.empty()) {
                 cur_call_args.clear();
                 return true;
             }
             OutToolCall tc;
             const size_t idx = tool_calls_acc.size();
-            tc.id = "call_nc_" + std::to_string(req_id) + "_" + std::to_string(idx);
+            tc.id = tool_call_id(idx);
             tc.name = std::move(cur_call_name);
             tc.arguments = cur_call_args.empty() ? "{}" : std::move(cur_call_args);
             cur_call_name.clear();
             cur_call_args.clear();
             tool_calls_acc.push_back(tc);
-            if (!stream) return true;
-            std::ostringstream ev;
-            ev << "data: {\"id\":\"" << comp_id << "\",\"object\":\"chat.completion.chunk\",\"created\":"
-               << created_ts << ",\"model\":\"" << json_escape(model_id)
-               << "\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":" << idx
-               << ",\"id\":\"" << tc.id << "\",\"type\":\"function\",\"function\":{\"name\":\""
-               << json_escape(tc.name) << "\",\"arguments\":\"" << json_escape(tc.arguments)
-               << "\"}}]},\"finish_reason\":null}]}\n\n";
-            return send_str(cli, ev.str());
+            if (!stream || sent) return true;
+            return send_tool_delta(idx, tc.id, tc.name, tc.arguments);   // a call without arguments
         };
 
         auto emit_piece = [&](const std::string& piece, bool is_reasoning) -> bool {
@@ -1227,7 +1248,8 @@ inline int run_openai_http_server(NcEngine& engine,
             if (!in_think && tid == TekkenTokenizer::ID_TOOL_CALLS) {
                 if (!utf8_pending.empty()) {
                     if (in_tool_call) {
-                        (in_tool_args ? cur_call_args : cur_call_name) += utf8_pending;
+                        if (!in_tool_args) cur_call_name += utf8_pending;
+                        else if (!feed_tool_args(utf8_pending)) { client_alive = false; return false; }
                     } else if (!feed_visible_piece(utf8_pending)) {
                         return false;
                     }
@@ -1253,7 +1275,8 @@ inline int run_openai_http_server(NcEngine& engine,
                 if (in_think) {
                     if (!emit_piece(ready, true)) { client_alive = false; return false; }
                 } else if (in_tool_call) {
-                    (in_tool_args ? cur_call_args : cur_call_name) += ready;
+                    if (!in_tool_args) cur_call_name += ready;
+                    else if (!feed_tool_args(ready)) { client_alive = false; return false; }
                 } else {
                     if (!feed_visible_piece(ready)) return false;
                 }
@@ -1290,7 +1313,8 @@ inline int run_openai_http_server(NcEngine& engine,
             if (!utf8_pending.empty()) {
                 const std::string rep = "\xEF\xBF\xBD";
                 if (in_think) emit_piece(rep, true);
-                else if (in_tool_call) (in_tool_args ? cur_call_args : cur_call_name) += rep;
+                else if (in_tool_call && in_tool_args) feed_tool_args(rep);
+                else if (in_tool_call) cur_call_name += rep;
                 else feed_visible_piece(rep);
                 utf8_pending.clear();
             }
