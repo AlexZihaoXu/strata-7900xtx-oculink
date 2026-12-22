@@ -225,10 +225,13 @@ public:
         slot_ = -1;
     }
 
+    // Of the tokens reuse_prefix found, those loaded from disk.
+    int reused_from_disk() const { return from_disk_; }
     int reuse_prefix(const int* ids, int n, std::string& err, int turn) {
         slot_ = t_.open(ids, n, turn);
         t_.take(slot_);
         const int r = t_.eng.reuse_prefix(ids, n, err);
+        from_disk_ = t_.eng.reused_from_disk();
         pos_ = t_.eng.cur_pos();
         t_.give();
         return r;
@@ -312,7 +315,7 @@ private:
         }
     };
     NcTurns& t_;
-    int slot_ = -1, pos_ = 0;
+    int slot_ = -1, pos_ = 0, from_disk_ = 0;
     bool image_rows_ = false;   // set_image_rows gave this slot rows that point into the request
     bool want_reset_ = false;
     NcStats st_;

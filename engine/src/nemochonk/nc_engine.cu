@@ -6196,6 +6196,7 @@ bool NcEngine::save_prefix_checkpoint(int ckpt_kind) {
 
 int NcEngine::reuse_prefix(const int* token_ids, int prompt_len, std::string& err) {
     (void)err;
+    reused_from_disk_ = 0;
     if (!token_ids || prompt_len <= 1) {
         reset_state();
         return 0;
@@ -6637,6 +6638,7 @@ int NcEngine::ckpt_restore(const int* ids, int max_match, int have, std::string&
     C->store.touch(m.node);
     if (m.state_node != m.node) C->store.touch(m.state_node);
     C->saver->count_restore(S - k);
+    reused_from_disk_ = S - k;
     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     if (!opts_.quiet)
         std::fprintf(stderr, "[ckpt] slot %d: loaded %d tokens from disk (%d already in place, %.1f MB read) in %.1f ms%s\n",

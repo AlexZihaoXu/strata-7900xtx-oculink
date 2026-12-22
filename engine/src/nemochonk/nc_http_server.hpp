@@ -1004,6 +1004,7 @@ inline int run_openai_http_server(NcEngine& engine,
         }
         std::string err;
         const int cache_n = eng.reuse_prefix(prompt_ids.data(), (int)prompt_ids.size(), err, turn_n);
+        const int disk_n = std::max(0, eng.reused_from_disk());
         if (resumed) prompt_ids.pop_back();
         auto& images = job.images;
         const auto& image_pos = job.image_pos;
@@ -1136,7 +1137,7 @@ inline int run_openai_http_server(NcEngine& engine,
                    << created_ts << ",\"model\":\"" << json_escape(model_id)
                    << "\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"},\"finish_reason\":null}]";
                 // The prompt is read: its size, long before the usage at the end. A resumed part has nothing new to say.
-                if (!resumed) c0 << ",\"prompt\":{\"tokens\":" << turn_n << ",\"cached_tokens\":" << cache_n << "}";
+                if (!resumed) c0 << ",\"prompt\":{\"tokens\":" << turn_n << ",\"cached_tokens\":" << cache_n << ",\"disk_tokens\":" << disk_n << "}";
                 c0 << "}\n\n";
                 client_alive = send_str(cli, c0.str());
             }
@@ -1239,7 +1240,7 @@ inline int run_openai_http_server(NcEngine& engine,
         tail << "\"usage\":{\"prompt_tokens\":" << pp_total_n
              << ",\"completion_tokens\":" << gen_cnt
              << ",\"total_tokens\":" << (pp_total_n + gen_cnt)
-             << ",\"prompt_tokens_details\":{\"cached_tokens\":" << cache_n << "}}"
+             << ",\"prompt_tokens_details\":{\"cached_tokens\":" << cache_n << ",\"disk_tokens\":" << disk_n << "}}"
              << ",\"timings\":{\"cache_n\":" << cache_n << ",\"prompt_n\":" << pp_n
              << ",\"prompt_ms\":" << pp_ms
              << ",\"prompt_per_second\":" << pp_tps

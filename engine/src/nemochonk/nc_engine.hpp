@@ -328,6 +328,8 @@ public:
     // token to evaluate for logits). Restores GDP state from a checkpoint if needed, or resets to 0.
     // Returns the number of reused prefix tokens P in [0, max(0, prompt_len - 1)].
     int reuse_prefix(const int* token_ids, int prompt_len, std::string& err);
+    // How many of the last call's reused tokens were loaded from disk; the others were still in the slot.
+    int reused_from_disk() const { return reused_from_disk_; }
 
     // Process a batch of tokens (prefill chunk or single decode token).
     // Returns host pointer to FP32 logits for the LAST token in the batch (size vocab_size) if need_logits=true,
@@ -441,6 +443,7 @@ private:
     NcPlacementSummary placement_;
     NcStats stats_;
     int cur_pos_ = 0;
+    int reused_from_disk_ = 0;
     std::vector<int> active_tokens_;
     int active_slot_ = 0;
     std::function<int(int)> other_work_;
