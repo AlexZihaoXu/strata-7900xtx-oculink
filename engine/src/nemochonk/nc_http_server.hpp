@@ -966,7 +966,7 @@ inline int run_openai_http_server(NcEngine& engine,
         // pause_after: n      pause once this response has n tokens; it then ends with finish_reason "paused" and a resume_id.
         // resume_id: "..."    go on with that reply. The rest of the request is the first one's; only stream (required) and
         //                     pause_after are read again.
-        // say_waiting: true   (with stream) when it has to wait for a slot that is large enough, the stream begins at once
+        // say_waiting: true   (with stream) when it has to wait for a slot that is large enough, the stream begins after 0.2 s
         //                     with {"queued":true,"slots":S,"waiting":W}: S slots would do, W requests wait for one of them.
         //                     It comes again every few seconds, and {"queued":false} when it has one. Errors after that are
         //                     events, too.

@@ -54,6 +54,8 @@ public:
         Waiter w{ids, ask, turn, {}, false};
         waiters_.push_back(&w);
         serve_locked();
+        // The last reply of a slot may still be putting its save point away: that is not worth a word.
+        if (!w.served && on_wait) cv_.wait_for(l, std::min(grace_, wait_word_), [&] { return w.served; });
         if (!w.served && on_wait) {
             bool there = true;
             while (!w.served && there) {
@@ -292,6 +294,7 @@ private:
     std::vector<Slot> slots_;
     std::vector<Waiter*> waiters_;              // in the order they came
     std::chrono::milliseconds wait_word_{5000}; // a word to those who wait, so often
+    std::chrono::milliseconds grace_{200};      // and not before
     uint64_t next_ = 0, serving_ = 0, clock_ = 0;
     Clock::time_point turn_start_{};
     bool pair_ = true;                          // STRATA_PAIR=0: writers take turns

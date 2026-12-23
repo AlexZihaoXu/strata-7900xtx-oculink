@@ -195,7 +195,11 @@ check("two that need the large slot take turns at the pauses", changes >= 0.9 * 
 check("  and hear how many slots there are for them", all(e["slots"] == 1 and e["waiting"] == 1 for w in waits for _, e in w if e["queued"]), waits[0][:2])
 check("short ones go on meanwhile without waiting", len(short) > 5 and all(n == 0 for _, n in short), (len(short), f"longest {max(t for t, _ in short):.2f} s"))
 
+alive, bad = s.stop()
+check("  no error in the engine", alive and not bad, bad[:3])
+
 # A client that goes away while it waits.
+s = Server("--slot-ctx", ",".join(map(str, SIZES)), "--step-us", "1500")
 hold = threading.Thread(target=lambda: s.say(big[0], 1000, 0, True))
 hold.start()
 time.sleep(0.3)
@@ -209,7 +213,7 @@ while b"data:" not in got or b"\n\n" not in got[got.index(b"data:"):]:
         break
     got += more
 first = json.loads(got[got.index(b"data:") + 5:].split(b"\n")[0]) if b"data:" in got else got
-check("one that has to wait hears it at once", first == {"queued": True, "slots": 1, "waiting": 1}, first)
+check("one that has to wait hears it soon", first == {"queued": True, "slots": 1, "waiting": 1}, first)
 c.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, b"\1\0\0\0\0\0\0\0")
 c.close()
 hold.join()

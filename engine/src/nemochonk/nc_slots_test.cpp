@@ -121,6 +121,7 @@ static void test_waiting() {
     CHECK(t.open(big.data(), ab, 2000).slot == 2);
     std::thread x([&] { CHECK(t.open(big.data(), ab, 2000, [](bool on, int, int) { return on; }).slot == -1); });
     while (t.waiting() == 0) std::this_thread::sleep_for(1ms);
+    std::this_thread::sleep_for(60ms);                          // it has been told that it waits
     t.close(2);
     x.join();
     CHECK(t.busy_slots() == 0);
