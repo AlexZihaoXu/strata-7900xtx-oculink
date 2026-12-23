@@ -5,6 +5,9 @@
 #include "nc_http_server.hpp"
 #include "nc_sampling.hpp"
 
+#if defined(__GLIBC__)
+#include <malloc.h>
+#endif
 #include <iterator>
 #include <algorithm>
 #include <atomic>
@@ -863,6 +866,14 @@ static int run_score(NcEngine& eng, const TekkenTokenizer& tok, const std::strin
 }
 
 int main(int argc, char** argv) {
+#if defined(__GLIBC__)
+    // Each request makes and drops copies of a conversation's state (28 MB) in a thread of its own. By default each thread
+    // gets an arena, which keeps what was freed, and freeing one large block raises the size from which blocks go back to the
+    // system. So the RAM in use grew with every request.
+    mallopt(M_ARENA_MAX, 2);
+    mallopt(M_MMAP_THRESHOLD, 512 * 1024);
+    mallopt(M_TRIM_THRESHOLD, 16 * 1024 * 1024);
+#endif
     NcEngineOpts opts;
     std::string chat_msg, system_msg, prompt_txt, ids_csv, image_path;
     std::string reasoning_effort = "low";
