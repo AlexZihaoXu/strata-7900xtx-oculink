@@ -980,6 +980,26 @@ static void nc_ckpt_verify_log(const char* what, int slot, const ckpt::Geometry&
         }, e);
         if (!e.empty()) std::fprintf(stderr, "[ckpt] verify: cannot read the rows below %d: %s\n", k, e.c_str());
     }
+    // Of a load, what all of its rows are in the files: the slot must hold exactly that. And a hash of each 64 rows, to say
+    // where a load differs from the slot as it was at the save: rows that were computed twice, in passes of another size,
+    // differ in their last bits, and the files keep the first ones.
+    constexpr int BLOCK = 64;
+    std::vector<core::SessionHasher> each((size_t)(pos + BLOCK - 1) / BLOCK, core::SessionHasher(3));
+    static std::map<std::string, std::vector<uint64_t>> at_save;
+    core::SessionHasher hf(2);
+    if (store) {
+        std::vector<std::vector<uint8_t>> all((size_t)geo.dsa_layers * geo.kv_parts.size());
+        for (int l = 0; l < geo.dsa_layers; ++l)
+            for (size_t p = 0; p < geo.kv_parts.size(); ++p) all[(size_t)l * geo.kv_parts.size() + p].resize((size_t)pos * geo.kv_parts[p]);
+        std::string e;
+        ckpt::load_kv_rows(*store, geo, node, 0, [&](int l, int p, int64_t r0, int64_t n, const void* src, std::string&) {
+            const uint64_t row = geo.kv_parts[(size_t)p];
+            const int64_t n2 = std::min<int64_t>(n, (int64_t)pos - r0);
+            if (n2 > 0) std::memcpy(all[(size_t)l * geo.kv_parts.size() + (size_t)p].data() + (uint64_t)r0 * row, src, (size_t)((uint64_t)n2 * row));
+            return true;
+        }, e);
+        for (const auto& a : all) hf.update(a.data(), a.size());
+    }
     std::vector<uint8_t> buf;
     core::SessionHasher hs(1), hk(2);
     for (const auto& b : blocks) {
@@ -1006,11 +1026,23 @@ static void nc_ckpt_verify_log(const char* what, int slot, const ckpt::Geometry&
             if (kk > 0) std::memcpy(buf.data(), below[l * 3 + (size_t)p].data(), (size_t)kk * row);
             cudaMemcpy(buf.data() + (size_t)kk * row, src[p] + (size_t)kk * row, (size_t)(pos - kk) * row, cudaMemcpyDeviceToHost);
             hk.update(buf.data(), buf.size());
+            for (size_t c = 0; c < each.size(); ++c) each[c].update(buf.data() + c * BLOCK * row, std::min((size_t)BLOCK, (size_t)pos - c * BLOCK) * row);
         }
     }
     const ckpt::Id128 pre = ckpt::prefix_hash(reinterpret_cast<const int32_t*>(toks), (size_t)pos);
     std::fprintf(stderr, "[ckpt] verify %s slot=%d pos=%d prefix=%s state=%016llx kv=%016llx\n", what, slot, pos, pre.hex().c_str(),
                  (unsigned long long)hs.digest(), (unsigned long long)hk.digest());
+    std::vector<uint64_t> h;
+    for (auto& x : each) h.push_back(x.digest());
+    if (!std::strcmp(what, "save")) at_save[pre.hex()] = std::move(h);
+    if (store) {
+        const auto was = at_save.find(pre.hex());
+        int first = -1, last = -1, n = 0;
+        if (was != at_save.end())
+            for (size_t c = 0; c < h.size(); ++c) if (h[c] != was->second[c]) { if (first < 0) first = (int)c * BLOCK; last = std::min(pos, ((int)c + 1) * BLOCK); ++n; }
+        std::fprintf(stderr, "[ckpt] verify files slot=%d pos=%d prefix=%s files=%s differ_from_save=%s first=%d last=%d blocks=%d of %zu\n", slot, pos, pre.hex().c_str(),
+                     hf.digest() == hk.digest() ? "same" : "OTHER", was == at_save.end() ? "unknown" : n ? "yes" : "no", first, last, n, h.size());
+    }
 }
 
 // --ckpt-dir: on-disk checkpoints (nc_ckpt.hpp). A save point copies the recurrent state into a VRAM snapshot on the
