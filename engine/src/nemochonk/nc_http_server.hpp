@@ -851,7 +851,7 @@ inline int run_openai_http_server(NcEngine& engine,
     };
 
     // Every worker handles one connection at a time. A few more than there are slots, so that /health and waiting
-    // requests do not block each other.
+    // requests do not block each other; many more when requests can wait for a certain slot while others are free.
     auto serve_connections = [&]() {
     for (;;) {
         NcSlotView eng(turns);
@@ -909,7 +909,11 @@ inline int run_openai_http_server(NcEngine& engine,
                 << ",\"vram_experts\":" << pl.total_vram_experts
                 << ",\"total_experts\":" << pl.total_moe_experts
                 << ",\"requests_served\":" << req_counter.load()
-                << ",\"slots\":" << engine.slots() << ",\"slots_busy\":" << turns.busy_slots() << ",\"steps_shared\":" << shared << ",\"steps_single\":" << single
+                << ",\"slots\":" << engine.slots() << ",\"slot_list\":[";
+            const auto use = turns.use();   // sizes and how full, never whose
+            for (size_t i = 0; i < use.size(); ++i)
+                oss << (i ? "," : "") << "{\"ctx\":" << use[i].ctx << ",\"tokens\":" << use[i].tokens << ",\"busy\":" << (use[i].busy ? "true" : "false") << "}";
+            oss << "],\"waiting\":" << turns.waiting() << ",\"slots_busy\":" << turns.busy_slots() << ",\"steps_shared\":" << shared << ",\"steps_single\":" << single
                 << ",\"paused\":" << paused.count() << ",\"ckpt\":" << engine.ckpt_stats_json() << "}";
             send_json_response(cli, 200, "OK", oss.str(), cors_hdrs);
             nc_close_sock(cli);
@@ -961,12 +965,17 @@ inline int run_openai_http_server(NcEngine& engine,
         // pause_after: n      pause once this response has n tokens; it then ends with finish_reason "paused" and a resume_id.
         // resume_id: "..."    go on with that reply. The rest of the request is the first one's; only stream (required) and
         //                     pause_after are read again.
+        // say_waiting: true   (with stream) when it has to wait for a slot that is large enough, the stream begins at once
+        //                     with {"queued":true,"slots":S,"waiting":W}: S slots would do, W requests wait for one of them.
+        //                     It comes again every few seconds, and {"queued":false} when it has one. Errors after that are
+        //                     events, too.
         const bool stream = jreq.get("stream") ? jreq.get("stream")->as_bool(false) : false;
         const JVal* jpause = jreq.get("pause_after");
         const JVal* jresume = jreq.get("resume_id");
         if (jpause && jpause->type == JVal::Null) jpause = nullptr;
         if (jresume && jresume->type == JVal::Null) jresume = nullptr;
         const bool resumed = jresume != nullptr;
+        const bool say_waiting = stream && jreq.get("say_waiting") && jreq.get("say_waiting")->as_bool(false);
         const int pause_after = jpause ? jpause->as_int(0) : 0;
         Job job;
         std::string bad;
@@ -995,7 +1004,7 @@ inline int run_openai_http_server(NcEngine& engine,
         // What the model has to have read before the next step. A resumed reply: its prompt and all it wrote, without the
         // token that comes next. Usually the slot still holds exactly that; when another conversation took the slot, the
         // save point made at the pause is loaded; without one, the rest is read again.
-        const auto t_resume = std::chrono::steady_clock::now();
+        auto t_resume = std::chrono::steady_clock::now();
         std::vector<int> prompt_ids = resumed ? job.prompt_ids : std::move(job.prompt_ids);
         const int turn_n = (int)prompt_ids.size();
         const int new_n = nc_new_tokens(prompt_ids.data(), turn_n, TekkenTokenizer::ID_EOS, TekkenTokenizer::ID_INST);
@@ -1004,13 +1013,48 @@ inline int run_openai_http_server(NcEngine& engine,
             prompt_ids.push_back(job.next);
         }
         std::string err;
-        const int cache_n = eng.reuse_prefix(prompt_ids.data(), (int)prompt_ids.size(), err, turn_n);
+        bool sse_open = false;
+        auto open_sse = [&]() -> bool {
+            if (sse_open) return true;
+            sse_open = true;
+            return send_str(cli,
+                "HTTP/1.1 200 OK\r\n"
+                "Content-Type: text/event-stream; charset=utf-8\r\n"
+                "Cache-Control: no-cache\r\n"
+                "X-Accel-Buffering: no\r\n" +
+                cors_hdrs +
+                "Connection: close\r\n\r\n");
+        };
+        auto fail = [&](int status, const char* reason, const std::string& body) {
+            if (sse_open) send_str(cli, "data: " + body + "\n\n");
+            else send_json_response(cli, status, reason, body, cors_hdrs);
+        };
+        NcTurns::OnWait on_wait;
+        if (say_waiting) on_wait = [&](bool on, int fits, int waiting) -> bool {
+            std::ostringstream ev;
+            ev << "data: {\"queued\":" << (on ? "true" : "false");
+            if (on) ev << ",\"slots\":" << fits << ",\"waiting\":" << waiting;
+            ev << "}\n\n";
+            return open_sse() && send_str(cli, ev.str());
+        };
+        // Room it should find in another slot, so that it does not move again soon, and how little is enough to stay.
+        static const int slot_room = (int)env_or("STRATA_SLOT_ROOM", 4096);
+        auto ask_for = [&](int n, int stay) {
+            const int rest = std::max(1, job.state.max_tokens - (int)job.state.written.size());
+            return NcSlotAsk{n, std::min(rest, slot_room), std::min(rest, stay)};
+        };
+        const int cache_n = eng.reuse_prefix(prompt_ids.data(), ask_for((int)prompt_ids.size(), resumed ? 64 : 1024), err, turn_n, on_wait);
+        if (cache_n == -2) {   // the client went away while it waited
+            nc_close_sock(cli);
+            continue;
+        }
+        t_resume += std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double, std::milli>(eng.waited_ms()));
         const int disk_n = std::max(0, eng.reused_from_disk());
         if (resumed) prompt_ids.pop_back();
         auto& images = job.images;
         const auto& image_pos = job.image_pos;
         if (cache_n < 0) {
-            send_json_response(cli, 500, "Internal Server Error", "{\"error\":{\"message\":\"" + json_escape(err) + "\",\"type\":\"server_error\"}}", cors_hdrs);
+            fail(500, "Internal Server Error", "{\"error\":{\"message\":\"" + json_escape(err) + "\",\"type\":\"server_error\"}}");
             nc_close_sock(cli);
             continue;
         }
@@ -1038,9 +1082,9 @@ inline int run_openai_http_server(NcEngine& engine,
             eng.set_image_rows(spans);   // always: replaces whatever an earlier request left in this slot
             if (!img_ok) {
                 eng.set_image_rows({});
-                send_json_response(cli, status, status == 400 ? "Bad Request" : "Internal Server Error",
-                                   "{\"error\":{\"message\":\"" + json_escape(err) + "\",\"type\":\"" +
-                                   (status == 400 ? "invalid_request_error" : "server_error") + "\"}}", cors_hdrs);
+                fail(status, status == 400 ? "Bad Request" : "Internal Server Error",
+                     "{\"error\":{\"message\":\"" + json_escape(err) + "\",\"type\":\"" +
+                     (status == 400 ? "invalid_request_error" : "server_error") + "\"}}");
                 nc_close_sock(cli);
                 continue;
             }
@@ -1062,7 +1106,7 @@ inline int run_openai_http_server(NcEngine& engine,
         std::vector<std::pair<int, int>> splits;
         if (resumed) {
             if (delta_n > 0 && !eng.forward_tokens(prompt_ids.data() + cache_n, delta_n, false, nullptr, nullptr, err)) {
-                send_json_response(cli, 500, "Internal Server Error", "{\"error\":{\"message\":\"" + json_escape(err) + "\",\"type\":\"server_error\"}}", cors_hdrs);
+                fail(500, "Internal Server Error", "{\"error\":{\"message\":\"" + json_escape(err) + "\",\"type\":\"server_error\"}}");
                 nc_close_sock(cli);
                 continue;
             }
@@ -1096,20 +1140,20 @@ inline int run_openai_http_server(NcEngine& engine,
                 else eng.ckpt_mark(sp.second);
             }
             if (!fwd_ok) {
-                send_json_response(cli, 500, "Internal Server Error", "{\"error\":{\"message\":\"" + json_escape(err) + "\",\"type\":\"server_error\"}}", cors_hdrs);
+                fail(500, "Internal Server Error", "{\"error\":{\"message\":\"" + json_escape(err) + "\",\"type\":\"server_error\"}}");
                 nc_close_sock(cli);
                 continue;
             }
             if (!eng.forward_and_sample(prompt_ids.data() + at, (int)prompt_ids.size() - at,
                                         temp, top_p, min_p, top_k, rng(), &next_id, err)) {
-                send_json_response(cli, 500, "Internal Server Error", "{\"error\":{\"message\":\"" + json_escape(err) + "\",\"type\":\"server_error\"}}", cors_hdrs);
+                fail(500, "Internal Server Error", "{\"error\":{\"message\":\"" + json_escape(err) + "\",\"type\":\"server_error\"}}");
                 nc_close_sock(cli);
                 continue;
             }
         } else {
             if (!eng.forward_and_sample(prompt_ids.data() + cache_n, delta_n,
                                                temp, top_p, min_p, top_k, rng(), &next_id, err)) {
-                send_json_response(cli, 500, "Internal Server Error", "{\"error\":{\"message\":\"" + json_escape(err) + "\",\"type\":\"server_error\"}}", cors_hdrs);
+                fail(500, "Internal Server Error", "{\"error\":{\"message\":\"" + json_escape(err) + "\",\"type\":\"server_error\"}}");
                 nc_close_sock(cli);
                 continue;
             }
@@ -1124,14 +1168,7 @@ inline int run_openai_http_server(NcEngine& engine,
 
         bool client_alive = true;
         if (stream) {
-            std::string sse_hdr =
-                "HTTP/1.1 200 OK\r\n"
-                "Content-Type: text/event-stream; charset=utf-8\r\n"
-                "Cache-Control: no-cache\r\n"
-                "X-Accel-Buffering: no\r\n" +
-                cors_hdrs +
-                "Connection: close\r\n\r\n";
-            client_alive = send_str(cli, sse_hdr);
+            client_alive = open_sse();
             if (client_alive) {
                 std::ostringstream c0;
                 c0 << "data: {\"id\":\"" << comp_id << "\",\"object\":\"chat.completion.chunk\",\"created\":"
@@ -1204,15 +1241,62 @@ inline int run_openai_http_server(NcEngine& engine,
             if (!ok) std::fprintf(stderr, "[nc-http] decode error: %s\n", err.c_str());
             return ok;
         };
+        // The slot is full: the conversation goes on in a larger one. It is moved there if one is free now; if it has to wait,
+        // others may use its slot meanwhile, and it is loaded from its save point, or read again without one.
+        auto go_on_in_larger = [&]() -> bool {
+            eng.ckpt_mark(4);
+            eng.close();
+            std::vector<int> ids = job.prompt_ids;
+            ids.insert(ids.end(), job.state.written.begin(), job.state.written.end());
+            ids.push_back(job.next);
+            const int have = eng.reuse_prefix(ids.data(), ask_for((int)ids.size(), 1), err, turn_n, on_wait);
+            if (have < 0) return false;
+            ids.pop_back();
+            std::vector<std::vector<uint16_t>> rows(job.images.size());
+            std::vector<NcImageRows> at;
+            for (size_t k = 0; k < job.images.size(); ++k) {
+                const int pos = job.image_pos[k], n = job.images[k].geom.tokens;
+                if (pos + n <= have) continue;
+                if (!engine.image_prepare(job.images[k], err) || !eng.encode_image(job.images[k], rows[k], err)) return false;
+                std::vector<float>().swap(job.images[k].chw);
+                at.push_back({pos, n, rows[k].data()});
+            }
+            const bool images_again = !at.empty();
+            eng.set_image_rows(std::move(at));
+            const bool ok = have >= (int)ids.size() || eng.forward_tokens(ids.data() + have, (int)ids.size() - have, false, nullptr, nullptr, err);
+            if (images_again) eng.set_image_rows({});
+            eng.reset_stats();
+            return ok;
+        };
         std::string resume_id;
         int gen_cnt = 0;   // of this response
+        bool moved_ok = true;
+        double waited_ms = 0.0;   // for a larger slot, while it wrote
         if (client_alive) {
-            while (nc_write_reply(reply, reply_ids, next_id, pause_after, step)) {
+            for (;;) {
+                // The model reads the prompt and all that is written: so many tokens fit before the slot is full.
+                const int stop_at = std::max(1, eng.ctx() - turn_n);
+                const int from = reply.count();
+                if (!nc_write_reply(reply, reply_ids, next_id, pause_after, step, stop_at)) break;
                 gen_cnt = reply.count() - gen_before;
-                resume_id = paused.put(job, job.bytes());   // `job` is empty from here on
-                if (!resume_id.empty()) break;
-                // no room to keep it: it goes on, and tries again after as many tokens
+                const bool full = reply.count() >= stop_at;
+                if (pause_after > 0 && (!full || reply.count() > from)) {   // a full slot is a good moment to pause, too
+                    resume_id = paused.put(job, job.bytes());   // `job` is empty from here on
+                    if (!resume_id.empty()) break;
+                    // no room to keep it: it goes on, and tries again after as many tokens
+                }
+                if (full) {
+                    if (!(moved_ok = go_on_in_larger())) break;
+                    waited_ms += eng.waited_ms();
+                }
             }
+        }
+        if (!moved_ok) {
+            std::fprintf(stderr, "[nc-http] #%llu could not go on in a larger slot: %s\n", (unsigned long long)req_id, err.empty() ? "the client went away" : err.c_str());
+            eng.close();
+            fail(500, "Internal Server Error", "{\"error\":{\"message\":\"" + json_escape(err) + "\",\"type\":\"server_error\"}}");
+            nc_close_sock(cli);
+            continue;
         }
         const char* finish_reason = "paused";
         if (resume_id.empty()) {
@@ -1225,7 +1309,7 @@ inline int run_openai_http_server(NcEngine& engine,
         // The end of the answer; at a pause only a save point on disk (--ckpt-dir), in case another conversation takes the slot.
         if (!resume_id.empty()) eng.ckpt_mark(4);
         else if (gen_cnt > 0 && eng.cur_pos() >= 16) eng.save_prefix_checkpoint(3);
-        double tg_ms = std::chrono::duration<double, std::milli>(t_tg1 - t_tg0).count();
+        double tg_ms = std::chrono::duration<double, std::milli>(t_tg1 - t_tg0).count() - waited_ms;
         const int pp_total_n = cache_n + delta_n;
         const int pp_n = delta_n;
         const int pred_n = resume_id.empty() ? std::max(0, gen_cnt - 1) : gen_cnt;   // paused: the token that comes next is made too
@@ -1301,7 +1385,7 @@ inline int run_openai_http_server(NcEngine& engine,
     }
     };
     std::vector<std::thread> workers;
-    for (int i = 1; i < (engine.slots() > 1 ? engine.slots() + 4 : 1); ++i) workers.emplace_back(serve_connections);
+    for (int i = 1; i < (engine.slots() > 1 ? engine.slots() + (opts.slot_ctx.empty() ? 4 : 28) : 1); ++i) workers.emplace_back(serve_connections);
     serve_connections();
     for (auto& w : workers) w.join();
 

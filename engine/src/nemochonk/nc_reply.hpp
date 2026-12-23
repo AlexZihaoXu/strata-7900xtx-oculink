@@ -237,12 +237,15 @@ private:
 // Returns true when the reply is paused: at least `pause_after` tokens were written (0: never pause) and it is not over.
 // It pauses only between two steps, so a part can be a few guessed tokens longer. The model has then read exactly the
 // prompt and r's `written`, and `next` is the one token to go on with: nothing is lost and nothing comes twice.
+//
+// It also returns true once r has `stop_at` tokens (0: no such limit): the slot has no room for more, and the reply has to go on
+// in a larger one.
 template <class StepFn>
-inline bool nc_write_reply(NcReply& r, const NcReplyIds& ids, int& next, int pause_after, StepFn&& step) {
+inline bool nc_write_reply(NcReply& r, const NcReplyIds& ids, int& next, int pause_after, StepFn&& step, int stop_at = 0) {
     const int start = r.count();
     std::vector<int> out;
     while (r.alive() && !r.full()) {
-        if (pause_after > 0 && r.count() - start >= pause_after && next != ids.eos) return true;
+        if (next != ids.eos && ((pause_after > 0 && r.count() - start >= pause_after) || (stop_at > 0 && r.count() >= stop_at))) return true;
         if (!r.consume(next)) break;
         out.clear();
         if (!step(next, out) || out.empty()) break;

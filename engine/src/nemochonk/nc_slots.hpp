@@ -3,12 +3,14 @@
 // prompt with less left to read go first, and leaves a conversation that writes some time before it continues.
 #pragma once
 #include "nc_engine.hpp"
+#include "nc_slot_pick.hpp"
 #include <algorithm>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <functional>
 #include <mutex>
 #include <random>
 #include <string>
@@ -21,7 +23,7 @@ public:
     using Clock = std::chrono::steady_clock;
     enum Phase { IDLE = 0, READING = 1, WRITING = 2 };
 
-    explicit NcTurns(NcEngine& e) : eng(e), slots_((size_t)e.slots()), free_(e.slots()) {
+    explicit NcTurns(NcEngine& e) : eng(e), slots_((size_t)e.slots()) {
         if (const char* s = std::getenv("STRATA_GAP_SHARE")) share_ = std::max(0.0, std::atof(s));
         if (const char* s = std::getenv("STRATA_PAIR")) pair_ = std::atoi(s) != 0;
         if (e.slots() > 1) e.set_turn_hooks([this](int left) { return other_work(left); }, [this] { gap(); });
@@ -38,40 +40,80 @@ public:
         cv_.notify_all();
     }
 
-    // Waits for a free slot and returns it. A prompt that continues most of what a slot holds goes
-    // back to that slot; anything else replaces the slot that was used longest ago.
+    // Said while a request waits for a slot: `fits` slots are large enough for it, and with it `waiting` requests wait for one
+    // of them. on = false: it has one now. Also called every few seconds meanwhile (again on = true). false: nobody is there
+    // any more, and the request gives up.
+    using OnWait = std::function<bool(bool on, int fits, int waiting)>;
+
+    // Waits for a slot that is large enough and returns it, and the slot to move the conversation from, if it is in one that
+    // became too small: both belong to the caller then. Requests are served in the order they came, but one that waits for a
+    // large slot does not hold up those that fit elsewhere. slot -1: given up.
     // `turn` is the length of the turn's prompt: less than n when a paused reply goes on (its own text counts as written).
-    int open(const int* ids, int n, int turn) {
+    NcSlotPick open(const int* ids, const NcSlotAsk& ask, int turn, const OnWait& on_wait = nullptr) {
         std::unique_lock<std::mutex> l(m_);
-        cv_.wait(l, [&] { return free_ > 0; });
-        --free_;
-        int best = -1, best_match = 0, oldest = -1;
-        for (int i = 0; i < (int)slots_.size(); ++i) {
-            if (slots_[(size_t)i].busy) continue;
-            if (oldest < 0 || slots_[(size_t)i].used < slots_[(size_t)oldest].used) oldest = i;
-            // Compared with the slot's last prompt, not with all it holds: the answer is sent back without its
-            // thinking, so after a short prompt and a long answer only a small part of the slot can ever match.
-            const int match = eng.slot_match(i, ids, n, nullptr);
-            if (match > best_match && match >= slots_[(size_t)i].prompt / 2) { best = i; best_match = match; }
+        Waiter w{ids, ask, turn, {}, false};
+        waiters_.push_back(&w);
+        serve_locked();
+        if (!w.served && on_wait) {
+            bool there = true;
+            while (!w.served && there) {
+                const auto now = now_locked(nullptr, 0);
+                const int fits = nc_slots_that_fit(now, ask);
+                int waiting = 0;
+                for (const Waiter* x : waiters_) waiting += nc_slots_that_fit(now, x->ask) <= fits;
+                l.unlock();
+                there = on_wait(true, fits, waiting);
+                l.lock();
+                if (there) cv_.wait_for(l, wait_word_, [&] { return w.served; });
+            }
+            if (there) {
+                l.unlock();
+                there = on_wait(false, 0, 0);
+                l.lock();
+            }
+            if (!there) {
+                if (!w.served) waiters_.erase(std::find(waiters_.begin(), waiters_.end(), &w));
+                else {
+                    free_locked(w.pick.slot, false);
+                    if (w.pick.from >= 0) free_locked(w.pick.from, false);
+                    serve_locked();
+                    cv_.notify_all();
+                }
+                return {};
+            }
         }
-        const int s = best >= 0 ? best : oldest;
-        slots_[(size_t)s].busy = true;
-        slots_[(size_t)s].phase = READING;   // visible to a long prompt while this one waits for its turn
-        slots_[(size_t)s].left = n - best_match;
-        slots_[(size_t)s].prompt = turn;
-        return s;
+        cv_.wait(l, [&] { return w.served; });
+        return w.pick;
     }
     void close(int s) {
         {
             std::lock_guard<std::mutex> l(m_);
-            auto& x = slots_[(size_t)s];
-            x.busy = false;
-            x.phase = IDLE;
-            x.used = ++clock_;
-            ++free_;
+            free_locked(s, true);
+            serve_locked();
         }
         cv_.notify_all();
     }
+    // The conversation was moved out of this slot: it is empty, and the first one to be taken again.
+    void emptied(int s) {
+        {
+            std::lock_guard<std::mutex> l(m_);
+            auto& x = slots_[(size_t)s];
+            free_locked(s, false);
+            x.used = 0;
+            x.prompt = x.tokens = 0;
+            serve_locked();
+        }
+        cv_.notify_all();
+    }
+    void holds(int s, int tokens) { std::lock_guard<std::mutex> l(m_); slots_[(size_t)s].tokens = tokens; }
+    struct SlotUse { int ctx = 0, tokens = 0; bool busy = false; };
+    std::vector<SlotUse> use() {
+        std::lock_guard<std::mutex> l(m_);
+        std::vector<SlotUse> r;
+        for (int i = 0; i < (int)slots_.size(); ++i) r.push_back({eng.slot_ctx(i), slots_[(size_t)i].tokens, slots_[(size_t)i].busy});
+        return r;
+    }
+    int waiting() { std::lock_guard<std::mutex> l(m_); return (int)waiters_.size(); }
     // One writing step. Two conversations that write at the same time meet here and share one pass.
     struct Step {
         int slot = 0, tok = 0;
@@ -142,6 +184,8 @@ public:
             other->pos = eng.cur_pos();
             other->done = true;
         }
+        me.tokens = r.pos;
+        if (other) slots_[(size_t)other->slot].tokens = other->pos;
         ++(other ? shared_steps_ : single_steps_);
         ++serving_;
         l.unlock();
@@ -149,12 +193,57 @@ public:
     }
     void step_counts(uint64_t& shared, uint64_t& single) { std::lock_guard<std::mutex> l(m_); shared = shared_steps_; single = single_steps_; }
     void set_phase(int s, Phase p) { std::lock_guard<std::mutex> l(m_); slots_[(size_t)s].phase = p; }
-    int busy_slots() { std::lock_guard<std::mutex> l(m_); return (int)slots_.size() - free_; }
+    int busy_slots() {
+        std::lock_guard<std::mutex> l(m_);
+        int n = 0;
+        for (const auto& x : slots_) n += x.busy;
+        return n;
+    }
+    void set_wait_word(std::chrono::milliseconds t) { wait_word_ = t; }   // for tests
 
     NcEngine& eng;
 
 private:
-    struct Slot { bool busy = false; Phase phase = IDLE; int left = 0, skip = 0, prompt = 0; uint64_t used = 0; };
+    struct Slot { bool busy = false; Phase phase = IDLE; int left = 0, skip = 0, prompt = 0, tokens = 0; uint64_t used = 0; };
+    struct Waiter { const int* ids; NcSlotAsk ask; int turn; NcSlotPick pick; bool served; };
+
+    // The slots as they are; with `ids`, how much of that prompt each free one holds. The state of a slot that is not busy
+    // can be read under the lock.
+    std::vector<NcSlotNow> now_locked(const int* ids, int n) const {
+        std::vector<NcSlotNow> r(slots_.size());
+        for (int i = 0; i < (int)slots_.size(); ++i) {
+            const auto& x = slots_[(size_t)i];
+            r[(size_t)i] = {eng.slot_ctx(i), x.busy, x.used, x.prompt, ids && !x.busy ? eng.slot_match(i, ids, n, nullptr) : 0};
+        }
+        return r;
+    }
+    // Gives free slots to those who wait, first come, first served; one that no free slot is large enough for is passed over.
+    void serve_locked() {
+        for (auto it = waiters_.begin(); it != waiters_.end();) {
+            Waiter& w = **it;
+            bool any = false;
+            for (const auto& x : slots_) any |= !x.busy;
+            if (!any) return;
+            const auto now = now_locked(w.ids, w.ask.n);
+            w.pick = nc_pick_slot(now, w.ask);
+            if (w.pick.slot < 0) { ++it; continue; }
+            auto& x = slots_[(size_t)w.pick.slot];
+            const int match = now[(size_t)(w.pick.from >= 0 ? w.pick.from : w.pick.slot)].match;
+            x.busy = true;
+            x.phase = READING;   // visible to a long prompt while this one waits for its turn
+            x.left = w.ask.n - match;
+            x.prompt = w.turn;
+            if (w.pick.from >= 0) slots_[(size_t)w.pick.from].busy = true;
+            w.served = true;
+            it = waiters_.erase(it);
+        }
+    }
+    void free_locked(int s, bool used) {
+        auto& x = slots_[(size_t)s];
+        x.busy = false;
+        x.phase = IDLE;
+        if (used) x.used = ++clock_;
+    }
 
     void take_locked(std::unique_lock<std::mutex>& l, int s) {
         const uint64_t mine = next_++;
@@ -201,7 +290,8 @@ private:
     std::mutex m_;
     std::condition_variable cv_;
     std::vector<Slot> slots_;
-    int free_ = 0;
+    std::vector<Waiter*> waiters_;              // in the order they came
+    std::chrono::milliseconds wait_word_{5000}; // a word to those who wait, so often
     uint64_t next_ = 0, serving_ = 0, clock_ = 0;
     Clock::time_point turn_start_{};
     bool pair_ = true;                          // STRATA_PAIR=0: writers take turns
@@ -227,12 +317,28 @@ public:
 
     // Of the tokens reuse_prefix found, those loaded from disk.
     int reused_from_disk() const { return from_disk_; }
-    int reuse_prefix(const int* ids, int n, std::string& err, int turn) {
-        slot_ = t_.open(ids, n, turn);
+    double waited_ms() const { return waited_ms_; }   // for a slot, the last time
+    int ctx() const { return slot_ < 0 ? 0 : t_.eng.slot_ctx(slot_); }
+    int slot() const { return slot_; }
+    // Takes a slot (waiting for one if need be) and puts there what is known of the prompt. Tokens reused; -1: an error,
+    // -2: given up while it waited.
+    int reuse_prefix(const int* ids, const NcSlotAsk& ask, std::string& err, int turn, const NcTurns::OnWait& on_wait = nullptr) {
+        const int n = ask.n;
+        const auto t0 = NcTurns::Clock::now();
+        const NcSlotPick p = t_.open(ids, ask, turn, on_wait);
+        waited_ms_ = std::chrono::duration<double, std::milli>(NcTurns::Clock::now() - t0).count();
+        if (p.slot < 0) return -2;
+        slot_ = p.slot;
         t_.take(slot_);
+        if (p.from >= 0) {
+            std::string e;   // when it fails, what is saved on disk is loaded, or the prompt is read again
+            if (!t_.eng.move_slot_here(p.from, e)) std::fprintf(stderr, "[nc] conversation not moved to the larger slot: %s\n", e.c_str());
+            t_.emptied(p.from);
+        }
         const int r = t_.eng.reuse_prefix(ids, n, err);
         from_disk_ = t_.eng.reused_from_disk();
         pos_ = t_.eng.cur_pos();
+        t_.holds(slot_, pos_);
         t_.give();
         return r;
     }
@@ -311,11 +417,13 @@ private:
         ~Turn() {
             v.st_ = v.t_.eng.stats();
             v.pos_ = v.t_.eng.cur_pos();
+            v.t_.holds(v.slot_, v.pos_);
             v.t_.give();
         }
     };
     NcTurns& t_;
     int slot_ = -1, pos_ = 0, from_disk_ = 0;
+    double waited_ms_ = 0.0;
     bool image_rows_ = false;   // set_image_rows gave this slot rows that point into the request
     bool want_reset_ = false;
     NcStats st_;
