@@ -913,7 +913,8 @@ inline int run_openai_http_server(NcEngine& engine,
             const auto use = turns.use();   // sizes and how full, never whose
             for (size_t i = 0; i < use.size(); ++i)
                 oss << (i ? "," : "") << "{\"ctx\":" << use[i].ctx << ",\"tokens\":" << use[i].tokens << ",\"busy\":" << (use[i].busy ? "true" : "false") << "}";
-            oss << "],\"waiting\":" << turns.waiting() << ",\"slots_busy\":" << turns.busy_slots() << ",\"steps_shared\":" << shared << ",\"steps_single\":" << single
+            oss << "],\"kv_token_bytes\":" << engine.kv_token_bytes() << ",\"state_bytes\":" << engine.state_bytes()
+                << ",\"waiting\":" << turns.waiting() << ",\"slots_busy\":" << turns.busy_slots() << ",\"steps_shared\":" << shared << ",\"steps_single\":" << single
                 << ",\"paused\":" << paused.count() << ",\"ckpt\":" << engine.ckpt_stats_json() << "}";
             send_json_response(cli, 200, "OK", oss.str(), cors_hdrs);
             nc_close_sock(cli);

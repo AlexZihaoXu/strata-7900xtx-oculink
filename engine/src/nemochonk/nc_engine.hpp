@@ -420,6 +420,8 @@ public:
     int cur_pos() const { return cur_pos_; }
     int max_ctx() const { return opts_.max_ctx; }              // of the largest slot
     int slot_ctx(int i) const { return opts_.ctx_of(i); }
+    size_t kv_token_bytes() const { return kv_token_bytes_; }  // of VRAM for each token a slot has room for
+    size_t state_bytes() const { return state_bytes_; }        // the recurrent state of one conversation
     int max_chunk() const { return opts_.max_chunk; }
     // Test only (STRATA_TAPLOG): from position `from` on, writes the DFlash2 taps of every token the selected slot reads.
     // fa: version A, BF16 [5][dim] per token (normed input of blocks 1, 11, 20, 30, then the final normed output).
@@ -447,6 +449,7 @@ private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
     NcConfig cfg_;
+    size_t kv_token_bytes_ = 0, state_bytes_ = 0;
     NcEngineOpts opts_;
     NcPlacementSummary placement_;
     NcStats stats_;

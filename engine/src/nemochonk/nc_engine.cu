@@ -5248,6 +5248,9 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         err = "--slot-ctx: slots and context do not fit the list";
         return false;
     }
+    const ckpt::Geometry sizes = nc_ckpt_geometry(cfg_, opts.kv_type);
+    kv_token_bytes_ = (size_t)sizes.kv_token_bytes();
+    state_bytes_ = (size_t)sizes.state_bytes();
     if (opts.slots > 1 && (opts.load_mtp || opts.elastic || n_gpus != 1)) {
         err = "--slots > 1 needs one GPU and does not work with MTP or --elastic";
         return false;

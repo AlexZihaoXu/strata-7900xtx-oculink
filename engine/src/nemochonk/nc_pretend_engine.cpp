@@ -103,6 +103,8 @@ NcEngine::NcEngine() : impl_(std::make_unique<Impl>()) {}
 NcEngine::~NcEngine() = default;
 bool NcEngine::load(const NcEngineOpts& o, std::string&) {
     opts_ = o;
+    kv_token_bytes_ = 6400;
+    state_bytes_ = 28416000;
     for (int i = 0; i < std::max(1, o.slots); ++i) {
         impl_->slots.emplace_back();
         impl_->slots.back().rows.assign((size_t)(o.ctx_of(i) + GUARD), CANARY);
