@@ -143,6 +143,7 @@ bool NcEngine::move_slot_here(int from, std::string& err) {
     a.held.clear(); a.toks.clear(); a.ring.clear();
     a.s = START; a.pos = 0;
     cur_pos_ = b.pos;
+    std::fprintf(stderr, "[nc] slot %d -> %d: moved %d tokens\n", from, active_slot_, b.pos);
     impl_->check(active_slot_);
     ++g_pretend_moves;
     return true;
