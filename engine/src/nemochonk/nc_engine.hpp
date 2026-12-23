@@ -54,6 +54,9 @@ struct NcEngineOpts {
     std::string dump_taps_dir;          // optional directory to dump FP32 layer taps for parity checks
     bool quiet = false;
     int slots = 1;                      // --slots N: separate conversations, each with max_ctx tokens (HTTP server)
+    std::vector<int> slot_ctx;          // --slot-ctx A,B,...: one conversation for each, with so many tokens; then slots is their
+                                        // number and max_ctx the largest. Empty: every slot has max_ctx.
+    int ctx_of(int slot) const { return slot >= 0 && slot < (int)slot_ctx.size() ? slot_ctx[(size_t)slot] : max_ctx; }
     // --ckpt-dir DIR: save conversations to disk and load the deepest saved prefix of any prompt (empty = off).
     std::string ckpt_dir;
     double ckpt_pool_gib = 64.0;        // --ckpt-pool-gb: least recently used branches are deleted above this
@@ -399,6 +402,10 @@ public:
     void select_slot(int i);
     // Tokens of this prompt that slot i could reuse; *held = tokens its KV cache holds.
     int  slot_match(int i, const int* token_ids, int prompt_len, int* held) const;
+    // Moves the conversation of slot `from` (not selected) into the selected one, which must have room for it: a copy of its
+    // KV rows and states on the GPU, byte for byte. `from` is empty afterwards. false: nothing was moved, and the selected
+    // slot is empty.
+    bool move_slot_here(int from, std::string& err);
     // other_work(tokens this prompt still has to read): 0 = keep going, 1 = a conversation with less left to read waits,
     // 2 = one is writing. chunk_gap runs between two chunks of a prompt when that is not 0; it may run other slots but must select this one again.
     void set_turn_hooks(std::function<int(int)> other_work, std::function<void()> chunk_gap) {
@@ -411,7 +418,8 @@ public:
     const NcStats& stats() const { return stats_; }
     void reset_stats() { stats_.reset(); }
     int cur_pos() const { return cur_pos_; }
-    int max_ctx() const { return opts_.max_ctx; }
+    int max_ctx() const { return opts_.max_ctx; }              // of the largest slot
+    int slot_ctx(int i) const { return opts_.ctx_of(i); }
     int max_chunk() const { return opts_.max_chunk; }
     // Test only (STRATA_TAPLOG): from position `from` on, writes the DFlash2 taps of every token the selected slot reads.
     // fa: version A, BF16 [5][dim] per token (normed input of blocks 1, 11, 20, 30, then the final normed output).

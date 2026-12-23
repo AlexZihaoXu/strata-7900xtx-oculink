@@ -121,6 +121,9 @@ void print_usage() {
         "                         primary when both cards are alike (default 0: the order given is used)\n"
         "  --split B              Block split index for 2-GPU pipeline (default: auto=21)\n"
         "  --ctx N                Max KV context length (default: 8192)\n"
+        "  --slots N              Conversations kept at once, each with --ctx tokens (--port only; default: 1)\n"
+        "  --slot-ctx CSV         The same with a size for each, e.g. 196608,196608,393216 (instead of --slots and --ctx;\n"
+        "                         the largest is the longest conversation; --port only)\n"
         "  --chunk N              Prefill chunk size (default: 0 = auto 256..4096)\n"
         "  --vram-experts-gb F    Cap VRAM expert cache per GPU in GiB (-1 = auto fill)\n"
         "  --vram-reserve-gb F    VRAM headroom per GPU in GiB (default: 0.375)\n"
@@ -912,6 +915,12 @@ int main(int argc, char** argv) {
         else if (a == "--split") opts.split_block = std::atoi(nx().c_str());
         else if (a == "--ctx") opts.max_ctx = std::atoi(nx().c_str());
         else if (a == "--slots") opts.slots = std::clamp(std::atoi(nx().c_str()), 1, 8);
+        else if (a == "--slot-ctx") {
+            if (!parse_csv_ints_strict(nx(), opts.slot_ctx) || opts.slot_ctx.empty() || opts.slot_ctx.size() > 8 || *std::min_element(opts.slot_ctx.begin(), opts.slot_ctx.end()) < 256) {
+                std::fprintf(stderr, "--slot-ctx needs 1 to 8 sizes of at least 256 tokens\n");
+                return 2;
+            }
+        }
         else if (a == "--chunk") opts.max_chunk = std::max(0, std::atoi(nx().c_str()));
         else if (a == "--vram-experts-gb") opts.vram_experts_cap_gib = std::atof(nx().c_str());
         else if (a == "--vram-reserve-gb") opts.vram_reserve_gib = std::atof(nx().c_str());
@@ -971,6 +980,11 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "ERROR: --model DIR is required\n");
         print_usage();
         return 2;
+    }
+    if (!opts.slot_ctx.empty()) {   // decides both, wherever it stands
+        if (http_port <= 0) { std::fprintf(stderr, "ERROR: --slot-ctx needs --port\n"); return 2; }
+        opts.slots = (int)opts.slot_ctx.size();
+        opts.max_ctx = *std::max_element(opts.slot_ctx.begin(), opts.slot_ctx.end());
     }
     if (do_info) return run_info(opts.model_dir);
     if (opts.ckpt_dir == "auto") {   // $HOME/.cache/nemochonk-ckpt, private to this user
