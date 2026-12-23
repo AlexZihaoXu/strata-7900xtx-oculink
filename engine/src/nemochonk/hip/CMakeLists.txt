@@ -101,6 +101,20 @@ endif()
 add_executable(nc_reply_test ${_nc_dir}/nc_reply_test.cpp)
 target_include_directories(nc_reply_test PRIVATE ${_nc_dir})
 
+# Slots of different sizes (nc_slots.hpp) on a pretend engine: host code only. nc_slots_http_test.py tries the HTTP server on it.
+if(NOT WIN32)
+  add_executable(nc_slots_test EXCLUDE_FROM_ALL ${_nc_dir}/nc_slots_test.cpp ${_nc_dir}/nc_pretend_engine.cpp)
+  add_executable(nc_pretend_server EXCLUDE_FROM_ALL ${_nc_dir}/nc_pretend_engine.cpp)
+  target_compile_definitions(nc_pretend_server PRIVATE NC_PRETEND_SERVER)
+  foreach(t nc_slots_test nc_pretend_server)
+    target_include_directories(${t} BEFORE PRIVATE "${_hc}")
+    target_include_directories(${t} PRIVATE ${_nc_dir} ${_engine_root}/include ${_engine_root} $<TARGET_PROPERTY:hip::host,INTERFACE_INCLUDE_DIRECTORIES>)
+    target_compile_definitions(${t} PRIVATE STRATA_USE_HIP=1 __HIP_PLATFORM_AMD__=1)
+    target_compile_options(${t} PRIVATE -include "${_hc_force}")
+    target_link_libraries(${t} PRIVATE Threads::Threads)
+  endforeach()
+endif()
+
 # ---- ncx: the .strata v3.1 pack runtime (nc-cuda lane) on the same HIP core ----
 enable_language(C)
 set(_ncx_zd "${_engine_root}/third_party/zstd-dec")

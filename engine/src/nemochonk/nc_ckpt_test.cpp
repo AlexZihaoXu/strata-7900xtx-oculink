@@ -569,6 +569,84 @@ static void test_rows(const std::string& root) {
                 for (size_t i = 0; i < stb.size() && st_ok; ++i) st_ok = stb[i] == pattern(55, i);
                 CHECK(same && untouched && st_ok);
             }
+    // Slots of different sizes (--slot-ctx): what was saved from one goes byte for byte into a larger one and one that just
+    // fits, also when that one saves it again; one that is too small refuses it, and no byte past a slot's end changes.
+    {
+        struct Sized {
+            int64_t ctx;
+            std::vector<std::vector<uint8_t>> kv;   // ctx rows and a guard
+            std::vector<uint8_t> state;
+        };
+        constexpr size_t GUARD = 8192;
+        auto sized = [&](int64_t ctx) {
+            Sized x{ctx, std::vector<std::vector<uint8_t>>(slot.size()), std::vector<uint8_t>(g.state_bytes(), 0)};
+            for (int l = 0; l < g.dsa_layers; ++l)
+                for (int p = 0; p < P; ++p) x.kv[(size_t)(l * P + p)].assign((size_t)ctx * g.kv_parts[(size_t)p] + GUARD, 0xA5);
+            return x;
+        };
+        auto load_into = [&](Sized& x, Store& from, const Id128& node, std::string& e) {
+            std::vector<uint8_t*> bufs;
+            for (int i = 0; i < 4; ++i) bufs.push_back(static_cast<uint8_t*>(std::aligned_alloc(kAlign, kBlockBytes)));
+            ParallelLoad o;
+            o.bufs = bufs;
+            o.threads = 3;
+            o.reuse = [](int, std::string&) { return true; };
+            o.after = [](int, std::string&) { return true; };
+            ByteSink kv = [&](int l, int p, uint64_t dst, const void* p2, size_t n, int, std::string& e2) {   // as the engine's
+                if (dst + n > (uint64_t)x.ctx * g.kv_parts[(size_t)p]) { e2 = "KV rows past the end of the slot"; return false; }
+                std::memcpy(x.kv[(size_t)(l * P + p)].data() + dst, p2, n);
+                return true;
+            };
+            StateSink sts = [&](uint64_t off, const void* p2, size_t n, int, std::string& e2) {
+                if (off + n > x.state.size()) { e2 = "state range"; return false; }
+                std::memcpy(x.state.data() + off, p2, n);
+                return true;
+            };
+            const bool r = load_parallel(from, g, node, 0, kv, &sts, o, e, nullptr, [] {});
+            for (auto* b2 : bufs) std::free(b2);
+            return r;
+        };
+        auto equal = [&](const Sized& x) {
+            bool same = true;
+            for (int l = 0; l < g.dsa_layers; ++l)
+                for (int p = 0; p < P; ++p) {
+                    const auto& want = slot[(size_t)(l * P + p)];
+                    const auto& got = x.kv[(size_t)(l * P + p)];
+                    same = same && std::equal(want.begin(), want.end(), got.begin());
+                    for (size_t i = want.size(); i < got.size() && same; ++i) same = got[i] == 0xA5;
+                }
+            for (size_t i = 0; i < x.state.size() && same; ++i) same = x.state[i] == pattern(55, i);
+            return same;
+        };
+        Sized small = sized(N), large = sized(2 * N + 7), tiny = sized(N - 1);
+        CHECK(load_into(large, s, c, err) && equal(large));
+        CHECK(load_into(small, s, c, err) && equal(small));
+        err.clear();
+        CHECK(!load_into(tiny, s, c, err) && err.find("past the end") != std::string::npos);
+        bool guard = true;
+        for (const auto& a2 : tiny.kv) for (size_t i = a2.size() - GUARD; i < a2.size() && guard; ++i) guard = a2[i] == 0xA5;
+        CHECK(guard);
+        // from the large one to disk and back into the small one
+        Store s2;
+        CHECK(s2.open(root + "2", id, g, so, err));
+        RowSource from_large = [&](int l, int p, int64_t r0, int64_t n, void* dst, std::string& e) {
+            if (r0 < 0 || r0 + n > large.ctx) { e = "row range"; return false; }
+            const uint64_t row = g.kv_parts[(size_t)p];
+            std::memcpy(dst, large.kv[(size_t)(l * P + p)].data() + (uint64_t)r0 * row, (size_t)((uint64_t)n * row));
+            return true;
+        };
+        uint64_t at = 0;
+        const PayloadFn state_large = [&](uint64_t off, void* dst, size_t n, std::string&) {
+            std::memcpy(dst, large.state.data() + off, n);
+            at += n;
+            return true;
+        };
+        Id128 d;
+        CHECK(s2.add_node(Id128{}, 0, t.data(), N, NodeKind::turn, kv_payload_from_rows(g, 0, N, from_large), &state_large, d, err));
+        Sized again = sized(N);
+        CHECK(load_into(again, s2, d, err) && equal(again) && at >= g.state_bytes());
+        s2.close();
+    }
     {   // no state asked: only rows; a node without a state file cannot give one
         std::vector<std::vector<uint8_t>> back;
         std::vector<uint8_t> stb;

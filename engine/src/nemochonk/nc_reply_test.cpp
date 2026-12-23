@@ -202,6 +202,24 @@ static void test_engine_error() {
     CHECK(std::string(r.finish()) == "length" && r.count() == 3);
 }
 
+// A slot that is full (stop_at): the reply stops there, also without pause_after, with every token up to it, and goes on.
+static void test_slot_full() {
+    for (const int pause : {0, 4}) {
+        NcReplyState st;
+        st.max_tokens = 20;
+        std::vector<std::string> ev;
+        std::vector<int> read;
+        NcReply r(st, IDS, decode, record(ev));
+        int next = WORD, stops = 0;
+        auto step = [&](int last, std::vector<int>& out) { read.push_back(last); out.assign(1, WORD); return true; };
+        for (int full = 7; nc_write_reply(r, IDS, next, pause, step, full);) {
+            CHECK((!full || r.count() <= full) && read == st.written && r.alive());
+            if (r.count() == full) { ++stops; full = 0; }
+        }
+        CHECK(stops == 1 && std::string(r.finish()) == "length" && r.count() == 20);
+    }
+}
+
 static void test_store() {
     using C = NcPausedStore<Paused>::Clock;
     NcPausedStore<Paused> s(2, 1000, std::chrono::seconds(10));
@@ -229,6 +247,7 @@ int main() {
     test_random();
     test_client_gone();
     test_engine_error();
+    test_slot_full();
     test_store();
     std::printf("nc_reply_test: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
