@@ -107,6 +107,12 @@ public:
         }
         cv_.notify_all();
     }
+    // The engine is about to end: saves what is not saved yet, between two steps. Returns before the files are written.
+    void save_all() {
+        take(0);
+        eng.ckpt_save_all();
+        give();
+    }
     void holds(int s, int tokens) { std::lock_guard<std::mutex> l(m_); slots_[(size_t)s].tokens = tokens; }
     struct SlotUse { int ctx = 0, tokens = 0; bool busy = false; };
     std::vector<SlotUse> use() {
@@ -374,6 +380,7 @@ public:
     }
     bool save_prefix_checkpoint(int ckpt_kind = 1) { Turn r(*this, 0); return t_.eng.save_prefix_checkpoint(ckpt_kind); }
     void ckpt_mark(int ckpt_kind) { Turn r(*this, 0); t_.eng.ckpt_mark(ckpt_kind); }
+    void ckpt_mark_later(int ckpt_kind) { Turn r(*this, 0); t_.eng.ckpt_mark_later(ckpt_kind); }
     bool has_mmproj() const { return t_.eng.has_mmproj(); }
     bool encode_image_url(const std::string& u, std::vector<uint16_t>& out, int& n, std::string& err) {
         Turn r(*this, 0);

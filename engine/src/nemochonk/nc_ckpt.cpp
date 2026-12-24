@@ -1493,11 +1493,14 @@ Saver::~Saver() {
     if (th_.joinable()) th_.join();
 }
 
-int Saver::take_buffer() {
-    std::lock_guard<std::mutex> l(m_);
-    for (size_t i = 0; i < buf_free_.size(); ++i)
-        if (buf_free_[i]) { buf_free_[i] = false; return (int)i; }
-    return -1;
+int Saver::take_buffer(int wait_ms) {
+    std::unique_lock<std::mutex> l(m_);
+    auto find = [&] { return std::find(buf_free_.begin(), buf_free_.end(), true); };
+    if (wait_ms > 0) cv_.wait_for(l, std::chrono::milliseconds(wait_ms), [&] { return find() != buf_free_.end(); });
+    const auto it = find();
+    if (it == buf_free_.end()) return -1;
+    *it = false;
+    return (int)(it - buf_free_.begin());
 }
 
 void Saver::skip() {
@@ -1532,6 +1535,12 @@ void Saver::wait_slot_rows(int slot, int64_t row) {
 void Saver::wait_idle() {
     std::unique_lock<std::mutex> l(m_);
     cv_.wait(l, [&] { for (const auto& [s, n] : pending_) if (n) return false; return true; });
+}
+
+bool Saver::idle() const {
+    std::lock_guard<std::mutex> l(m_);
+    for (const auto& [s, n] : pending_) if (n) return false;
+    return true;
 }
 
 SaverStats Saver::stats() const {

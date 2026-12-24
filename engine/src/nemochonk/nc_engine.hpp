@@ -320,6 +320,11 @@ public:
     void ckpt_tick(int slot);
     // --ckpt-dir: a save point on disk at cur_pos() (no prefix checkpoint ring entry). No-op when off.
     void ckpt_mark(int ckpt_kind);
+    // A reply pauses: the same save point, but made only if the slot is given to another conversation, emptied by a move, or
+    // the engine ends. While the reply goes on in its slot nothing is copied or written. STRATA_CKPT_LATER=0: made at once.
+    void ckpt_mark_later(int ckpt_kind);
+    void ckpt_save_all();     // whatever any slot has that is not saved yet: the engine is about to end
+    bool ckpt_idle() const;   // every save point made so far is in its file
     bool ckpt_on() const;
     int ckpt_messages() const { return opts_.ckpt_messages; }
     int ckpt_min_piece() const { return opts_.ckpt_min_piece; }
@@ -440,7 +445,8 @@ private:
 
     bool sample_row(int row, const NcSamplingParams& sp, uint64_t seed, int* out_id, std::string& err);
     bool ckpt_open(std::string& err);
-    void ckpt_point(int slot, int kind);
+    void ckpt_point(int slot, int kind, bool wait_buffer = false);
+    void ckpt_flush(int slot);   // saves the slot's paused reply if that is still to be done
     void ckpt_wait(int slot);
     // Loads the deepest saved prefix of the prompt into the selected slot when it is at least `min_gain` tokens past
     // `have`. Returns the restored position, 0 when nothing was loaded, -1 when the slot's state is now unusable.

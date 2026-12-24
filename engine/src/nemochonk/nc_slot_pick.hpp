@@ -1,5 +1,6 @@
 // Which slot a conversation gets when slots have different sizes (--slot-ctx). No engine in here: nc_slots_test.cpp tries it.
 #pragma once
+#include <algorithm>
 #include <cstdint>
 #include <vector>
 
@@ -60,6 +61,18 @@ inline int nc_slots_that_fit(const std::vector<NcSlotNow>& s, const NcSlotAsk& a
     const int largest = nc_largest_slot(s);
     for (const auto& x : s) k += nc_slot_fits(x.ctx, ask.n, ask.room, largest);
     return k;
+}
+
+// A paused reply that is not saved yet: where it stands and the kind of its save point. It counts only while the slot still
+// stands there, so whatever changes the slot also ends it.
+struct NcUnsaved {
+    int pos = 0, kind = 0;
+    bool at(int p) const { return pos > 0 && pos == p; }
+};
+// A slot stands at `pos` with these tokens read, and a prompt comes. True when it is the reply written there going on: all
+// of the slot's tokens and the one that was sampled last. Anything longer may be another conversation with the same start.
+inline bool nc_reply_goes_on(const std::vector<int>& toks, int pos, const int* ids, int n) {
+    return ids && pos > 0 && (int)toks.size() == pos && n == pos + 1 && std::equal(toks.begin(), toks.end(), ids);
 }
 
 }  // namespace strata::nemochonk

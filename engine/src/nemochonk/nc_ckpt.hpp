@@ -407,7 +407,7 @@ public:
     Saver(const Saver&) = delete;
     Saver& operator=(const Saver&) = delete;
 
-    int take_buffer();                   // a free state buffer, -1 when all are in use (the point is skipped)
+    int take_buffer(int wait_ms = 0);    // a free state buffer, -1 when all are in use for so long (the point is skipped)
     uint8_t* buffer(int i) const { return bufs_[(size_t)i]; }
     void submit(SaveJob j);
     void skip();                         // counts a skipped point
@@ -415,6 +415,7 @@ public:
     // Until no queued or running job of `slot` reads rows at or past `row` (rows below `row` stay as they are).
     void wait_slot_rows(int slot, int64_t row);
     void wait_idle();
+    bool idle() const;                   // nothing is queued or running
     // Holds the writer between jobs (no save, thinning or eviction runs while the lock is held): for restores.
     std::unique_lock<std::mutex> hold() { return std::unique_lock<std::mutex>(io_); }
     SaverStats stats() const;

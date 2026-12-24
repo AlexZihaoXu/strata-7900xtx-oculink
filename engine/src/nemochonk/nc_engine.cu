@@ -6,6 +6,7 @@
 #include "nc_requant.hpp"
 #include "nc_mmproj.hpp"
 #include "nc_ckpt.hpp"
+#include "nc_slot_pick.hpp"
 #include "strata/core/conversation_file.hpp"
 #include "strata/spec/suffix_drafter.hpp"
 
@@ -1069,6 +1070,7 @@ struct NcCkptCtx {
     cudaStream_t load_stream = nullptr;
     int load_threads = 4;
     std::vector<int> last_save;            // per slot: position of the last save point
+    std::vector<NcUnsaved> unsaved;        // per slot: a paused reply that is saved only when its slot is given away
     bool verify = false;                   // STRATA_CKPT_VERIFY=1 (test only)
     std::vector<NcBlockWeightsRef> blocks;
     ~NcCkptCtx() {
@@ -4682,6 +4684,7 @@ NcEngine::~NcEngine() { unload(); }
 
 void NcEngine::unload() {
     if (!impl_) return;
+    ckpt_save_all();
     impl_->ck.reset();   // finishes queued saves while the GPU buffers still exist
     if (impl_->lend.on)
         std::fprintf(stderr, "[lend] totals: %lld expert uses from lent copies, %lld copies made in %lld plans, %d drops of %d copies in %.1f ms\n",
@@ -6090,6 +6093,7 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
 }
 
 void NcEngine::reset_state() {
+    ckpt_flush(active_slot_);
     if (impl_->ck) {   // queued saves of this slot read its KV rows: they finish before the rows change
         ckpt_wait(active_slot_);
         impl_->ck->last_save[(size_t)active_slot_] = 0;
@@ -6175,8 +6179,10 @@ bool NcEngine::move_slot_here(int from, std::string& err) {
     if (impl_->gpus.size() != 1 || impl_->mtp.loaded || opts_.elastic) { err = "move_slot_here: one GPU, no MTP, no --elastic"; return false; }
     auto& P = impl_->parked[(size_t)from];
     const size_t rows = P.prefix_kv.kv_tokens.size();   // all that hold something: its checkpoints may reach past its position
+    ckpt_flush(from);
     if (P.cur_pos < 0 || (size_t)P.cur_pos > rows || rows > (size_t)opts_.ctx_of(from) || rows > (size_t)opts_.ctx_of(to)) {
         err = "move_slot_here: " + std::to_string(rows) + " tokens do not fit";
+        ckpt_wait(from);   // it is loaded from disk instead
         return false;
     }
     reset_state();   // waits for the saves that read this slot's rows; those of `from` go on, its rows are only read here
@@ -6212,6 +6218,7 @@ bool NcEngine::move_slot_here(int from, std::string& err) {
     if (!ok) {
         err = "move_slot_here: copy on the GPU failed";
         reset_state();
+        ckpt_wait(from);   // it is loaded from disk instead
         return false;
     }
     impl_->checkpoints = std::move(P.checkpoints);
@@ -6308,6 +6315,8 @@ bool NcEngine::save_prefix_checkpoint(int ckpt_kind) {
 int NcEngine::reuse_prefix(const int* token_ids, int prompt_len, std::string& err) {
     (void)err;
     reused_from_disk_ = 0;
+    // The slot's paused reply goes on: nothing to save. For everything else it is saved now, before its rows or state change.
+    if (!nc_reply_goes_on(active_tokens_, cur_pos_, token_ids, prompt_len)) ckpt_flush(active_slot_);
     if (!token_ids || prompt_len <= 1) {
         reset_state();
         return 0;
@@ -6495,6 +6504,7 @@ bool NcEngine::ckpt_open(std::string& err) {
         }
     }
     C.last_save.assign(slots, 0);
+    C.unsaved.assign(slots, {});
     ckpt::SaverOptions sv;
     sv.pool_bytes = so.max_bytes;
     sv.rule.turn_points = 2 * std::max(0, opts_.ckpt_keep_turns) + 1;   // before and after each user message, + the newest prompt end
@@ -6524,6 +6534,33 @@ void NcEngine::ckpt_mark(int ckpt_kind) {
     if (impl_->ck) ckpt_point(active_slot_, ckpt_kind);
 }
 
+void NcEngine::ckpt_mark_later(int ckpt_kind) {
+    auto* C = impl_->ck.get();
+    if (!C || !C->saver) return;
+    static const bool later = nc_env_int("STRATA_CKPT_LATER", 1) != 0;   // 0: save at every pause, as before
+    if (!later) return ckpt_point(active_slot_, ckpt_kind);
+    if (cur_pos_ != C->last_save[(size_t)active_slot_]) C->unsaved[(size_t)active_slot_] = {cur_pos_, ckpt_kind};
+}
+
+void NcEngine::ckpt_flush(int slot) {
+    auto* C = impl_->ck.get();
+    if (!C || !C->saver || slot < 0 || slot >= (int)C->unsaved.size()) return;
+    const NcUnsaved u = C->unsaved[(size_t)slot];
+    C->unsaved[(size_t)slot] = {};
+    if (u.at(slot == active_slot_ ? cur_pos_ : impl_->parked[(size_t)slot].cur_pos)) ckpt_point(slot, u.kind, true);
+}
+
+void NcEngine::ckpt_save_all() {
+    auto* C = impl_->ck.get();
+    if (!C || !C->saver) return;
+    for (int i = 0; i < (int)C->unsaved.size(); ++i) {
+        ckpt_flush(i);
+        ckpt_point(i, (int)ckpt::NodeKind::chunk, true);   // what a reply that is being written has since its last save point
+    }
+}
+
+bool NcEngine::ckpt_idle() const { return !impl_->ck || !impl_->ck->saver || impl_->ck->saver->idle(); }
+
 void NcEngine::ckpt_tick(int slot) {
     auto* C = impl_->ck.get();
     if (!C || !C->saver || slot < 0 || slot >= (int)impl_->parked.size()) return;
@@ -6531,7 +6568,7 @@ void NcEngine::ckpt_tick(int slot) {
     if (pos >= C->last_save[(size_t)slot] + C->chunk) ckpt_point(slot, (int)ckpt::NodeKind::chunk);
 }
 
-void NcEngine::ckpt_point(int slot, int kind) {
+void NcEngine::ckpt_point(int slot, int kind, bool wait_buffer) {
     auto* C = impl_->ck.get();
     if (!C || !C->saver || slot < 0 || slot >= (int)impl_->parked.size()) return;
     const bool act = slot == active_slot_;
@@ -6545,7 +6582,8 @@ void NcEngine::ckpt_point(int slot, int kind) {
     for (int i = 0; i < pos; ++i)   // only text, and only rows that hold exactly these tokens
         if (toks[(size_t)i] < 0 || kv.kv_tokens[(size_t)i] != toks[(size_t)i]) return;
     const auto t0 = std::chrono::steady_clock::now();
-    const int b = C->saver->take_buffer();
+    // The last chance to save it: wait a little for a buffer (at most 2 s), the writer frees one after each file.
+    const int b = C->saver->take_buffer(wait_buffer ? 2000 : 0);
     if (b < 0) { C->saver->skip(); return; }
     auto& g = impl_->gpus[0];
     cudaSetDevice(g.dev_id);
@@ -6602,6 +6640,7 @@ void NcEngine::ckpt_point(int slot, int kind) {
         };
     }
     C->last_save[(size_t)slot] = pos;
+    C->unsaved[(size_t)slot] = {};
     C->saver->submit(std::move(j));
     C->saver->count_point_ms(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
     if (C->verify) nc_ckpt_verify_log("save", slot, geo, C->blocks, gdp, dsa, g.d_saved_last_h, toks.data(), pos, g.stream);

@@ -19,6 +19,7 @@
 #include <cstring>
 #include <functional>
 #include <map>
+#include <memory>
 #include <random>
 #include <sstream>
 #include <string>
@@ -625,6 +626,33 @@ static inline std::string extract_message_text(const JVal& content_val, std::vec
     return {};
 }
 
+#ifndef _WIN32
+// SIGTERM: paused replies that are not on disk yet are saved, then the process ends by the signal as it would have without
+// this. At most 5 s, whatever the GPU or the disk do.
+inline int g_sigterm_pipe[2] = {-1, -1};
+inline void save_at_sigterm(NcTurns& turns) {
+    if (::pipe(g_sigterm_pipe) != 0) return;
+    std::thread([&turns] {
+        char c;
+        while (::read(g_sigterm_pipe[0], &c, 1) != 1) {}
+        const auto t0 = std::chrono::steady_clock::now();
+        auto done = std::make_shared<std::atomic<bool>>(false);
+        std::thread([&turns, done] {
+            turns.save_all();
+            while (!turns.eng.ckpt_idle()) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            *done = true;
+        }).detach();
+        while (!*done && std::chrono::steady_clock::now() - t0 < std::chrono::seconds(5)) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        std::fprintf(stderr, "[ckpt] end: %s in %.0f ms\n", *done ? "all is saved" : "NOT all could be saved",
+                     std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+        std::fflush(stderr);
+        ::signal(SIGTERM, SIG_DFL);
+        ::kill(::getpid(), SIGTERM);
+    }).detach();
+    ::signal(SIGTERM, [](int) { [[maybe_unused]] const auto n = ::write(g_sigterm_pipe[1], "x", 1); });
+}
+#endif
+
 } // namespace http_detail
 
 inline int run_openai_http_server(NcEngine& engine,
@@ -700,6 +728,9 @@ inline int run_openai_http_server(NcEngine& engine,
 
     std::atomic<uint64_t> req_counter{0};
     NcTurns turns(engine);
+#ifndef _WIN32
+    if (engine.ckpt_on()) save_at_sigterm(turns);
+#endif
 
     // A reply that is being written or is paused: all it takes to go on besides the KV cache. A paused one is small (token
     // ids and text), except for its images' files, which are kept so that they can be read again if the cache is gone.
@@ -1245,7 +1276,7 @@ inline int run_openai_http_server(NcEngine& engine,
         // The slot is full: the conversation goes on in a larger one. It is moved there if one is free now; if it has to wait,
         // others may use its slot meanwhile, and it is loaded from its save point, or read again without one.
         auto go_on_in_larger = [&]() -> bool {
-            eng.ckpt_mark(4);
+            eng.ckpt_mark_later(4);
             eng.close();
             std::vector<int> ids = job.prompt_ids;
             ids.insert(ids.end(), job.state.written.begin(), job.state.written.end());
@@ -1307,8 +1338,8 @@ inline int run_openai_http_server(NcEngine& engine,
         }
 
         auto t_tg1 = std::chrono::steady_clock::now();
-        // The end of the answer; at a pause only a save point on disk (--ckpt-dir), in case another conversation takes the slot.
-        if (!resume_id.empty()) eng.ckpt_mark(4);
+        // The end of the answer; at a pause only a save point on disk (--ckpt-dir), made when another conversation takes the slot.
+        if (!resume_id.empty()) eng.ckpt_mark_later(4);
         else if (gen_cnt > 0 && eng.cur_pos() >= 16) eng.save_prefix_checkpoint(3);
         double tg_ms = std::chrono::duration<double, std::milli>(t_tg1 - t_tg0).count() - waited_ms;
         const int pp_total_n = cache_n + delta_n;
