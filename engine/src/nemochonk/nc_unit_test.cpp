@@ -19,6 +19,7 @@
 #include <functional>
 #include <random>
 #include <set>
+#include <unordered_map>
 #include <vector>
 
 using namespace strata::nemochonk;
@@ -1644,6 +1645,60 @@ static bool test_gumbel_top_draw_clamp() {
     const bool ok = (id == 1);
     std::printf("[%s] Gumbel sampler top-draw clamp (seed 0x70c243c2e68f4879, logits [-20, 0]): picked %d\n", ok ? "PASS/CHECK" : "FAIL", (int)id);
     return ok;
+}
+
+// The GPU sampler against the exact distribution of the CPU sampler (nc_sampling_dist): how often each word is drawn, chi-square per degree
+// of freedom. The last case draws at another temperature than it is compared with, to show that a difference this small would be seen.
+static bool test_gpu_sampler_distribution() {
+    const int V = 262144, N = 40000;
+    float *d_logits = nullptr, *d_val = nullptr;
+    int32_t* d_id = nullptr;
+    cudaMalloc(&d_logits, (size_t)V * sizeof(float));
+    cudaMalloc(&d_val, 64 * sizeof(float));
+    cudaMalloc(&d_id, 64 * sizeof(int32_t));
+    struct Case { const char* name; float fall, temp, min_p, drawn_temp; int near; };   // near: distance between the ids of the likely words
+    const Case cases[] = {{"steep", 1.5f, 1.0f, 0.005f, 1.0f, 0}, {"flat", 0.35f, 1.0f, 0.005f, 1.0f, 0}, {"side by side", 0.8f, 1.0f, 0.005f, 1.0f, 1},
+                          {"one thread's", 0.8f, 1.0f, 0.005f, 1.0f, 8192}, {"cooler", 0.6f, 0.7f, 0.05f, 0.7f, 0}, {"control", 0.8f, 1.0f, 0.005f, 1.08f, 0}};
+    bool all = true;
+    for (const Case& c : cases) {
+        std::mt19937_64 rng(20261224);
+        std::normal_distribution<float> noise(0.0f, 0.3f);
+        std::vector<int> ids(V);
+        for (int i = 0; i < V; ++i) ids[(size_t)i] = i;
+        if (c.near == 0) std::shuffle(ids.begin(), ids.end(), rng);
+        std::vector<float> h((size_t)V);
+        for (int k = 0; k < V; ++k) {
+            const int id = c.near > 1 ? (int)(((int64_t)k * c.near) % V + k / (V / c.near)) : ids[(size_t)k];
+            h[(size_t)id] = 20.0f - c.fall * 2.0f * std::log((float)(k + 1)) + noise(rng);
+        }
+        cudaMemcpy(d_logits, h.data(), (size_t)V * sizeof(float), cudaMemcpyHostToDevice);
+        NcSamplingDist d;
+        nc_sampling_dist(h.data(), V, NcSamplingParams{c.temp, 1.0f, c.min_p, 0}, d);
+        std::unordered_map<int, int> cnt;
+        for (int n = 0; n < N; ++n) {
+            nc_sample_gumbel_f32(d_logits, V, c.drawn_temp, c.min_p, rng(), d_id, d_val, nullptr);
+            int32_t id = -1;
+            cudaMemcpy(&id, d_id, sizeof(int32_t), cudaMemcpyDeviceToHost);
+            ++cnt[id];
+        }
+        double chi = 0.0, rest_e = 0.0;
+        int bins = 0, seen = 0, rest_o = 0;
+        for (size_t i = 0; i < d.ids.size(); ++i) {
+            const double e = d.w[i] / d.total * N;
+            const int o = cnt.count(d.ids[i]) ? cnt[d.ids[i]] : 0;
+            seen += o;
+            if (e < 10.0) { rest_e += e; rest_o += o; continue; }
+            chi += (o - e) * (o - e) / e; ++bins;
+        }
+        if (rest_e >= 10.0) { chi += (rest_o - rest_e) * (rest_o - rest_e) / rest_e; ++bins; }
+        const double df = std::max(1, bins - 1), per = chi / df, most = 1.0 + 4.0 * std::sqrt(2.0 / df);
+        const bool control = c.drawn_temp != c.temp, ok = control ? per > most : per < most && seen == N;
+        std::printf("[%s] GPU sampler's distribution, %s: %d possible words, %d draws, chi2/df %.2f over %d bins (%s %.2f), %d outside\n", ok ? "PASS/CHECK" : "FAIL",
+                    c.name, (int)d.ids.size(), N, per, bins, control ? "must be above" : "at most", most, N - seen);
+        all &= ok;
+    }
+    cudaFree(d_logits); cudaFree(d_val); cudaFree(d_id);
+    return all;
 }
 
 static bool test_gpu_sampling() {
@@ -3989,6 +4044,7 @@ int main() {
     ok &= test_eprof_peer_interleave_placement();
     ok &= test_gpu_sampling();
     ok &= test_gumbel_top_draw_clamp();
+    ok &= test_gpu_sampler_distribution();
     ok &= test_mxfp4_tc_grouped_parity();
     ok &= test_mmproj_cpu();
     ok &= test_mmproj_gguf();

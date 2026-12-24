@@ -447,6 +447,7 @@ public:
     bool set_tap_log(std::FILE* fa, std::FILE* fb, int from);
 
 private:
+    bool step_plain(int last_token, const NcSamplingParams* sp, std::mt19937_64* rng, int* out, std::string& err);
     bool step_mtp_impl(int last_token, int depth, const NcSamplingParams* sp, std::mt19937_64* rng,
                        std::vector<int>& out_tokens, std::string& err);
     bool forward_input_impl(const int* token_ids, const uint16_t* emb_bf16, int T,

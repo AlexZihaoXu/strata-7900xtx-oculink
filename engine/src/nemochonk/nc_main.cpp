@@ -1198,10 +1198,13 @@ int main(int argc, char** argv) {
             std::vector<int> ref;
             int nxt = 0;
             const auto t0 = std::chrono::steady_clock::now();
-            bool ok = eng.forward_tokens(prompt.data(), (int)prompt.size(), false, nullptr, &nxt, err);
+            // STRATA_TAPLOG_TEMP (in %, 0 = the likeliest token): how the answer is written; min_p as given on the command line
+            const float lt = (float)(std::getenv("STRATA_TAPLOG_TEMP") ? std::atoi(std::getenv("STRATA_TAPLOG_TEMP")) : 0) / 100.0f;
+            std::mt19937_64 lrng(1234 + (uint64_t)from + prompt.size());
+            bool ok = eng.forward_and_sample(prompt.data(), (int)prompt.size(), lt, top_p, min_p, top_k, lrng(), &nxt, err);
             while (ok && (int)ref.size() < bench_tg && nxt != TekkenTokenizer::ID_EOS) {
                 ref.push_back(nxt);
-                ok = eng.forward_tokens(&ref.back(), 1, false, nullptr, &nxt, err);
+                ok = eng.forward_and_sample(&ref.back(), 1, lt, top_p, min_p, top_k, lrng(), &nxt, err);
             }
             const bool taps_ok = eng.set_tap_log(nullptr, nullptr, 0);
             const bool wrote = std::fclose(fa) == 0 && std::fclose(fb) == 0 && taps_ok;

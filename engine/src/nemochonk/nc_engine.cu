@@ -7264,6 +7264,17 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
         auto tap = [&](int slot, const __nv_bfloat16* dn, const float* streams, cudaStream_t st) {
             auto& I = *impl_;
             const size_t n = (size_t)chunk * H;
+            static const bool final_only = nc_env_int("STRATA_TAPLOG_FINAL", 0) != 0;   // only the final outputs, one [dim] row per position
+            if (final_only) {
+                if (slot != 4 || !I.tap_fa) return;
+                const int skip = std::clamp(I.tap_from - tap_pos, 0, chunk);
+                const size_t m = (size_t)(chunk - skip) * H;
+                I.tap_row.resize(m);
+                cudaStreamSynchronize(st);
+                if (m && (cudaMemcpy(I.tap_row.data(), dn + (size_t)skip * H, m * 2, cudaMemcpyDeviceToHost) != cudaSuccess ||
+                          std::fwrite(I.tap_row.data(), 2, m, I.tap_fa) != m)) I.tap_bad = true;
+                return;
+            }
             cudaStreamSynchronize(st);
             if (I.tap_fa) {
                 I.tap_a.resize(n * 5); I.tap_row.resize(n);
@@ -7616,6 +7627,17 @@ bool NcEngine::step_mtp_sample(int last_token, int depth, const NcSamplingParams
     return step_mtp_impl(last_token, depth, &sp, &rng, out_tokens, err);
 }
 
+// One token without guesses. STRATA_SAMPLE_GPU=1: it is drawn on the GPU, as in shared passes, instead of copying all scores to the host.
+bool NcEngine::step_plain(int last_token, const NcSamplingParams* sp, std::mt19937_64* rng, int* out, std::string& err) {
+    if (!sp) return forward_tokens(&last_token, 1, false, nullptr, out, err);
+    static const bool on_gpu = nc_env_int("STRATA_SAMPLE_GPU", 0) != 0;
+    if (on_gpu) return forward_and_sample(&last_token, 1, sp->temp, sp->top_p, sp->min_p, sp->top_k, (*rng)(), out, err);
+    std::vector<float> lg;
+    if (!forward_tokens(&last_token, 1, true, &lg, nullptr, err)) return false;
+    *out = nc_sample_logits(lg.data(), (int)lg.size(), *sp, *rng);
+    return true;
+}
+
 // sp == nullptr: greedy verification (accept drafts while they equal the target argmax).
 // sp != nullptr: speculative sampling against the target distribution sp (nc_spec_verify_drafts).
 bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* sp, std::mt19937_64* rng,
@@ -7637,13 +7659,7 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* 
     }
     if ((!impl_->mtp.loaded || req_depth <= 0) && !have_lookup) {
         int nxt = 0;
-        if (sp) {
-            std::vector<float> lg;
-            if (!forward_tokens(&last_token, 1, true, &lg, nullptr, err)) return false;
-            nxt = nc_sample_logits(lg.data(), (int)lg.size(), *sp, *rng);
-        } else if (!forward_tokens(&last_token, 1, false, nullptr, &nxt, err)) {
-            return false;
-        }
+        if (!step_plain(last_token, sp, rng, &nxt, err)) return false;
         out_tokens.push_back(nxt);
         return true;
     }
@@ -7678,13 +7694,7 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* 
     if (!used_lookup) {
         if (!impl_->mtp.loaded || req_depth <= 0) {
             int nxt = 0;
-            if (sp) {
-                std::vector<float> lg;
-                if (!forward_tokens(&last_token, 1, true, &lg, nullptr, err)) return false;
-                nxt = nc_sample_logits(lg.data(), (int)lg.size(), *sp, *rng);
-            } else if (!forward_tokens(&last_token, 1, false, nullptr, &nxt, err)) {
-                return false;
-            }
+            if (!step_plain(last_token, sp, rng, &nxt, err)) return false;
             out_tokens.push_back(nxt);
             return true;
         }
