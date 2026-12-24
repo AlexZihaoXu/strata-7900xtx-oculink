@@ -11,8 +11,15 @@
 //   header 64 B | meta | meta hash 8 B | zero pad to 4 KiB | payload | zero pad to 8 B | block hashes (8 B per
 //   4 MiB of payload) | trailer 16 B (hash of the block-hash table, end magic)
 // The hashes (core SessionHasher) find accidental damage; they do not authenticate. Load only files this engine wrote.
+//
+// Whose they are (INF-21): n-<id>.ow lists, as hashes, the conversations whose deepest saved point this node is. A
+// conversation uses every node above such a point, so a beginning that thousands share lists none of them. When a
+// conversation is forgotten, its marks go, and with them every node that nobody below or at it needs any more. A leaf
+// always has a mark ("nobody's": a request that named no conversation); one without is of a save that didn't finish, and is
+// removed at the next start. Files that can't be used are removed there too: what can't be read can't be forgotten later.
 #pragma once
 
+#include <atomic>
 #include <condition_variable>
 #include <cstddef>
 #include <deque>
@@ -28,10 +35,12 @@
 
 namespace strata::nemochonk::ckpt {
 
-constexpr uint32_t kFormatVersion = 1;
+constexpr uint32_t kFormatVersion = 2;         // 2: marks (.ow); stores without them are refused
 constexpr uint32_t kBlockBytes = 4u << 20;     // payload hash block
 constexpr uint32_t kAlign = 4096;              // payload start and direct-I/O alignment
 constexpr uint64_t kHeaderBytes = 64, kTrailerBytes = 16;
+
+constexpr size_t kMaxMarks = 1024;              // of one node; see Store::mark
 
 enum class FileKind : uint32_t { kv = 1, state = 2 };
 
@@ -198,7 +207,16 @@ struct StoreOptions {
     uint64_t max_bytes = 64ull << 30;     // all nodes of this identity (eviction target)
     uint64_t min_free_bytes = 20ull << 30;
     bool durable = true;
-    std::function<int(const char* step)> fault;   // tests, passed to write_file
+    std::function<int(const char* step)> fault;   // tests, passed to write_file; also "mark" (an .ow file), "unlink"
+    // Removes the other stores under `root` (another build, other settings): nothing would ever be forgotten in them.
+    bool remove_others = false;
+};
+
+// A conversation, as the hash of its id; zero: nobody's.
+using Owner = Id128;
+struct Forgotten {
+    int nodes = 0;                    // removed
+    uint64_t bytes = 0;
 };
 
 struct NodeInfo {
@@ -209,6 +227,7 @@ struct NodeInfo {
     int64_t last_use = 0;             // unix seconds (file mtime of the .kv file)
     uint64_t use_seq = 0;             // use order (LRU): from the mtimes at open, then every add and touch
     std::vector<Id128> children;
+    std::vector<Owner> marks;         // conversations whose deepest point this is (zero: nobody's); the newest last
 };
 
 // Which recurrent states to keep (Store::thin). A "tip" is a leaf node: the newest point of a branch. Tips are taken
@@ -262,11 +281,18 @@ public:
     // Saves a node: `all_tokens` = tokens [0, pos1); its parent must be the node ending at pos0 (zero for pos0 = 0).
     // `kv_fill` gives the KV payload of rows [pos0, pos1) (Geometry::kv_array_offset layout); `state_fill` the
     // state at pos1 (nullptr: no state file). An existing node with the same id is not written again (its state is
-    // added when missing). `out` = the node id.
+    // added when missing). `out` = the node id. `who` uses it from now on.
     bool add_node(const Id128& parent, int64_t pos0, const int32_t* all_tokens, int64_t pos1, NodeKind kind,
                   const PayloadFn& kv_fill, const PayloadFn* state_fill, Id128& out, std::string& err,
-                  Error* e = nullptr);
+                  Error* e = nullptr, const Owner& who = {});
     bool add_state(const Id128& node, const PayloadFn& state_fill, std::string& err, Error* e = nullptr);
+
+    // `who` uses this node and all above it. A node keeps the marks of the newest kMaxMarks conversations: beyond that a
+    // beginning may go although an old one still had it (that one reads it again), and never stay because of one.
+    bool mark(const Id128& node, const Owner& who);
+    // Removes all that only `who` used, durably. False: something of it may still be there; call it again. Nothing may be
+    // saved meanwhile (Saver::hold).
+    bool forget(const Owner& who, Forgotten& out, std::string& err);
 
     // Deepest node whose whole token chain equals tokens[0, pos) with pos <= max_pos.
     Match find(const int32_t* tokens, int64_t n, int64_t max_pos) const;
@@ -283,6 +309,7 @@ public:
     bool pin(const Id128& node, bool on, std::string& err);
     bool remove(const Id128& node, std::string& err);  // the node and everything below it
     bool drop_state(const Id128& node, std::string& err);
+    // (Whatever removes a node that conversations use passes their marks to the node above, which they still use.)
     // Removes unpinned leaves until the store is at most `max_bytes`: leaves without a state first, then the least
     // recently used. A shared start is touched with every use below it, so it goes after everything that needs it.
     // Returns bytes freed.
@@ -301,6 +328,12 @@ private:
     bool scan(std::string& err);
     std::string path_of(const Id128& id, const char* ext) const;
     void remove_locked(Id128 id);
+    bool marked_below_locked(const Id128& node, const Owner& who) const;   // at this node or under it
+    void mark_locked(NodeInfo& ni, const Owner& who);
+    void unmark_locked(NodeInfo& ni, const Owner& who);
+    void write_marks_locked(const Id128& node, bool durable = false);      // as they are in memory; `unsaid_` when it fails
+    void unlink_locked(const Id128& node, const char* ext);                // `stuck_` when it fails
+    void remove_bare_locked(std::vector<Id128> at, Forgotten* out);        // leaves without a mark, and what that leaves bare
     bool write_state_locked(const Id128& node, int64_t pos, const Id128& prefix, const PayloadFn& fill,
                             std::string& err, Error* e);
 
@@ -313,6 +346,9 @@ private:
     std::map<Id128, NodeInfo> nodes_;
     std::multimap<int64_t, Id128> by_pos1_;
     std::multiset<Id128> busy_;           // parents of saves in progress: not evicted
+    std::map<Owner, std::set<Id128>> marks_;   // where each conversation is marked (not nobody's)
+    std::set<Id128> unsaid_;              // nodes whose .ow file doesn't say what `marks` does
+    std::set<std::string> stuck_;         // files that could not be removed
     uint64_t seq_ = 0;
     std::vector<std::string> invalid_;
 };
@@ -386,6 +422,7 @@ struct SaveJob {
     int buf = -1;                       // state buffer (Saver::take_buffer), holds Geometry::state_bytes()
     std::function<bool(std::string& err)> ready;   // waits until `buf` holds the state and the KV rows are final
     RowSource rows;                     // KV rows [0, pos) of the slot (any range the writer asks for)
+    Owner who;                          // whose conversation it is
 };
 
 struct SaverStats {
@@ -414,6 +451,9 @@ public:
     void wait_slot(int slot);            // until no job of `slot` is queued or running (its rows may change after)
     // Until no queued or running job of `slot` reads rows at or past `row` (rows below `row` stay as they are).
     void wait_slot_rows(int slot, int64_t row);
+    // No save of `who` is queued or running afterwards: a running one is broken off. None may be submitted meanwhile.
+    void drop(const Owner& who);
+    void wipe_buffers();                 // overwrites the state buffers that no save uses
     void wait_idle();
     bool idle() const;                   // nothing is queued or running
     // Holds the writer between jobs (no save, thinning or eviction runs while the lock is held): for restores.
@@ -438,6 +478,8 @@ private:
     std::map<int, int> pending_;         // slot -> queued + running jobs
     int run_slot_ = -1;                  // the running job's slot and position (-1: none)
     int64_t run_pos_ = 0;
+    Owner run_who_;
+    std::atomic<bool> break_off_{false};
     bool stop_ = false;
     SaverStats st_;
     std::thread th_;

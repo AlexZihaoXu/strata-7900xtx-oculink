@@ -201,7 +201,7 @@ static void test_file(const std::string& dir) {
         const int fd = ::open((dir + "/v.bin").c_str(), O_RDWR);
         uint8_t h[64];
         CHECK(::pread(fd, h, 64, 0) == 64);
-        const uint32_t v2 = 2;
+        const uint32_t v2 = kFormatVersion + 1;
         std::memcpy(h + 8, &v2, 4);
         const uint64_t hh = strata::core::session_hash64(h, 56, 0);
         std::memcpy(h + 56, &hh, 8);
@@ -360,9 +360,11 @@ static void test_store(const std::string& root) {
     CHECK(s.nodes().size() == 1 && s.invalid_files().size() >= 3);   // B bad, D orphan, D's state orphan
     m = s.find(tb.data(), 400, 399);
     CHECK(m.node == A && m.state_node == A);
-    flip(b_kv, 64 + 40);      // repaired again
+    CHECK(count_suffix(s.dir(), ".kv") == 1 && count_suffix(s.dir(), ".st") == 1 && count_suffix(s.dir(), ".ow") == 1);   // the rest is gone
     s.close();
-    CHECK(s.open(root, id, g, so, err) && s.nodes().size() == 3 && s.invalid_files().empty());
+    CHECK(s.open(root, id, g, so, err) && s.nodes().size() == 1 && s.invalid_files().empty());
+    CHECK(s.add_node(A, 100, tb.data(), 250, NodeKind::turn, fill_with(2), &st_b, X, err) && X == B);
+    CHECK(s.add_node(B, 250, tb.data(), 300, NodeKind::turn, fill_with(4), &st_d, X, err) && X == D);
 
     // a crash in the middle of a save leaves only a temp file, which the next open removes
     const std::string vdir = s.dir();
@@ -405,6 +407,318 @@ static void test_store(const std::string& root) {
     CHECK(s.open(root, id, g, so, err) && s.get(C, nc) && !nc.pinned);
     CHECK(s.evict(0) == keep && s.nodes().empty() && s.total_bytes() == 0);
     s.close();
+}
+
+// ---- whose they are (INF-21)
+
+static Owner who(uint64_t i) { return Owner{0x1111 * i + 1, i}; }
+static std::set<std::string> files_with(const std::string& dir, int32_t token) {   // the token's four bytes, anywhere
+    std::set<std::string> out;
+    for (const auto& f : listing(dir)) {
+        std::FILE* fp = std::fopen((dir + "/" + f).c_str(), "rb");
+        if (!fp) continue;
+        std::vector<uint8_t> b((size_t)fs::file_size(dir + "/" + f));
+        (void)!std::fread(b.data(), 1, b.size(), fp);
+        std::fclose(fp);
+        const auto* t = reinterpret_cast<const uint8_t*>(&token);
+        if (std::search(b.begin(), b.end(), t, t + 4) != b.end()) out.insert(f);
+    }
+    return out;
+}
+
+static void test_forget(const std::string& root) {
+    const Geometry g = small_geo();
+    const Identity id = ident("all:6", g);
+    StoreOptions so;
+    so.min_free_bytes = 0;
+    std::string err;
+    Forgotten f;
+    Store s;
+    CHECK(s.open(root, id, g, so, err));
+    // three chats with one beginning; the second is also a branch of the first
+    auto a = toks(400, 1), b = a, c = toks(400, 2);
+    for (size_t i = 100; i < 400; ++i) a[i] = 700001;
+    for (size_t i = 0; i < 400; ++i) b[i] = i < 200 ? a[i] : 700002;
+    for (size_t i = 100; i < 400; ++i) c[i] = 700003;
+    const PayloadFn st = fill_with(10);
+    Id128 S, A1, A2, B1, C1, X;
+    CHECK(s.add_node({}, 0, a.data(), 100, NodeKind::shared, fill_with(1), &st, S, err, nullptr, who(1)));
+    CHECK(s.add_node(S, 100, a.data(), 200, NodeKind::turn, fill_with(1), &st, A1, err, nullptr, who(1)));
+    CHECK(s.add_node(A1, 200, a.data(), 300, NodeKind::turn, fill_with(1), &st, A2, err, nullptr, who(1)));
+    CHECK(s.add_node(A1, 200, b.data(), 300, NodeKind::turn, fill_with(1), &st, B1, err, nullptr, who(2)));
+    CHECK(s.add_node(S, 100, c.data(), 300, NodeKind::turn, fill_with(1), &st, C1, err, nullptr, who(3)));
+    NodeInfo ni;
+    CHECK(s.get(S, ni) && ni.marks.empty());                     // said at the deepest points only
+    CHECK(s.get(A2, ni) && ni.marks == std::vector<Owner>{who(1)});
+    CHECK(count_suffix(s.dir(), ".ow") == 3);
+    CHECK(files_with(s.dir(), 700001).size() == 2);
+    CHECK(s.forget(who(9), f, err) && f.nodes == 0 && s.nodes().size() == 5);      // nobody knows it
+    CHECK(!s.forget(Owner{}, f, err));
+    CHECK(s.forget(who(1), f, err) && f.nodes == 1 && f.bytes > 0 && s.nodes().size() == 4);
+    CHECK(files_with(s.dir(), 700001).size() == 1);              // what the branch has too stays with it
+    CHECK(s.find(b.data(), 400, 399).pos == 300 && s.find(a.data(), 400, 399).pos == 200);
+    CHECK(s.forget(who(1), f, err) && f.nodes == 0);             // twice
+    CHECK(s.forget(who(2), f, err) && f.nodes == 2 && files_with(s.dir(), 700001).empty() && files_with(s.dir(), 700002).empty());
+    CHECK(s.get(S, ni) && s.nodes().size() == 2);
+    // the same after a restart: the files say it
+    s.close();
+    CHECK(s.open(root, id, g, so, err) && s.nodes().size() == 2 && s.invalid_files().empty());
+    CHECK(s.forget(who(3), f, err) && f.nodes == 2 && s.nodes().empty() && listing(s.dir()) == std::vector<std::string>{"identity.txt"});
+
+    // what is pushed out passes its marks up: the beginning still knows them
+    CHECK(s.add_node({}, 0, a.data(), 100, NodeKind::shared, fill_with(1), &st, S, err, nullptr, who(1)));
+    CHECK(s.add_node(S, 100, a.data(), 200, NodeKind::turn, fill_with(1), &st, A1, err, nullptr, who(1)));
+    CHECK(s.add_node(S, 100, c.data(), 300, NodeKind::turn, fill_with(1), &st, C1, err));   // nobody's
+    CHECK(s.get(A1, ni));
+    CHECK(s.evict(s.total_bytes() - 1) > 0 && s.nodes().size() == 2 && s.get(S, ni) && ni.marks == std::vector<Owner>{who(1)});
+    CHECK(s.forget(who(1), f, err) && f.nodes == 0 && s.get(S, ni) && ni.marks.empty());
+    s.close();
+    CHECK(s.open(root, id, g, so, err) && s.nodes().size() == 2);                  // nobody's stays, with what is above it
+    CHECK(s.evict(0) > 0 && s.nodes().empty());
+
+    // a beginning that very many share: the newest are remembered, and it never stays for one that isn't
+    CHECK(s.add_node({}, 0, a.data(), 100, NodeKind::shared, fill_with(1), &st, S, err, nullptr, who(1)));
+    const int many = (int)kMaxMarks + 200;
+    for (int i = 2; i <= many; ++i) CHECK(s.mark(S, who((uint64_t)i)));
+    CHECK(s.get(S, ni) && ni.marks.size() == kMaxMarks && ni.marks.back() == who((uint64_t)many));
+    s.close();
+    CHECK(s.open(root, id, g, so, err) && s.get(S, ni) && ni.marks.size() == kMaxMarks);
+    for (int i = 1; i <= many; ++i) CHECK(s.forget(who((uint64_t)i), f, err) && s.nodes().size() == (i < many ? 1u : 0u));
+
+    // a save that didn't finish: a node without a mark is nobody's business and goes
+    CHECK(s.add_node({}, 0, a.data(), 100, NodeKind::turn, fill_with(1), &st, S, err, nullptr, who(1)));
+    ::unlink((s.dir() + "/n-" + S.hex() + ".ow").c_str());
+    s.close();
+    CHECK(s.open(root, id, g, so, err) && s.nodes().empty() && count_suffix(s.dir(), ".kv") == 0 && count_suffix(s.dir(), ".st") == 0);
+    CHECK(s.add_node({}, 0, a.data(), 100, NodeKind::turn, fill_with(1), &st, S, err, nullptr, who(1)));
+    flip(s.dir() + "/n-" + S.hex() + ".ow", 45);                 // a damaged mark counts as none
+    s.close();
+    CHECK(s.open(root, id, g, so, err) && s.nodes().empty() && count_suffix(s.dir(), ".ow") == 0);
+
+    // files that can't be removed: it says so, also after nothing is left in memory, until they are gone
+    int fail = 0;
+    so.fault = [&](const char* step) { return std::string(step) == "unlink" && fail > 0 ? (--fail, EIO) : 0; };
+    s.close();
+    CHECK(s.open(root, id, g, so, err));
+    CHECK(s.add_node({}, 0, a.data(), 100, NodeKind::turn, fill_with(1), &st, S, err, nullptr, who(1)));
+    fail = 100;
+    CHECK(!s.forget(who(1), f, err) && s.nodes().empty() && count_suffix(s.dir(), ".kv") == 1);
+    CHECK(!s.forget(who(1), f, err));
+    CHECK(!s.forget(who(5), f, err));
+    fail = 0;
+    CHECK(s.forget(who(1), f, err) && listing(s.dir()).size() == 1);
+    // and one whose name is used again by another one meanwhile isn't removed afterwards
+    CHECK(s.add_node({}, 0, a.data(), 100, NodeKind::turn, fill_with(1), &st, S, err, nullptr, who(1)));
+    fail = 100;
+    CHECK(!s.forget(who(1), f, err));
+    fail = 0;
+    CHECK(s.add_node({}, 0, a.data(), 100, NodeKind::turn, fill_with(1), &st, X, err, nullptr, who(2)) && X == S);
+    CHECK(s.forget(who(1), f, err) && s.nodes().size() == 1 && count_suffix(s.dir(), ".kv") == 1 && count_suffix(s.dir(), ".st") == 1);
+    so.fault = nullptr;
+
+    // the stores of other builds and settings go when asked, and nothing else does
+    s.close();
+    const std::string mine = root + "/keep-me", other = root + "/v1-00000000000000ab";
+    fs::create_directory(mine);
+    fs::create_directory(other);
+    { std::FILE* fp = std::fopen((other + "/n-" + std::string(32, 'a') + ".kv").c_str(), "w"); std::fclose(fp); }
+    CHECK(s.open(root, id, g, so, err) && fs::exists(other));
+    s.close();
+    so.remove_others = true;
+    CHECK(s.open(root, id, g, so, err) && !fs::exists(other) && fs::exists(mine) && s.nodes().size() == 1);
+    s.close();
+    CHECK(s.open(root, ident("all:8", g), g, so, err) && s.nodes().empty());
+    int stores = 0;
+    for (const auto& n : listing(root)) stores += n[0] == 'v';
+    CHECK(stores == 1);
+    s.close();
+}
+
+// Chats that grow, are cut, branched, saved, pushed out and forgotten in any order, with steps that fail and restarts. What
+// is on the disk is always the text of somebody who is still there, and forgetting one costs nobody else a token.
+static void test_forget_random(const std::string& root) {
+    const Geometry g = small_geo();
+    const Identity id = ident("all:6", g);
+    std::mt19937_64 rng(11);
+    fs::create_directory(root);
+    int forgotten = 0, removed = 0, faults = 0, retried = 0;
+    for (int round = 0; round < 60; ++round) {
+        const std::string dir = root + "/" + std::to_string(round);
+        StoreOptions so;
+        so.min_free_bytes = 0;
+        so.durable = round % 10 == 0;
+        double p = 0;
+        so.fault = [&](const char*) { if (p > 0 && std::uniform_real_distribution<>(0, 1)(rng) < p) { ++faults; return EIO; } return 0; };
+        std::string err;
+        Store s;
+        CHECK(s.open(dir, id, g, so, err));
+        struct Chat { Owner who; std::vector<int32_t> text; std::vector<std::vector<int32_t>> saved; };
+        std::vector<Chat> chats;
+        uint64_t next = 1;
+        const auto start = toks(40, 1);
+        auto begins = [](const std::vector<int32_t>& a, const std::vector<int32_t>& b) { return a.size() <= b.size() && std::equal(a.begin(), a.end(), b.begin()); };
+        auto save = [&](Chat& c) {   // as Saver::save
+            const PayloadFn st = fill_with(3);
+            const int64_t pos = (int64_t)c.text.size();
+            const Match m = s.find(c.text.data(), pos, pos);
+            Id128 out;
+            std::string e;
+            bool ok;
+            if (m.pos == pos) { s.mark(m.node, c.who); ok = m.state_pos == pos || s.add_state(m.node, st, e); out = m.node; }
+            else ok = s.add_node(m.node, m.pos, c.text.data(), pos, pos == 40 ? NodeKind::shared : rng() % 2 ? NodeKind::turn : NodeKind::chunk, fill_with(4), &st, out, e, nullptr, c.who);
+            // also one that failed half-way can have left something
+            c.saved.push_back(c.text);
+            if (ok) s.touch(out);
+        };
+        for (int step = 0; step < 150; ++step) {
+            p = round % 3 ? 0 : 0.05;
+            const int op = (int)(rng() % 20);
+            if (chats.size() < 2 || op == 0) {
+                chats.push_back({rng() % 6 ? who(next) : Owner{}, start, {}});
+                ++next;
+                if (rng() % 2) save(chats.back());
+            } else if (op == 1 && chats.size() < 12) {
+                Chat c = chats[rng() % chats.size()];
+                c.who = who(next++);
+                c.saved.clear();
+                c.text.resize(1 + rng() % c.text.size());
+                chats.push_back(std::move(c));
+            } else if (op < 12) {
+                Chat& c = chats[rng() % chats.size()];
+                if (rng() % 4 == 0) c.text.resize(1 + rng() % c.text.size());
+                for (int k = 1 + (int)(rng() % 60); k > 0; --k) c.text.push_back(100000 * (int32_t)next + (int32_t)(rng() % 1000));
+                ++next;
+                save(c);
+            } else if (op == 12) {
+                ThinRule r;
+                r.turn_points = 2; r.band = 32; r.per_band = 2; r.supersede = 100; r.keep_superseded = 1;
+                s.thin(r);
+            } else if (op == 13) {
+                s.evict(s.total_bytes() * (rng() % 4) / 4);
+            } else if (op == 14) {
+                p = 0;
+                s.close();
+                CHECK(s.open(dir, id, g, so, err));
+            } else if (op < 18) {
+                const size_t k = rng() % chats.size();
+                const Chat gone = chats[k];
+                if (gone.who.zero()) continue;   // nobody's: it stays until it is pushed out
+                chats.erase(chats.begin() + (long)k);
+                // How far each of the others gets with the points of those who stay.
+                auto text_of = [&](const Id128& n) {
+                    std::vector<int32_t> text;
+                    NodeInfo ni;
+                    for (const Id128& c : s.chain(n)) { CHECK(s.get(c, ni)); text.insert(text.end(), ni.meta.tokens.begin(), ni.meta.tokens.end()); }
+                    return text;
+                };
+                auto known = [&](const std::vector<int32_t>& text) {
+                    for (const auto& c : chats) for (const auto& t : c.saved) if (begins(text, t)) return true;
+                    return false;
+                };
+                std::set<Id128> needed;
+                for (const Id128& n : s.nodes()) {
+                    NodeInfo ni;
+                    CHECK(s.get(n, ni));
+                    for (const Owner& o : ni.marks) if (o != gone.who) for (const Id128& c : s.chain(n)) needed.insert(c);
+                }
+                std::vector<int64_t> had;
+                for (const auto& c : chats) {
+                    const auto way = s.chain(s.find(c.text.data(), (int64_t)c.text.size(), (int64_t)c.text.size()).node);
+                    int64_t pos = 0;
+                    for (const Id128& n : way) if (needed.count(n)) pos = (int64_t)text_of(n).size();
+                    had.push_back(pos);
+                }
+                Forgotten f;
+                int tries = 1;
+                for (; !s.forget(gone.who, f, err); ++tries) {
+                    if (tries > 3) p = 0;
+                    if (rng() % 3 == 0) { const double q = p; p = 0; s.close(); CHECK(s.open(dir, id, g, so, err)); p = q; }   // a crash in the middle
+                    CHECK(tries < 50);
+                }
+                retried += tries > 1;
+                p = 0;
+                ++forgotten;
+                removed += f.nodes;
+                bool nobody_lost = true;
+                if (tries == 1) for (size_t i = 0; i < chats.size(); ++i)
+                    nobody_lost &= s.find(chats[i].text.data(), (int64_t)chats[i].text.size(), (int64_t)chats[i].text.size()).pos == had[i];
+                CHECK(nobody_lost);
+                for (int pass = 0; pass < 2; ++pass) {   // now, and after a restart
+                    std::set<std::string> want{"identity.txt"};
+                    bool all_known = true;
+                    for (const Id128& n : s.nodes()) {
+                        NodeInfo ni;
+                        CHECK(s.get(n, ni));
+                        all_known &= known(text_of(n));
+                        want.insert("n-" + n.hex() + ".kv");
+                        if (ni.has_state) want.insert("n-" + n.hex() + ".st");
+                        if (!ni.marks.empty()) want.insert("n-" + n.hex() + ".ow");
+                        CHECK(!ni.children.empty() || !ni.marks.empty());
+                    }
+                    CHECK(all_known);
+                    const auto have = listing(s.dir());
+                    std::set<std::string> extra;
+                    for (const auto& x : have) if (!want.count(x)) extra.insert(x);
+                    CHECK(extra.empty());                        // no file that memory doesn't know
+                    if (!extra.empty()) std::fprintf(stderr, "round %d step %d pass %d: %s\n", round, step, pass, extra.begin()->c_str());
+                    if (pass) break;
+                    s.close();
+                    CHECK(s.open(dir, id, g, so, err));
+                }
+            }
+        }
+        s.close();
+        fs::remove_all(dir);
+    }
+    CHECK(forgotten > 500 && removed > 500 && faults > 50 && retried > 5);
+    std::printf("forgotten: %d chats, %d points removed; %d steps failed on purpose, %d had to be repeated\n", forgotten, removed, faults, retried);
+}
+
+// Saves of a forgotten conversation that wait or run: none ends afterwards, and those of others do.
+static void test_drop(const std::string& root) {
+    const Geometry g = small_geo();
+    StoreOptions so;
+    so.min_free_bytes = 0;
+    so.durable = false;
+    std::string err;
+    const uint64_t sb = g.state_bytes();
+    std::mt19937_64 rng(3);
+    int broken_off = 0;
+    for (int round = 0; round < 120; ++round) {
+        Store s;
+        CHECK(s.open(root, ident("all:6", g), g, so, err));
+        std::vector<std::vector<uint8_t>> mem(6, std::vector<uint8_t>(sb, 0xEE));
+        std::vector<uint8_t*> bufs;
+        for (auto& m : mem) bufs.push_back(m.data());
+        Forgotten f;
+        {
+            Saver sv(s, g, SaverOptions{}, bufs);
+            std::atomic<int> running{0};
+            auto point = [&](int slot, int branch, const Owner& o) {
+                const int b = sv.take_buffer(1000);
+                CHECK(b >= 0);
+                SaveJob j;
+                j.slot = slot; j.kind = NodeKind::turn; j.buf = b; j.who = o;
+                j.tokens = toks(200, 0);
+                for (int i = 0; i < 300; ++i) j.tokens.push_back(800000 + branch);
+                j.rows = [&running](int, int, int64_t, int64_t n, void* d, std::string&) { ++running; std::this_thread::sleep_for(std::chrono::microseconds(100)); std::memset(d, 1, 16 * (size_t)n); return true; };
+                sv.submit(std::move(j));
+            };
+            const int first = (int)(rng() % 3);
+            for (int i = 0; i < 5; ++i) point(i, i, who(1 + (uint64_t)((i + first) % 3)));
+            for (const int at = (int)(rng() % 20); running < at;) std::this_thread::yield();
+            sv.drop(who(1));
+            { auto hold = sv.hold(); CHECK(s.forget(who(1), f, err)); }
+            sv.wait_idle();
+            for (int i = 0; i < 5; ++i) CHECK(files_with(s.dir(), 800000 + i).size() == ((i + first) % 3 ? 1u : 0u));
+            CHECK(sv.stats().failed == 0);
+            broken_off += f.nodes == 0;
+            for (int i = 0; i < 6; ++i) CHECK(sv.take_buffer() >= 0);   // each came back
+        }
+        CHECK(s.forget(who(2), f, err) && s.forget(who(3), f, err) && s.nodes().empty());
+        s.close();
+    }
+    CHECK(broken_off > 5 && broken_off < 115);
 }
 
 // Real NemoChonk sizes: a 300-token node and a 27.1 MiB state (7 hash blocks), written and read back.
@@ -1430,6 +1744,9 @@ int main(int argc, char** argv) {
     test_real_sizes(dir + "/real");
     test_rows(dir + "/rows");
     test_saver(dir + "/saver");
+    test_forget(dir + "/forget");
+    test_forget_random(dir + "/random");
+    test_drop(dir + "/drop");
     test_wait_rows(dir + "/waitrows");
     test_thin(dir + "/thin");
     test_splits();

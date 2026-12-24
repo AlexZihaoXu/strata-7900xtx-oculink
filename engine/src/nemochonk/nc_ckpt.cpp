@@ -678,6 +678,9 @@ void Store::close() {
     nodes_.clear();
     by_pos1_.clear();
     invalid_.clear();
+    marks_.clear();
+    unsaid_.clear();
+    stuck_.clear();
     root_.clear();
     dir_.clear();
 }
@@ -695,6 +698,79 @@ bool private_dir(const std::string& p, std::string& err) {
     if (st.st_uid != ::geteuid()) { err = p + " belongs to another user"; return false; }
     if (st.st_mode & 0022) { err = p + " is writable by other users"; return false; }
     return true;
+}
+// The folders of other identities under `root`, with the files that a store writes. Anything else in them stays, and so do they.
+void remove_other_stores(const std::string& root, const std::string& mine) {
+    DIR* d = ::opendir(root.c_str());
+    if (!d) return;
+    std::vector<std::string> others;
+    while (dirent* e = ::readdir(d)) {
+        const std::string n = e->d_name;
+        const size_t dash = n.find('-');
+        if (n == mine || n.size() < 19 || n[0] != 'v' || dash == std::string::npos || dash < 2 || n.size() - dash - 1 != 16) continue;
+        if (n.find_first_not_of("0123456789", 1) != dash || n.find_first_not_of("0123456789abcdef", dash + 1) != std::string::npos) continue;
+        struct stat st {};
+        if (::fstatat(::dirfd(d), e->d_name, &st, AT_SYMLINK_NOFOLLOW) == 0 && S_ISDIR(st.st_mode) && st.st_uid == ::geteuid()) others.push_back(n);
+    }
+    ::closedir(d);
+    for (const auto& n : others) {
+        const std::string p = root + "/" + n;
+        DIR* o = ::opendir(p.c_str());
+        if (!o) continue;
+        std::vector<std::string> files;
+        while (dirent* e = ::readdir(o)) {
+            const std::string f = e->d_name;
+            const bool tmp = f[0] == '.' && f.size() > 4 && f.compare(f.size() - 4, 4, ".tmp") == 0;
+            if (tmp || f == "identity.txt" || (f.size() == 2 + 32 + 3 && f.compare(0, 2, "n-") == 0)) files.push_back(f);
+        }
+        ::closedir(o);
+        for (const auto& f : files) ::unlink((p + "/" + f).c_str());
+        const bool ok = ::rmdir(p.c_str()) == 0;
+        std::fprintf(stderr, "[ckpt] the store of another build or other settings, %s, %s (%zu files)\n", n.c_str(), ok ? "was removed" : "COULD NOT be removed", files.size());
+    }
+}
+bool sync_dir(const std::string& dir) {
+    const int fd = ::open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (fd < 0) return false;
+    const bool ok = ::fsync(fd) == 0;
+    ::close(fd);
+    return ok;
+}
+// n-<id>.ow: "NCOW", version, how many, the node's id, the marks, a hash of all that.
+constexpr uint32_t kMarksTag = 0x574f434e;
+std::vector<uint8_t> encode_marks(const Id128& node, const std::vector<Owner>& marks) {
+    std::vector<uint8_t> b;
+    b.reserve(40 + marks.size() * 16);
+    put_u32(b, kMarksTag);
+    put_u32(b, kFormatVersion);
+    put_u64(b, (uint64_t)marks.size());
+    put_id(b, node);
+    for (const auto& o : marks) put_id(b, o);
+    put_u64(b, session_hash64(b.data(), b.size(), 0x4d41524b53ull));
+    return b;
+}
+bool read_marks(const std::string& path, const Id128& node, std::vector<Owner>& out) {
+    out.clear();
+    const int fd = ::open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) return false;
+    std::vector<uint8_t> b(40 + kMaxMarks * 16 + 1);
+    size_t n = 0;
+    for (ssize_t r; n < b.size() && (r = ::read(fd, b.data() + n, b.size() - n)) != 0;) {
+        if (r < 0 && errno == EINTR) continue;
+        if (r < 0) break;
+        n += (size_t)r;
+    }
+    ::close(fd);
+    if (n < 40 || n > 40 + kMaxMarks * 16) return false;
+    b.resize(n);
+    Cursor c{b};
+    if (c.u32() != kMarksTag || c.u32() != kFormatVersion) return false;
+    const uint64_t k = c.u64();
+    if (n != 40 + k * 16 || c.id() != node) return false;
+    for (uint64_t i = 0; i < k; ++i) out.push_back(c.id());
+    if (c.u64() == session_hash64(b.data(), n - 8, 0x4d41524b53ull)) return true;
+    out.clear();
+    return false;
 }
 int64_t now_unix() {
     return (int64_t)std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
@@ -734,6 +810,7 @@ bool Store::open(const std::string& root, const Identity& id, const Geometry& g,
             std::rename(t.c_str(), f.c_str());
         }
     }
+    if (opt.remove_others) remove_other_stores(root, sub);
     return scan(err);
 }
 
@@ -741,9 +818,12 @@ bool Store::scan(std::string& err) {
     nodes_.clear();
     by_pos1_.clear();
     invalid_.clear();
+    marks_.clear();
+    unsaid_.clear();
+    stuck_.clear();
     DIR* d = ::opendir(dir_.c_str());
     if (!d) { err = "checkpoint store: cannot list " + dir_ + ": " + std::strerror(errno); return false; }
-    std::vector<std::string> kv_files, st_files, pin_files;
+    std::vector<std::string> kv_files, st_files, pin_files, mark_files;
     while (dirent* e = ::readdir(d)) {
         const std::string n = e->d_name;
         if (n == "." || n == "..") continue;
@@ -756,8 +836,10 @@ bool Store::scan(std::string& err) {
         if (ext == ".kv") kv_files.push_back(n);
         else if (ext == ".st") st_files.push_back(n);
         else if (ext == ".pn") pin_files.push_back(n);
+        else if (ext == ".ow") mark_files.push_back(n);
     }
     ::closedir(d);
+    std::set<std::string> bad;   // files that can't be used: removed below
 
     for (const auto& n : kv_files) {
         Id128 fid;
@@ -767,10 +849,11 @@ bool Store::scan(std::string& err) {
         NodeMeta m;
         if (!r.open(dir_ + "/" + n, id_.hash, FileKind::kv, why) || !decode_node_meta(r.meta(), m, why)) {
             invalid_.push_back(n + ": " + why);
+            bad.insert(n);
             continue;
         }
-        if (m.id != fid || node_id(id_.hash, m.pos0, m.pos1, m.prefix) != m.id) { invalid_.push_back(n + ": id does not match its content"); continue; }
-        if (r.info().payload_bytes != geo_.kv_payload_bytes(m.pos1 - m.pos0)) { invalid_.push_back(n + ": payload size does not match the token range"); continue; }
+        if (m.id != fid || node_id(id_.hash, m.pos0, m.pos1, m.prefix) != m.id) { invalid_.push_back(n + ": id does not match its content"); bad.insert(n); continue; }
+        if (r.info().payload_bytes != geo_.kv_payload_bytes(m.pos1 - m.pos0)) { invalid_.push_back(n + ": payload size does not match the token range"); bad.insert(n); continue; }
         NodeInfo ni;
         ni.meta = std::move(m);
         ni.kv_bytes = r.info().file_bytes;
@@ -799,6 +882,7 @@ bool Store::scan(std::string& err) {
     for (auto it = nodes_.begin(); it != nodes_.end();) {
         if (good.count(it->first)) { ++it; continue; }
         invalid_.push_back("n-" + it->first.hex() + ".kv: parent missing or not usable");
+        bad.insert("n-" + it->first.hex() + ".kv");
         it = nodes_.erase(it);
     }
     for (auto& [id, ni] : nodes_) {
@@ -809,17 +893,19 @@ bool Store::scan(std::string& err) {
         Id128 fid;
         if (!Id128::parse(n.substr(2, 32), fid)) continue;
         auto it = nodes_.find(fid);
-        if (it == nodes_.end()) { invalid_.push_back(n + ": its node is missing or not usable"); continue; }
+        if (it == nodes_.end()) { invalid_.push_back(n + ": its node is missing or not usable"); bad.insert(n); continue; }
         Reader r;
         std::string why;
         StateMeta sm;
         if (!r.open(dir_ + "/" + n, id_.hash, FileKind::state, why) || !decode_state_meta(r.meta(), sm, why)) {
             invalid_.push_back(n + ": " + why);
+            bad.insert(n);
             continue;
         }
         if (sm.node != fid || sm.pos != it->second.meta.pos1 || sm.prefix != it->second.meta.prefix ||
             r.info().payload_bytes != geo_.state_bytes()) {
             invalid_.push_back(n + ": does not belong to its node");
+            bad.insert(n);
             continue;
         }
         it->second.has_state = true;
@@ -830,7 +916,37 @@ bool Store::scan(std::string& err) {
         if (Id128::parse(n.substr(2, 32), fid)) {
             auto it = nodes_.find(fid);
             if (it != nodes_.end()) it->second.pinned = true;
+            else bad.insert(n);
         }
+    }
+    // A link under one of our names isn't ours: it is only taken out of the folder, never followed.
+    for (const auto& n : bad) if (::unlink((dir_ + "/" + n).c_str()) != 0 && errno != ENOENT) stuck_.insert(dir_ + "/" + n);
+    for (const auto& n : mark_files) {
+        Id128 fid;
+        auto it = Id128::parse(n.substr(2, 32), fid) ? nodes_.find(fid) : nodes_.end();
+        if (it == nodes_.end() || !read_marks(dir_ + "/" + n, fid, it->second.marks)) {
+            if (::unlink((dir_ + "/" + n).c_str()) != 0 && errno != ENOENT) stuck_.insert(dir_ + "/" + n);
+            continue;
+        }
+        for (const auto& o : it->second.marks) if (!o.zero()) marks_[o].insert(fid);
+    }
+    // A mark says enough at the deepest place: one above it is left from a crash between two files.
+    for (auto& [who, at] : marks_) {
+        std::set<Id128> above;
+        for (const auto& n : at) for (Id128 c = nodes_.at(n).meta.parent; !c.zero(); c = nodes_.at(c).meta.parent) if (at.count(c)) above.insert(c);
+        for (const auto& n : above) {
+            auto& m = nodes_.at(n).marks;
+            m.erase(std::remove(m.begin(), m.end(), who), m.end());
+            at.erase(n);
+            write_marks_locked(n);
+        }
+    }
+    {
+        std::vector<Id128> all;
+        for (const auto& [id, ni] : nodes_) all.push_back(id);
+        Forgotten f;
+        remove_bare_locked(std::move(all), &f);
+        if (f.nodes) invalid_.push_back(std::to_string(f.nodes) + " points of saves that did not finish");
     }
     // use order from the file times (ties: the shallower one counts as older)
     std::vector<NodeInfo*> order;
@@ -848,14 +964,18 @@ bool Store::write_state_locked(const Id128& node, int64_t pos, const Id128& pref
     WriteOptions wo{opt_.durable, opt_.min_free_bytes, opt_.fault};
     uint64_t bytes = 0;
     if (!write_file(dir_, "n-" + node.hex() + ".st", FileKind::state, id_.hash, encode_state_meta(sm), geo_.state_bytes(),
-                    fill, bytes, err, e, wo)) return false;
+                    fill, bytes, err, e, wo)) {
+        if (auto it = nodes_.find(node); it == nodes_.end() || !it->second.has_state) unlink_locked(node, ".st");   // as in add_node
+        return false;
+    }
+    stuck_.erase(path_of(node, ".st"));
     auto it = nodes_.find(node);
     if (it != nodes_.end()) { it->second.has_state = true; it->second.state_bytes = bytes; }
     return true;
 }
 
 bool Store::add_node(const Id128& parent, int64_t pos0, const int32_t* all_tokens, int64_t pos1, NodeKind kind,
-                     const PayloadFn& kv_fill, const PayloadFn* state_fill, Id128& out, std::string& err, Error* e) {
+                     const PayloadFn& kv_fill, const PayloadFn* state_fill, Id128& out, std::string& err, Error* e, const Owner& who) {
     std::unique_lock<std::mutex> l(mu_);
     set_err(e, Error::invalid);
     if (dir_.empty()) { err = "checkpoint store: not open"; return false; }
@@ -887,6 +1007,7 @@ bool Store::add_node(const Id128& parent, int64_t pos0, const int32_t* all_token
     out = m.id;
     auto it = nodes_.find(m.id);
     if (it != nodes_.end()) {   // same prefix cut the same way: already saved
+        mark_locked(it->second, who);
         if (state_fill && !it->second.has_state) return write_state_locked(m.id, pos1, m.prefix, *state_fill, err, e);
         set_err(e, Error::none);
         return true;
@@ -902,14 +1023,19 @@ bool Store::add_node(const Id128& parent, int64_t pos0, const int32_t* all_token
                                   geo_.kv_payload_bytes(pos1 - pos0), kv_fill, bytes, err, e, wo);
     l.lock();
     if (!parent.zero()) busy_.erase(busy_.find(parent));
-    if (!wrote) return false;
+    if (!wrote) {   // it can be there all the same, when only the folder could not be flushed
+        if (!nodes_.count(m.id)) unlink_locked(m.id, ".kv");
+        return false;
+    }
+    stuck_.erase(path_of(m.id, ".kv"));   // one with the same name that could not be removed: replaced
     if (!parent.zero() && !nodes_.count(parent)) {
-        ::unlink(path_of(m.id, ".kv").c_str());
+        unlink_locked(m.id, ".kv");
         set_err(e, Error::invalid);
         err = "checkpoint store: the parent was removed during the save";
         return false;
     }
     if (nodes_.count(m.id)) {   // another save of the same node finished first (same bytes by construction)
+        mark_locked(nodes_.at(m.id), who);
         if (state_fill && !nodes_.at(m.id).has_state) return write_state_locked(m.id, pos1, m.prefix, *state_fill, err, e);
         set_err(e, Error::none);
         return true;
@@ -923,8 +1049,117 @@ bool Store::add_node(const Id128& parent, int64_t pos0, const int32_t* all_token
     nodes_.emplace(id, std::move(ni));
     by_pos1_.emplace(pos1, id);
     if (!parent.zero()) nodes_.at(parent).children.push_back(id);
+    mark_locked(nodes_.at(id), who);
     if (state_fill) return write_state_locked(id, pos1, nodes_.at(id).meta.prefix, *state_fill, err, e);
     set_err(e, Error::none);
+    return true;
+}
+
+// ---- whose they are
+
+bool Store::marked_below_locked(const Id128& node, const Owner& who) const {
+    const auto it = marks_.find(who);
+    if (it == marks_.end()) return false;
+    for (const auto& n : it->second)
+        for (Id128 c = n; !c.zero(); c = nodes_.at(c).meta.parent) if (c == node) return true;
+    return false;
+}
+
+void Store::unmark_locked(NodeInfo& ni, const Owner& who) {
+    ni.marks.erase(std::remove(ni.marks.begin(), ni.marks.end(), who), ni.marks.end());
+    if (auto it = marks_.find(who); it != marks_.end()) {
+        it->second.erase(ni.meta.id);
+        if (it->second.empty()) marks_.erase(it);
+    }
+}
+
+void Store::mark_locked(NodeInfo& ni, const Owner& who) {
+    const Id128 id = ni.meta.id;
+    if (std::find(ni.marks.begin(), ni.marks.end(), who) != ni.marks.end() || (!who.zero() && marked_below_locked(id, who))) return;
+    ni.marks.push_back(who);
+    if (!who.zero()) marks_[who].insert(id);
+    if (ni.marks.size() > kMaxMarks) unmark_locked(ni, Owner(ni.marks.front()));
+    write_marks_locked(id);
+    for (Id128 c = ni.meta.parent; !c.zero();) {   // said here now, and no longer above
+        NodeInfo& up = nodes_.at(c);
+        if (std::find(up.marks.begin(), up.marks.end(), who) != up.marks.end()) {
+            unmark_locked(up, who);
+            write_marks_locked(c);
+        }
+        c = up.meta.parent;
+    }
+}
+
+bool Store::mark(const Id128& node, const Owner& who) {
+    std::lock_guard<std::mutex> l(mu_);
+    auto it = nodes_.find(node);
+    if (it == nodes_.end()) return false;
+    mark_locked(it->second, who);
+    return true;
+}
+
+// Written beside and renamed. When that fails the old file goes: too few marks only mean that a node is removed too early.
+void Store::write_marks_locked(const Id128& node, bool durable) {
+    const auto it = nodes_.find(node);
+    const std::string path = path_of(node, ".ow"), tmp = dir_ + "/.n-" + node.hex() + ".ow.tmp";
+    bool ok = false;
+    if (it != nodes_.end() && !it->second.marks.empty() && !(opt_.fault && opt_.fault("mark"))) {
+        const std::vector<uint8_t> b = encode_marks(node, it->second.marks);
+        const int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600);
+        if (fd >= 0) {
+            ok = ::write(fd, b.data(), b.size()) == (ssize_t)b.size() && (!durable || !opt_.durable || ::fsync(fd) == 0);
+            ok = ::close(fd) == 0 && ok;
+            ok = ok && ::rename(tmp.c_str(), path.c_str()) == 0;
+            if (!ok) ::unlink(tmp.c_str());
+        }
+    }
+    if (!ok) ok = !(opt_.fault && opt_.fault("unlink")) && (::unlink(path.c_str()) == 0 || errno == ENOENT);
+    if (ok) { unsaid_.erase(node); stuck_.erase(path); }
+    else unsaid_.insert(node);
+}
+
+void Store::unlink_locked(const Id128& node, const char* ext) {
+    const std::string p = path_of(node, ext);
+    if ((opt_.fault && opt_.fault("unlink")) || (::unlink(p.c_str()) != 0 && errno != ENOENT)) stuck_.insert(p);
+}
+
+void Store::remove_bare_locked(std::vector<Id128> at, Forgotten* out) {
+    while (!at.empty()) {
+        const Id128 id = at.back();
+        at.pop_back();
+        const auto it = nodes_.find(id);
+        if (it == nodes_.end() || !it->second.marks.empty() || !it->second.children.empty() || busy_.count(id)) continue;
+        const Id128 parent = it->second.meta.parent;
+        if (out) { ++out->nodes; out->bytes += it->second.kv_bytes + it->second.state_bytes; }
+        remove_locked(id);
+        if (!parent.zero()) at.push_back(parent);
+    }
+}
+
+bool Store::forget(const Owner& who, Forgotten& out, std::string& err) {
+    std::lock_guard<std::mutex> l(mu_);
+    out = {};
+    if (dir_.empty()) return true;
+    if (who.zero()) { err = "checkpoint store: nobody's can't be forgotten"; return false; }
+    if (!busy_.empty()) { err = "checkpoint store: something is being saved"; return false; }
+    // What went wrong before, first.
+    for (auto it = stuck_.begin(); it != stuck_.end();) {
+        if (!(opt_.fault && opt_.fault("unlink")) && (::unlink(it->c_str()) == 0 || errno == ENOENT)) it = stuck_.erase(it);
+        else ++it;
+    }
+    std::vector<Id128> at;
+    if (auto it = marks_.find(who); it != marks_.end()) at.assign(it->second.begin(), it->second.end());
+    for (const auto& id : at) unmark_locked(nodes_.at(id), who);
+    std::set<Id128> say(at.begin(), at.end());
+    remove_bare_locked(std::move(at), &out);
+    say.insert(unsaid_.begin(), unsaid_.end());
+    for (const auto& id : say) if (nodes_.count(id)) write_marks_locked(id, true);
+    for (auto it = unsaid_.begin(); it != unsaid_.end();) it = nodes_.count(*it) ? std::next(it) : unsaid_.erase(it);
+    if (opt_.durable && !sync_dir(dir_)) { err = "checkpoint store: the folder could not be flushed"; return false; }
+    if (!stuck_.empty() || !unsaid_.empty()) {
+        err = "checkpoint store: " + std::to_string(stuck_.size() + unsaid_.size()) + " files could not be removed or written";
+        return false;
+    }
     return true;
 }
 
@@ -1069,10 +1304,28 @@ void Store::remove_locked(Id128 id) {   // by value: callers may pass a referenc
     const std::vector<Id128> kids = it->second.children;
     for (const auto& c : kids) remove_locked(c);   // children first: a crash leaves no node without its parent
     it = nodes_.find(id);
-    ::unlink(path_of(id, ".st").c_str());
-    ::unlink(path_of(id, ".pn").c_str());
-    ::unlink(path_of(id, ".kv").c_str());
     const Id128 parent = it->second.meta.parent;
+    if (!it->second.marks.empty()) {   // those that end here still use what is above: said there first
+        const std::vector<Owner> marks = it->second.marks;
+        for (const auto& o : marks) unmark_locked(it->second, o);
+        if (auto p = nodes_.find(parent); !parent.zero() && p != nodes_.end()) {
+            auto& up = p->second.marks;
+            const size_t had = up.size();
+            for (const auto& o : marks) {
+                if (std::find(up.begin(), up.end(), o) != up.end() || (!o.zero() && marked_below_locked(parent, o))) continue;
+                up.push_back(o);
+                if (!o.zero()) marks_[o].insert(parent);
+            }
+            const bool more = up.size() != had;
+            while (up.size() > kMaxMarks) unmark_locked(p->second, Owner(up.front()));
+            if (more) write_marks_locked(parent);
+        }
+    }
+    unlink_locked(id, ".st");
+    unlink_locked(id, ".pn");
+    unlink_locked(id, ".kv");
+    unlink_locked(id, ".ow");   // last: with the mark a node that is still there is still somebody's
+    unsaid_.erase(id);
     const int64_t pos1 = it->second.meta.pos1;
     for (auto r = by_pos1_.equal_range(pos1); r.first != r.second; ++r.first) {
         if (r.first->second == id) { by_pos1_.erase(r.first); break; }
@@ -1532,6 +1785,27 @@ void Saver::wait_slot_rows(int slot, int64_t row) {
     });
 }
 
+void Saver::drop(const Owner& who) {
+    std::unique_lock<std::mutex> l(m_);
+    for (auto it = q_.begin(); it != q_.end();) {
+        if (it->who != who) { ++it; continue; }
+        if (it->buf >= 0) buf_free_[(size_t)it->buf] = true;
+        --pending_[it->slot];
+        it = q_.erase(it);
+    }
+    if (run_slot_ >= 0 && run_who_ == who) {
+        break_off_ = true;
+        cv_.wait(l, [&] { return run_slot_ < 0 || run_who_ != who; });
+    }
+    l.unlock();
+    cv_.notify_all();
+}
+
+void Saver::wipe_buffers() {
+    std::lock_guard<std::mutex> l(m_);
+    for (size_t i = 0; i < bufs_.size(); ++i) if (buf_free_[i]) std::memset(bufs_[i], 0, (size_t)geo_.state_bytes());
+}
+
 void Saver::wait_idle() {
     std::unique_lock<std::mutex> l(m_);
     cv_.wait(l, [&] { for (const auto& [s, n] : pending_) if (n) return false; return true; });
@@ -1570,13 +1844,16 @@ void Saver::run() {
             q_.pop_front();
             run_slot_ = j.slot;
             run_pos_ = (int64_t)j.tokens.size();
+            run_who_ = j.who;
+            break_off_ = false;
         }
         std::string err;
         const auto t0 = std::chrono::steady_clock::now();
-        bool ok;
+        bool ok, broken_off;
         {
             std::lock_guard<std::mutex> io(io_);
-            ok = save(j, err);
+            ok = !break_off_ && save(j, err);
+            broken_off = !ok && break_off_;
         }
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         {
@@ -1585,9 +1862,9 @@ void Saver::run() {
             --pending_[j.slot];
             run_slot_ = -1;
             st_.write_ms += ms;
-            if (!ok) { ++st_.failed; st_.last_error = err; }
+            if (!ok && !broken_off) { ++st_.failed; st_.last_error = err; }
         }
-        if (!ok) std::fprintf(stderr, "[ckpt] save at %zu failed: %s\n", j.tokens.size(), err.c_str());
+        if (!ok && !broken_off) std::fprintf(stderr, "[ckpt] save at %zu failed: %s\n", j.tokens.size(), err.c_str());
         cv_.notify_all();
     }
 }
@@ -1603,6 +1880,10 @@ bool Saver::save(SaveJob& j, std::string& err) {
         std::memcpy(dst, src + off, n);
         return true;
     };
+    const RowSource rows_of = [this, &j](int l, int p, int64_t r0, int64_t n, void* dst, std::string& er) {
+        if (break_off_) { er = "forgotten"; return false; }
+        return j.rows(l, p, r0, n, dst, er);
+    };
     Error e = Error::none;
     bool ok = false;
     bool wrote_node = false, wrote_state = false;
@@ -1612,12 +1893,13 @@ bool Saver::save(SaveJob& j, std::string& err) {
         const Match m = store_.find(j.tokens.data(), pos, pos);
         if (m.pos == pos) {
             out = m.node;
+            store_.mark(out, j.who);
             if (m.state_pos == pos) { ok = true; break; }
             ok = store_.add_state(m.node, state, err, &e);
             wrote_state = ok;
         } else {
             ok = store_.add_node(m.node, m.pos, j.tokens.data(), pos, j.kind,
-                                 kv_payload_from_rows(geo_, m.pos, pos, j.rows), &state, out, err, &e);
+                                 kv_payload_from_rows(geo_, m.pos, pos, rows_of), &state, out, err, &e, j.who);
             wrote_node = wrote_state = ok;
             rows = pos - m.pos;
         }
