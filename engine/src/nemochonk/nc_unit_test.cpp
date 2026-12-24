@@ -2331,6 +2331,31 @@ static double ut_total_variation(const std::vector<double>& p, const std::vector
     return 0.5 * tv;
 }
 
+// Broken scores (not a number, infinite) are never drawn, wherever they are, and don't change the chances of the others.
+static bool test_sampling_broken_scores() {
+    const int V = 1000;
+    const float nan = std::numeric_limits<float>::quiet_NaN(), inf = std::numeric_limits<float>::infinity();
+    std::vector<float> lg((size_t)V, -20.0f);
+    lg[7] = 5.0f; lg[8] = 4.0f; lg[900] = 3.0f;
+    const std::vector<float> good = lg;
+    lg[0] = nan; lg[1] = inf; lg[2] = -inf; lg[500] = nan; lg[999] = inf;
+    bool ok = nc_argmax_logits(lg.data(), V) == 7;
+    for (const NcSamplingParams sp : {NcSamplingParams{1.0f, 1.0f, 0.005f, 0}, NcSamplingParams{1.0f, 0.95f, 0.0f, 50}, NcSamplingParams{0.0f, 1.0f, 0.005f, 0}}) {
+        NcSamplingDist a, b;
+        nc_sampling_dist(lg.data(), V, sp, a);
+        nc_sampling_dist(good.data(), V, sp, b);
+        ok &= a.ids.size() <= b.ids.size() && std::isfinite(a.total) && a.total > 0.0;
+        for (size_t i = 0; i < std::min<size_t>(3, a.ids.size()); ++i) ok &= a.ids[i] == b.ids[i] && std::fabs(a.w[i] - b.w[i]) < 1e-6;
+        for (int id : a.ids) ok &= id > 2 && id != 500 && id != 999;
+    }
+    const std::vector<float> none((size_t)V, nan);   // nothing usable: some token, and no endless loop or crash
+    NcSamplingDist d;
+    nc_sampling_dist(none.data(), V, {1.0f, 1.0f, 0.005f, 0}, d);
+    ok &= d.greedy && d.ids.size() == 1 && d.ids[0] == 0;
+    std::printf("[%s] sampling: broken scores are never drawn\n", ok ? "PASS" : "FAIL");
+    return ok;
+}
+
 static bool test_mtp_spec_sampling_single_step() {
     const int V = 64;
     const long N = 400000;
@@ -3970,6 +3995,7 @@ int main() {
     ok &= test_dsa_indexer_tc_parity() && test_dsa_indexer_tc_parity(64, 393216) && test_dsa_indexer_tc_parity(40, 3000);
     ok &= test_dense_bf16_prefill_cache();
     ok &= test_dsa_kv_quant_parity();
+    ok &= test_sampling_broken_scores();
     ok &= test_mtp_spec_sampling_single_step();
     ok &= test_mtp_spec_sampling_chain();
     ok &= test_tekken_consecutive_turns();

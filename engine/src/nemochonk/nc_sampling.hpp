@@ -11,6 +11,7 @@
 #pragma once
 
 #include <algorithm>
+#include <cfloat>
 #include <cmath>
 #include <random>
 #include <utility>
@@ -33,9 +34,11 @@ struct NcSamplingDist {
     bool greedy = false;   // deterministic ids[0]: temperature <= 0, or no candidate survived the min_p cut
 };
 
+// Scores that are not a number or infinite never win and are never drawn, as on the GPU (compare Strata 04fead52, ncx_sample).
 inline int nc_argmax_logits(const float* logits, int V) {
     int best = 0;
-    for (int i = 1; i < V; ++i) if (logits[i] > logits[best]) best = i;
+    float bv = -FLT_MAX;
+    for (int i = 0; i < V; ++i) if (logits[i] > bv && logits[i] <= FLT_MAX) { bv = logits[i]; best = i; }
     return best;
 }
 
@@ -52,17 +55,17 @@ inline void nc_sampling_dist(const float* logits, int V, const NcSamplingParams&
     };
     if (sp.temp <= 0.0f) { set_greedy(); return; }
 
-    float max_l = logits[0];
-    for (int i = 1; i < V; ++i) if (logits[i] > max_l) max_l = logits[i];
+    const float max_l = logits[nc_argmax_logits(logits, V)];
+    if (!(max_l >= -FLT_MAX && max_l <= FLT_MAX)) { set_greedy(); return; }   // no usable score at all
     const float inv_t = 1.0f / sp.temp;
 
     // Pre-filter candidates using min_p in log-space for fast O(V) sampling over the 262k vocab
-    float min_logit_cut = -1e30f;
+    float min_logit_cut = -FLT_MAX;
     if (sp.min_p > 0.0f && sp.min_p < 1.0f) min_logit_cut = max_l + sp.temp * std::log(sp.min_p);
     std::vector<std::pair<float, int>> cands;
     cands.reserve(4096);
     for (int i = 0; i < V; ++i) {
-        if (logits[i] >= min_logit_cut) cands.push_back({logits[i], i});
+        if (logits[i] >= min_logit_cut && logits[i] <= FLT_MAX) cands.push_back({logits[i], i});
     }
     if (cands.empty()) { set_greedy(); return; }
 

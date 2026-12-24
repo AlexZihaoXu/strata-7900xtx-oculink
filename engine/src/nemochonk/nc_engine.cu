@@ -7031,12 +7031,11 @@ bool NcEngine::sample_row(int row, const NcSamplingParams& sp, uint64_t rng_seed
         std::vector<float> logits((size_t)V);
         NC_CUDA_CHECK(cudaMemcpyAsync(logits.data(), scores, (size_t)V * sizeof(float), cudaMemcpyDeviceToHost, gl.stream));
         NC_CUDA_CHECK(cudaStreamSynchronize(gl.stream));
-        float max_l = logits[0];
-        for (int i = 1; i < V; ++i) if (logits[(size_t)i] > max_l) max_l = logits[(size_t)i];
-        float cut = (min_p > 0.0f && min_p < 1.0f) ? (max_l + temp * std::log(min_p)) : -1e30f;
+        const float max_l = logits[(size_t)nc_argmax_logits(logits.data(), V)];
+        const float cut = (min_p > 0.0f && min_p < 1.0f) ? (max_l + temp * std::log(min_p)) : -FLT_MAX;
         cands.reserve(4096);
         for (int i = 0; i < V; ++i) {
-            if (logits[(size_t)i] >= cut) cands.push_back({logits[(size_t)i], i});
+            if (logits[(size_t)i] >= cut && logits[(size_t)i] <= FLT_MAX) cands.push_back({logits[(size_t)i], i});
         }
     }
 
