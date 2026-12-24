@@ -1,3 +1,10 @@
+> [!NOTE]
+> **This is a modified copy of [Strata](https://github.com/Niko1221/Strata) v0.2.35, not the original.** It is tuned for one machine: a Radeon RX 7900 XTX connected over OCuLink, running NemoChonk Nano 95B-A7B on Linux with ROCm. Only `engine/src/nemochonk` is changed, and nothing else is tested here.
+>
+> What is different: faster reading and writing on this card, up to four conversations at once in slots of different sizes, replies that can pause and go on, conversations saved on disk and forgotten on request, images, and tool calls sent while they are written. The tags (`2026.12.x-nemochonk`) are the versions in use.
+>
+> For anything else, use the original: its installers, releases, help and support links below belong to that project and its author. Please don't report problems of this copy there. MIT license, as the original.
+
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="app/host/public/brand/strata-lockup-dark.svg">
