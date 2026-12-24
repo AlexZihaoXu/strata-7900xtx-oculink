@@ -9,6 +9,7 @@
 #include "nc_kernels.cuh"
 #include "nc_safetensors.hpp"
 #include "nc_sampling.hpp"
+#include "nc_keep.hpp"
 
 #include <cublas_v2.h>
 #include <cuda_bf16.h>
@@ -335,7 +336,11 @@ public:
     // Reuse the longest matching KV+GDP prefix for `token_ids[0..prompt_len)` (always leaving >= 1
     // token to evaluate for logits). Restores GDP state from a checkpoint if needed, or resets to 0.
     // Returns the number of reused prefix tokens P in [0, max(0, prompt_len - 1)].
-    int reuse_prefix(const int* token_ids, int prompt_len, std::string& err);
+    // `who`: whose conversation it is; its save points and what it leaves in the slot are that one's.
+    int reuse_prefix(const int* token_ids, int prompt_len, std::string& err, const NcKeepId& who = {});
+    // The conversation was deleted: nothing that only it had stays, on disk (durably), in the slots' rows, or in RAM. None of
+    // its requests may be running. In a turn of its own, like all else. False: something may still be there; call it again.
+    bool forget(const NcKeepId& who, std::string& err);
     // How many of the last call's reused tokens were loaded from disk; the others were still in the slot.
     int reused_from_disk() const { return reused_from_disk_; }
 
@@ -422,6 +427,9 @@ public:
         chunk_gap_ = std::move(chunk_gap);
     }
 
+    // Asked between two chunks of a prompt: true ends it there with an error ("stopped"). other_work must not be 0 then.
+    void set_stop_hook(std::function<bool()> stop) { stop_ = std::move(stop); }
+
     const NcConfig& config() const { return cfg_; }
     const NcPlacementSummary& placement() const { return placement_; }
     const NcStats& stats() const { return stats_; }
@@ -452,6 +460,9 @@ private:
     void ckpt_point(int slot, int kind, bool wait_buffer = false);
     void ckpt_flush(int slot);   // saves the slot's paused reply if that is still to be done
     void ckpt_wait(int slot);
+    int reuse_prefix_impl(const int* token_ids, int prompt_len, std::string& err);
+    // Overwrites the slot's rows behind its conversation (all: the conversation, too), and forgets what else it has of others.
+    bool wipe_slot(int slot, bool all);
     // Loads the deepest saved prefix of the prompt into the selected slot when it is at least `min_gain` tokens past
     // `have`. Returns the restored position, 0 when nothing was loaded, -1 when the slot's state is now unusable.
     int ckpt_restore(const int* ids, int max_match, int have, std::string& err);
@@ -469,6 +480,7 @@ private:
     int active_slot_ = 0;
     std::function<int(int)> other_work_;
     std::function<void()> chunk_gap_;
+    std::function<bool()> stop_;
 };
 
 

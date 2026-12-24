@@ -1514,6 +1514,7 @@ struct NcEngine::Impl {
         std::vector<NcImageRows> image_rows;
     };
     std::vector<SlotState> parked;
+    std::vector<NcSlotTrace> trace;   // whose text each slot holds
     // step_shared, while its pass runs: the conversations in it. 0 is the selected one (of[0] is null); n = 0: not shared.
     NcSharedRows<SlotState> share;
     int share_ctx[NC_MAX_SHARED] = {};   // how many tokens each one's slot has room for
@@ -5314,6 +5315,7 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         return false;
     }
     impl_->parked.resize((size_t)std::max(1, opts.slots));
+    impl_->trace.assign(impl_->parked.size(), {});
     for (size_t i = 1; i < impl_->parked.size(); ++i) {
         impl_->parked[i].gdp_states.resize((size_t)cfg_.num_gdp_layers);
         impl_->parked[i].dsa_caches.resize((size_t)cfg_.num_dsa_layers);
@@ -6254,6 +6256,8 @@ bool NcEngine::move_slot_here(int from, std::string& err) {
     P.cur_pos = 0;
     if (P.suffix_drafter) P.suffix_drafter->reset();
     P.suffix_synced_len = 0;
+    impl_->trace[(size_t)to].merge(impl_->trace[(size_t)from]);
+    impl_->trace[(size_t)from].begin({});   // its rows are still there
     if (impl_->ck) {
         impl_->ck->last_save[(size_t)to] = impl_->ck->last_save[(size_t)from];
         impl_->ck->last_save[(size_t)from] = 0;
@@ -6335,11 +6339,122 @@ bool NcEngine::save_prefix_checkpoint(int ckpt_kind) {
     return true;
 }
 
-int NcEngine::reuse_prefix(const int* token_ids, int prompt_len, std::string& err) {
+int NcEngine::reuse_prefix(const int* token_ids, int prompt_len, std::string& err, const NcKeepId& who) {
+    // The slot's paused reply goes on: nothing to save. For everything else it is saved now, before its rows or state change,
+    // and as the one whose it is.
+    if (!nc_reply_goes_on(active_tokens_, cur_pos_, token_ids, prompt_len)) ckpt_flush(active_slot_);
+    const bool many = impl_->trace[(size_t)active_slot_].begin(who);
+    const int r = reuse_prefix_impl(token_ids, prompt_len, err);
+    if (many && wipe_slot(active_slot_, false)) impl_->trace[(size_t)active_slot_].before.clear();
+    return r;
+}
+
+bool NcEngine::wipe_slot(int slot, bool all) {
+    const int back = active_slot_;
+    select_slot(slot);
+    auto* C = impl_->ck.get();
+    if (C && C->saver) {   // nothing reads what is overwritten
+        if (all) C->saver->wait_slot(slot);
+        else C->saver->wait_slot_rows(slot, cur_pos_);
+    }
+    auto blank = [](std::vector<int>& v, size_t from) {
+        for (volatile int* p = v.data() + std::min(from, v.size()); p != v.data() + v.size(); ++p) *p = 0;
+        if (v.size() > from) v.resize(from);
+    };
+    if (all) {
+        blank(active_tokens_, 0);
+        cur_pos_ = 0;
+        if (impl_->suffix_drafter) impl_->suffix_drafter->reset();
+        impl_->suffix_synced_len = 0;
+        impl_->image_rows.clear();
+        if (C && C->saver) { C->last_save[(size_t)slot] = 0; C->unsaved[(size_t)slot] = {}; }
+    }
+    const size_t keep = (size_t)cur_pos_;
+    auto& cps = impl_->checkpoints;   // those further on, or of another text
+    for (auto it = cps.begin(); it != cps.end();) {
+        if (!all && (size_t)it->pos <= keep && it->tokens.size() <= active_tokens_.size() &&
+            std::equal(it->tokens.begin(), it->tokens.end(), active_tokens_.begin())) { ++it; continue; }
+        blank(it->tokens, 0);
+        it = cps.erase(it);
+    }
+    blank(impl_->prefix_kv.kv_tokens, keep);
+    if (all) blank(impl_->prefix_kv.mtp_kv_tokens, 0);
+    bool ok = true;
+    const size_t kv_row = nc_kv_row_bytes(cfg_.head_dim, opts_.kv_type), idx_row = (size_t)cfg_.dsa_head_dim * sizeof(__nv_bfloat16);
+    for (const auto& bw : impl_->blocks) {
+        auto& g = impl_->gpus[(size_t)bw.gpu_slot];
+        cudaSetDevice(g.dev_id);
+        auto zero = [&](void* p, size_t from, size_t n) {
+            if (p && n) ok = cudaMemsetAsync(static_cast<uint8_t*>(p) + from, 0, n, g.stream) == cudaSuccess && ok;
+        };
+        if (bw.spec.mixer == MixerKind::GDP) {
+            if (!all) continue;
+            auto& gs = impl_->gdp_states[(size_t)bw.spec.gdp_idx];
+            zero(gs.q_conv, 0, (size_t)cfg_.gdp_q_dim() * 3 * 2);
+            zero(gs.k_conv, 0, (size_t)cfg_.gdp_k_dim() * 3 * 2);
+            zero(gs.v_conv, 0, (size_t)cfg_.gdp_v_dim() * 3 * 2);
+            zero(gs.ssm, 0, (size_t)cfg_.gdp_n_v_heads * cfg_.gdp_v_head_dim * cfg_.gdp_qk_head_dim * sizeof(float));
+        } else {
+            const size_t rows = (size_t)(opts_.elastic ? std::min(opts_.ctx_of(slot), g.kv_mapped_tokens) : opts_.ctx_of(slot));
+            if (rows <= keep) continue;
+            auto& dc = impl_->dsa_caches[(size_t)bw.spec.dsa_idx];
+            zero(dc.k_cache, keep * kv_row, (rows - keep) * kv_row);
+            zero(dc.v_cache, keep * kv_row, (rows - keep) * kv_row);
+            zero(dc.idx_k_cache, keep * idx_row, (rows - keep) * idx_row);
+        }
+    }
+    if (C && C->saver) {   // the snapshot of the slot's last save point, once it was copied out
+        auto& g = impl_->gpus[0];
+        cudaSetDevice(g.dev_id);
+        ok = cudaStreamWaitEvent(g.stream, C->snap_done[(size_t)slot], 0) == cudaSuccess &&
+             cudaMemsetAsync(C->snap[(size_t)slot], 0, (size_t)C->geo.state_bytes(), g.stream) == cudaSuccess && ok;
+    }
+    for (auto& g : impl_->gpus) {
+        cudaSetDevice(g.dev_id);
+        ok = cudaStreamSynchronize(g.stream) == cudaSuccess && ok;
+    }
+    select_slot(back);
+    return ok;
+}
+
+bool NcEngine::forget(const NcKeepId& who, std::string& err) {
+    if (who.zero()) { err = "no conversation"; return false; }
+    const auto t0 = std::chrono::steady_clock::now();
+    auto* C = impl_->ck && impl_->ck->saver ? impl_->ck.get() : nullptr;
+    const ckpt::Owner o{who.lo, who.hi};
+    if (C) {   // no save of it begins or ends from here on
+        for (size_t i = 0; i < impl_->trace.size(); ++i) if (impl_->trace[i].owner == who) C->unsaved[i] = {};
+        C->saver->drop(o);
+    }
+    int slots = 0;
+    bool ok = true;
+    for (int i = 0; i < (int)impl_->trace.size(); ++i) {
+        auto& t = impl_->trace[(size_t)i];
+        const bool all = t.owner == who;
+        if (!all && !t.had(who)) continue;
+        ++slots;
+        if (!wipe_slot(i, all)) { ok = false; err = "a slot could not be overwritten"; continue; }
+        if (all) t = {}; else t.before.clear();
+    }
+    ckpt::Forgotten f;
+    if (C) {
+        {
+            auto hold = C->saver->hold();
+            std::string e;
+            if (!C->store.forget(o, f, e)) { ok = false; err = e; }
+            if (C->stage) std::memset(C->stage, 0, C->stage_bytes);
+        }
+        C->saver->wipe_buffers();
+        for (auto* b : C->load_bufs) std::memset(b, 0, ckpt::kBlockBytes);   // loads only run in a turn, and end in it
+    }
+    std::fprintf(stderr, "[ckpt] forgot a conversation%s: %d points (%.1f MB), %d slots in %.1f ms\n", ok ? "" : " ONLY IN PART", f.nodes,
+                 (double)f.bytes / 1e6, slots, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+    return ok;
+}
+
+int NcEngine::reuse_prefix_impl(const int* token_ids, int prompt_len, std::string& err) {
     (void)err;
     reused_from_disk_ = 0;
-    // The slot's paused reply goes on: nothing to save. For everything else it is saved now, before its rows or state change.
-    if (!nc_reply_goes_on(active_tokens_, cur_pos_, token_ids, prompt_len)) ckpt_flush(active_slot_);
     if (!token_ids || prompt_len <= 1) {
         reset_state();
         return 0;
@@ -6487,6 +6602,8 @@ bool NcEngine::ckpt_open(std::string& err) {
             return 0;
         };
     }
+    // The stores of other builds and settings: nothing would ever be forgotten in them. STRATA_CKPT_KEEP_OTHERS=1 leaves them.
+    so.remove_others = nc_env_int("STRATA_CKPT_KEEP_OTHERS", 0) == 0;
     if (!C.store.open(opts_.ckpt_dir, C.id, C.geo, so, err)) { err = "--ckpt-dir: " + err; return false; }
     C.chunk = std::max(256, opts_.ckpt_chunk);
     C.verify = nc_env_int("STRATA_CKPT_VERIFY", 0) != 0;
@@ -6544,7 +6661,7 @@ bool NcEngine::ckpt_open(std::string& err) {
                      opts_.ckpt_pool_gib, opts_.ckpt_min_free_gib, C.chunk, opts_.ckpt_keep_turns, opts_.ckpt_messages, opts_.ckpt_per_doubling,
                      opts_.ckpt_max_back > 0 ? (" up to " + std::to_string(opts_.ckpt_max_back) + " tokens back").c_str() : "",
                      (unsigned long long)C.id.hash, C.id.text.c_str());
-        if (!bad.empty()) std::fprintf(stderr, "[ckpt] %zu files not used (damaged, other version or missing parent)\n", bad.size());
+        if (!bad.empty()) std::fprintf(stderr, "[ckpt] %zu files could not be used and were removed (damaged, or of a save that did not finish)\n", bad.size());
     }
     return true;
 }
@@ -6631,6 +6748,7 @@ void NcEngine::ckpt_point(int slot, int kind, bool wait_buffer) {
     ckpt::SaveJob j;
     j.slot = slot;
     j.kind = (ckpt::NodeKind)kind;
+    j.who = {impl_->trace[(size_t)slot].owner.lo, impl_->trace[(size_t)slot].owner.hi};
     j.buf = b;
     j.tokens.assign(toks.begin(), toks.begin() + pos);
     if (!ok) {
@@ -7117,6 +7235,7 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
     int planned = 0;   // the next chunk's size, when its experts are already being copied
     while (done < T) {
         const int others = other_work_ && !pr ? other_work_(T - done) : 0;
+        if (done > 0 && planned == 0 && stop_ && !pr && stop_()) { err = "stopped"; return false; }
         const int max_chunk = others == 2 ? std::min(opts_.max_chunk, shared_chunk) : opts_.max_chunk;
         int chunk = planned > 0 ? planned : nc_next_chunk(T - done, max_chunk);
         if (!impl_->ensure_kv_mapped(cur_pos_ + (pr ? r0 : chunk), cfg_, opts_, stats_, err)) return false;

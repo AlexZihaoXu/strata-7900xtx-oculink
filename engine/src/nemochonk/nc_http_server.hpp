@@ -728,6 +728,7 @@ inline int run_openai_http_server(NcEngine& engine,
 
     std::atomic<uint64_t> req_counter{0};
     NcTurns turns(engine);
+    NcKeepBook book;   // conversations that can be forgotten
 #ifndef _WIN32
     if (engine.ckpt_on()) save_at_sigterm(turns);
 #endif
@@ -742,6 +743,7 @@ inline int run_openai_http_server(NcEngine& engine,
         NcSamplingParams sp;
         std::vector<NcImage> images;
         std::vector<int> image_pos;
+        NcKeepId keep;             // whose it is
         uint64_t req_id = 0;       // of the first part: the reply and its tool calls keep their ids
         int64_t created_ts = 0;
         size_t bytes() const {
@@ -756,6 +758,8 @@ inline int run_openai_http_server(NcEngine& engine,
     static const char* const kNoSuchReply =
         "{\"error\":{\"message\":\"No paused reply with this resume_id: it is unknown, was already resumed, or has expired\","
         "\"type\":\"invalid_request_error\",\"code\":\"resume_not_found\"}}";
+    static const char* const kDeleted =
+        "{\"error\":{\"message\":\"This conversation was deleted\",\"type\":\"invalid_request_error\",\"code\":\"conversation_deleted\"}}";
     const NcReplyIds reply_ids{TekkenTokenizer::ID_EOS, TekkenTokenizer::ID_THINK, TekkenTokenizer::ID_THINK_END,
                                TekkenTokenizer::ID_TOOL_CALLS, TekkenTokenizer::ID_ARGS};
 
@@ -885,6 +889,7 @@ inline int run_openai_http_server(NcEngine& engine,
     // requests do not block each other; many more when requests can wait for a certain slot while others are free.
     auto serve_connections = [&]() {
     for (;;) {
+        NcKeepUse keep(book);      // before the slot: it's free when this ends
         NcSlotView eng(turns);
         sockaddr_in cli_addr{};
 #ifdef _WIN32
@@ -931,7 +936,7 @@ inline int run_openai_http_server(NcEngine& engine,
             uint64_t shared = 0, single = 0;
             turns.step_counts(shared, single);
             oss << "{\"status\":\"ok\",\"arch\":\"nemochonk\",\"model\":\"" << json_escape(model_id)
-                << "\",\"gpus\":" << pl.num_gpus
+                << "\",\"forget\":true,\"gpus\":" << pl.num_gpus
                 << ",\"peer_device\":" << opts.peer_device
                 << ",\"peer_direct\":" << opts.peer_direct_signal
                 << ",\"mtp\":" << (pl.mtp_loaded ? "true" : "false")
@@ -982,6 +987,29 @@ inline int run_openai_http_server(NcEngine& engine,
             continue;
         }
 
+        // A deleted conversation: its requests end, then nothing that only it had is left, on disk, in the slots or in RAM. 200
+        // also when nothing is known of it. Anything else: it isn't done, and has to be asked again.
+        const std::string conversations = "/v1/conversations/";
+        if (req.method == "DELETE" && req.path.rfind(conversations, 0) == 0) {
+            const std::string id = req.path.substr(conversations.size());
+            if (!nc_keep_id_ok(id)) {
+                send_json_response(cli, 400, "Bad Request", "{\"error\":{\"message\":\"Not a conversation's id\",\"type\":\"invalid_request_error\"}}", cors_hdrs);
+                nc_close_sock(cli);
+                continue;
+            }
+            const NcKeepId who = nc_keep_id(id);
+            book.bury(who);
+            turns.wake();
+            std::string why = "one of its requests is still ending";
+            const bool left = book.wait_left(who, std::chrono::seconds(20));
+            paused.drop_if([&](const Job& j) { return j.keep == who; });
+            const bool ok = left && turns.forget(who, why);
+            send_json_response(cli, ok ? 200 : left ? 500 : 503, ok ? "OK" : left ? "Internal Server Error" : "Service Unavailable",
+                               ok ? "{\"deleted\":true}" : "{\"error\":{\"message\":\"" + json_escape(why) + "\",\"type\":\"server_error\",\"code\":\"not_forgotten\"}}", cors_hdrs);
+            nc_close_sock(cli);
+            continue;
+        }
+
         if (req.method != "POST" || (req.path != "/v1/chat/completions" && req.path != "/chat/completions")) {
             send_json_response(cli, 404, "Not Found", "{\"error\":{\"message\":\"Not found\",\"type\":\"not_found\"}}", cors_hdrs);
             nc_close_sock(cli);
@@ -1003,6 +1031,8 @@ inline int run_openai_http_server(NcEngine& engine,
         //                     with {"queued":true,"slots":S,"waiting":W}: S slots would do, W requests wait for one of them.
         //                     It comes again every few seconds, and {"queued":false} when it has one. Errors after that are
         //                     events, too.
+        // keep: {"id": "..."} whose conversation it is (up to 128 of A-Z a-z 0-9 _ -), for DELETE /v1/conversations/{id}. A
+        //                     resumed reply is its first request's. 410 when it was deleted, also in the middle of a reply.
         const bool stream = jreq.get("stream") ? jreq.get("stream")->as_bool(false) : false;
         const JVal* jpause = jreq.get("pause_after");
         const JVal* jresume = jreq.get("resume_id");
@@ -1013,8 +1043,12 @@ inline int run_openai_http_server(NcEngine& engine,
         const int pause_after = jpause ? jpause->as_int(0) : 0;
         Job job;
         std::string bad;
+        const JVal* jkeep = jreq.get("keep");
+        if (jkeep && jkeep->type == JVal::Null) jkeep = nullptr;
+        const std::string keep_id = jkeep && jkeep->type == JVal::Obj && jkeep->get("id") ? jkeep->get("id")->as_str() : std::string();
         if (jpause && pause_after < 1) bad = "{\"error\":{\"message\":\"pause_after must be a whole number above 0\",\"type\":\"invalid_request_error\"}}";
         else if ((jpause || resumed) && !stream) bad = "{\"error\":{\"message\":\"pause_after and resume_id need stream: true\",\"type\":\"invalid_request_error\"}}";
+        else if (jkeep && !nc_keep_id_ok(keep_id)) bad = "{\"error\":{\"message\":\"keep.id must be 1 to 128 of A-Z a-z 0-9 _ -\",\"type\":\"invalid_request_error\"}}";
         else if (!resumed) bad = read_request(jreq, job);
         if (!bad.empty()) {
             send_json_response(cli, 400, "Bad Request", bad, cors_hdrs);
@@ -1026,6 +1060,13 @@ inline int run_openai_http_server(NcEngine& engine,
             nc_close_sock(cli);
             continue;
         }
+        if (!resumed && jkeep) job.keep = nc_keep_id(keep_id);
+        if (!keep.enter(job.keep)) {
+            send_json_response(cli, 410, "Gone", kDeleted, cors_hdrs);
+            nc_close_sock(cli);
+            continue;
+        }
+        eng.set_keep(job.keep, keep.flag());
         if (!resumed) {
             job.req_id = ++req_counter;
             job.created_ts = std::chrono::duration_cast<std::chrono::seconds>(
@@ -1059,7 +1100,8 @@ inline int run_openai_http_server(NcEngine& engine,
                 cors_hdrs +
                 "Connection: close\r\n\r\n");
         };
-        auto fail = [&](int status, const char* reason, const std::string& body) {
+        auto fail = [&](int status, const char* reason, std::string body) {
+            if (keep.gone()) { status = 410; reason = "Gone"; body = kDeleted; }
             if (sse_open) send_str(cli, "data: " + body + "\n\n");
             else send_json_response(cli, status, reason, body, cors_hdrs);
         };
@@ -1078,7 +1120,8 @@ inline int run_openai_http_server(NcEngine& engine,
             return NcSlotAsk{n, std::min(rest, slot_room), std::min(rest, stay)};
         };
         const int cache_n = eng.reuse_prefix(prompt_ids.data(), ask_for((int)prompt_ids.size(), resumed ? 64 : 1024), err, turn_n, on_wait);
-        if (cache_n == -2) {   // the client went away while it waited
+        if (cache_n == -2) {   // the client went away while it waited, or the conversation was deleted
+            if (keep.gone()) fail(410, "Gone", kDeleted);
             nc_close_sock(cli);
             continue;
         }
@@ -1264,6 +1307,7 @@ inline int run_openai_http_server(NcEngine& engine,
         const int gen_before = (int)job.state.written.size();
         NcReply reply(job.state, reply_ids, [&](int tid) { return tok.decode_token(tid, false); }, std::move(sink));
         auto step = [&](int last, std::vector<int>& out) -> bool {
+            if (keep.gone()) return false;
             if ((pl.mtp_loaded || opts.lookup_min_match > 0) && (temp <= 0.0f || opts.mtp_sample)) {
                 const bool ok = temp <= 0.0f ? eng.step_mtp_greedy(last, opts.mtp_depth, out, err)
                                              : eng.step_mtp_sample(last, opts.mtp_depth, job.sp, rng, out, err);
@@ -1324,6 +1368,13 @@ inline int run_openai_http_server(NcEngine& engine,
                     waited_ms += eng.waited_ms();
                 }
             }
+        }
+        if (keep.gone()) {   // nothing of it is saved any more
+            eng.close();
+            if (!resume_id.empty()) paused.drop(resume_id);
+            fail(410, "Gone", kDeleted);
+            nc_close_sock(cli);
+            continue;
         }
         if (!moved_ok) {
             std::fprintf(stderr, "[nc-http] #%llu could not go on in a larger slot: %s\n", (unsigned long long)req_id, err.empty() ? "the client went away" : err.c_str());

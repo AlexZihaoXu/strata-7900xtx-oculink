@@ -3,12 +3,14 @@
 cut into parts, moved to larger slots, loaded and read again, must give the same text as each alone and uncut in one big slot.
 
     nc_slots_http_test.py nc_pretend_server MODEL.gguf [conversations] [seed]"""
-import base64, http.client, json, random, socket, subprocess, sys, threading, time
+import atexit, base64, http.client, json, os, random, shutil, socket, subprocess, sys, tempfile, threading, time
 from concurrent.futures import ThreadPoolExecutor
 
 binary, model = sys.argv[1], sys.argv[2]
 count, seed = int((sys.argv + ["60"])[3]) if len(sys.argv) > 3 else 60, int(sys.argv[4]) if len(sys.argv) > 4 else 1
 SIZES = [700, 700, 1500, 6000]
+HOME = tempfile.mkdtemp(prefix="nc-http-")
+atexit.register(shutil.rmtree, HOME, True)
 
 
 def port():
@@ -18,10 +20,11 @@ def port():
 
 
 class Server:
-    def __init__(self, *args):
+    def __init__(self, *args, dir=None):
         self.port = port()
+        self.dir = dir or f"{HOME}/{self.port}"
         self.log = open(f"/tmp/nc-pretend-{self.port}.log", "wb+")
-        self.p = subprocess.Popen([binary, "--model", model, "--port", str(self.port), "--served-model-name", "m", *args], stderr=self.log, stdout=self.log)
+        self.p = subprocess.Popen([binary, "--model", model, "--port", str(self.port), "--served-model-name", "m", "--ckpt-dir", self.dir, *args], stderr=self.log, stdout=self.log)
         for _ in range(200):
             try:
                 return self.health() and None
@@ -65,6 +68,19 @@ class Server:
                 out[1], out[2], out[3] = ch["finish_reason"], ch.get("resume_id"), e["usage"]["completion_tokens"]
         return out
 
+    def files(self):
+        """What is in the store, without the note that says which one it is."""
+        return [f for d, _, fs in os.walk(self.dir) for f in fs if f not in (".lock", "identity.txt")]
+
+    def ask(self, method, path, body=None):
+        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=60)
+        c.request(method, path, body and json.dumps(body), {"Content-Type": "application/json"})
+        r = c.getresponse()
+        return r.status, json.loads(r.read() or b"null")
+
+    def forget(self, keep):
+        return self.ask("DELETE", "/v1/conversations/" + keep)[0]
+
     def whole(self, body):
         c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=300)
         c.request("POST", "/v1/chat/completions", json.dumps(body), {"Content-Type": "application/json"})
@@ -75,9 +91,11 @@ class Server:
         m = e["choices"][0]
         return [(m["message"].get("reasoning_content") or "") + (m["message"]["content"] or ""), m["finish_reason"], None, e["usage"]["completion_tokens"]]
 
-    def say(self, messages, max_tokens, slice_=0, stream=True, seen=None, parts=None):
+    def say(self, messages, max_tokens, slice_=0, stream=True, seen=None, parts=None, keep=None):
         seen = [] if seen is None else seen
         body = {"model": "m", "messages": messages, "max_tokens": max_tokens, "reasoning_effort": "none", "stream": stream}
+        if keep:
+            body["keep"] = {"id": keep}
         if not stream:
             return self.whole(body)[:2]
         if slice_:
@@ -139,11 +157,11 @@ def conversation(k):
     return turns
 
 
-def play(server, turns, cut, seen=None):
+def play(server, turns, cut, seen=None, keep=None):
     messages, out = [], []
     for content, most, slice_, stream in turns:
         messages.append({"role": "user", "content": content})
-        text, finish = server.say(messages, most, slice_ if cut else 0, stream if cut else True, seen)
+        text, finish = server.say(messages, most, slice_ if cut else 0, stream if cut else True, seen, keep=keep)
         out.append((text, finish))
         messages.append({"role": "assistant", "content": text})
     return out
@@ -246,6 +264,70 @@ for at_once in (1, 4, 7):
     written = sum(len(t) for c in b for t, _ in c)
     check(f"{at_once} at once, {written} tokens: {before} save points before, {after} now", a == b and after <= (4 * at_once if at_once <= 4 else before))
 check("SIGTERM saves what is paused and ends the program as before", end[0] == -15 and end[1] < 5 and "all is saved" in end[2][-1], end)
+
+# Deleted conversations: at any moment, whatever they are doing; the others don't notice, and nothing of them is left.
+for name, args in {"": [], ", a store that is always full": ["--ckpt-pool", "900000"], ", with guesses": ["--lookup", "3"]}.items():
+    s = Server("--slot-ctx", ",".join(map(str, SIZES)), "--step-us", "40", "--ckpt-chunk", "200", *args)
+    done, errors, told, went = {}, [], [], []
+    some = min(count, 40)
+    victims = set(random.Random(seed + 1).sample(range(some), some // 3))
+
+    def one(k):
+        try:
+            done[k] = play(s, plans[k], True, [], keep=f"chat-{k}")
+        except Exception as e:  # noqa: BLE001
+            (told if k in victims and "conversation_deleted" in repr(e) else went if k in victims and "resume_not_found" in repr(e) else errors).append((k, repr(e)[:200]))
+
+    def deleter(k):
+        time.sleep(random.random() * 1.5)
+        a = time.time()
+        codes.append((s.forget(f"chat-{k}"), time.time() - a))
+
+    codes = []
+    with ThreadPoolExecutor(20) as pool:
+        for j in [pool.submit(one, k) for k in range(some)] + [pool.submit(deleter, k) for k in victims]:
+            j.result()
+    others = [k for k in range(some) if k not in victims]
+    check(f"{len(victims)} of {some} deleted at any moment{name}: the others as alone", all(done.get(k) == alone[k] for k in others) and not errors, (errors[:2], f"{len(told)} were told, {len(went)} found their pause gone, longest {max(t for _, t in codes):.2f} s"))
+    check("  each deletion says it is done", all(c == 200 for c, _ in codes), codes[:3])
+    late = [s.ask("POST", "/v1/chat/completions", {"model": "m", "messages": [{"role": "user", "content": "late"}], "max_tokens": 5, "keep": {"id": f"chat-{k}"}})[0] for k in list(victims)[:3]]
+    check("  a request that comes after it is refused", late == [410] * len(late), late)
+    left = len(s.files())
+    codes = [s.forget(f"chat-{k}") for k in others]
+    h = s.health()
+    check("  when all are deleted nothing is left: files, pauses, slots", left > 0 and set(codes) == {200} and s.files() == [] and h["paused"] == 0 and all(x["tokens"] == 0 for x in h["slot_list"]), (left, s.files()[:3], h["paused"], h["slot_list"]))
+    alive, bad = s.stop()
+    check("  no error in the engine", alive and not bad, bad[:3])
+
+s = Server("--slot-ctx", ",".join(map(str, SIZES)), "--step-us", "40")
+hello = [{"role": "user", "content": "one " + words(100)}]
+check("the capability is there", s.health().get("forget") is True)
+bad = [s.ask("POST", "/v1/chat/completions", {"model": "m", "messages": hello, "keep": k})[0] for k in ({}, {"id": ""}, {"id": "a b"}, {"id": "x" * 129}, "x", {"id": 5})]
+check("an id of another shape is refused", bad == [400] * 6 and s.forget("a%20b") == 400 and s.forget("") == 400, bad)
+check("one that nobody knows is forgotten", s.forget("nobody") == 200)
+t, finish, rid, _ = s.part({"model": "m", "messages": hello, "max_tokens": 900, "reasoning_effort": "none", "stream": True, "pause_after": 20, "keep": {"id": "p"}}, [])
+whole_text = s.say(hello, 60, 7)
+check("a paused reply of a deleted one can't be resumed", finish == "paused" and s.forget("p") == 200 and s.ask("POST", "/v1/chat/completions", {"stream": True, "resume_id": rid})[0] == 404)
+check("  the same words of someone without an id stay", len(s.files()) > 0 and s.say(hello, 60, 7) == whole_text)
+s.say(hello, 30, 0, True, keep="q")
+kept = s.dir
+code = s.end()
+s = Server("--slot-ctx", ",".join(map(str, SIZES)), dir=kept)
+before = len(s.files())
+check("after a restart the files still know whose they are", code[0] == -15 and before > 0 and s.forget("q") == 200 and s.say(hello, 60, 7) == whole_text, before)
+alive, bad = s.stop()
+check("  no error in the engine", alive and not bad, bad[:3])
+s = Server("--slot-ctx", ",".join(map(str, SIZES)), "--step-us", "8000")   # a long prompt: it ends between two pieces
+got = []
+reader = threading.Thread(target=lambda: got.append(s.ask("POST", "/v1/chat/completions", {"model": "m", "messages": [{"role": "user", "content": words(4000)}], "max_tokens": 5, "keep": {"id": "long"}})))
+reader.start()
+time.sleep(0.15)
+a = time.time()
+code = s.forget("long")
+took = time.time() - a
+reader.join()
+check("one that is deleted while its prompt is read ends there", code == 200 and got[0][0] == 410 and took < 0.2 and s.files() == [], (code, got, f"{took:.2f} s"))
+s.stop()
 
 # A client that goes away while it waits.
 s = Server("--slot-ctx", ",".join(map(str, SIZES)), "--step-us", "1500")

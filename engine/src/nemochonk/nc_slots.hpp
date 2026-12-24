@@ -6,6 +6,7 @@
 #include "nc_slot_pick.hpp"
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
@@ -30,8 +31,12 @@ public:
         if (const char* s = std::getenv("STRATA_PASS_CONVS")) set_pass_convs(std::atoi(s));
         if (!pair_ || convs_ < 2) { pair_ = false; convs_ = 1; }
         if (e.slots() > 1) e.set_turn_hooks([this](int left) { return other_work(left); }, [this] { gap(); });
+        e.set_stop_hook([this] {
+            std::lock_guard<std::mutex> l(m_);
+            return slots_[(size_t)eng.active_slot()].stopped();
+        });
     }
-    ~NcTurns() { eng.set_turn_hooks(nullptr, nullptr); }
+    ~NcTurns() { eng.set_turn_hooks(nullptr, nullptr); eng.set_stop_hook(nullptr); }
     NcTurns(const NcTurns&) = delete;
     NcTurns& operator=(const NcTurns&) = delete;
 
@@ -52,16 +57,19 @@ public:
     // became too small: both belong to the caller then. Requests are served in the order they came, but one that waits for a
     // large slot does not hold up those that fit elsewhere. slot -1: given up.
     // `turn` is the length of the turn's prompt: less than n when a paused reply goes on (its own text counts as written).
-    NcSlotPick open(const int* ids, const NcSlotAsk& ask, int turn, const OnWait& on_wait = nullptr) {
+    // `stop`: once it is true (and wake() was called) the request gives up as well; it is looked at until the slot is given back.
+    using Stop = const std::atomic<bool>*;
+    NcSlotPick open(const int* ids, const NcSlotAsk& ask, int turn, const OnWait& on_wait = nullptr, Stop stop = nullptr) {
         std::unique_lock<std::mutex> l(m_);
-        Waiter w{ids, ask, turn, {}, false};
+        Waiter w{ids, ask, turn, {}, false, stop};
+        auto over = [&] { return w.served || (stop && *stop); };
         waiters_.push_back(&w);
         serve_locked();
         // The last reply of a slot may still be putting its save point away: that is not worth a word.
-        if (!w.served && on_wait) cv_.wait_for(l, std::min(grace_, wait_word_), [&] { return w.served; });
-        if (!w.served && on_wait) {
-            bool there = true;
-            while (!w.served && there) {
+        if (!w.served && on_wait) cv_.wait_for(l, std::min(grace_, wait_word_), over);
+        bool there = true;
+        if (!over() && on_wait) {
+            while (!over() && there) {
                 const auto now = now_locked(nullptr, 0);
                 const int fits = nc_slots_that_fit(now, ask);
                 int waiting = 0;
@@ -69,26 +77,45 @@ public:
                 l.unlock();
                 there = on_wait(true, fits, waiting);
                 l.lock();
-                if (there) cv_.wait_for(l, wait_word_, [&] { return w.served; });
+                if (there) cv_.wait_for(l, wait_word_, over);
             }
-            if (there) {
+            if (there && w.served) {
                 l.unlock();
                 there = on_wait(false, 0, 0);
                 l.lock();
             }
-            if (!there) {
-                if (!w.served) waiters_.erase(std::find(waiters_.begin(), waiters_.end(), &w));
-                else {
-                    free_locked(w.pick.slot, false);
-                    if (w.pick.from >= 0) free_locked(w.pick.from, false);
-                    serve_locked();
-                    cv_.notify_all();
-                }
-                return {};
+        }
+        if (there) cv_.wait(l, over);
+        if (there && !(stop && *stop)) return w.pick;
+        if (!w.served) waiters_.erase(std::find(waiters_.begin(), waiters_.end(), &w));
+        else {
+            free_locked(w.pick.slot, false);
+            if (w.pick.from >= 0) free_locked(w.pick.from, false);
+            serve_locked();
+            cv_.notify_all();
+        }
+        return {};
+    }
+    void wake() {
+        { std::lock_guard<std::mutex> l(m_); }
+        cv_.notify_all();
+    }
+    // The conversation was deleted; none of its requests has a slot any more.
+    bool forget(const NcKeepId& who, std::string& err) {
+        take(0);
+        const bool ok = eng.forget(who, err);
+        {
+            std::lock_guard<std::mutex> l(m_);
+            for (int i = 0; i < (int)slots_.size(); ++i) {
+                auto& x = slots_[(size_t)i];
+                int held = 0;
+                eng.slot_match(i, nullptr, 0, &held);
+                x.tokens = held;
+                if (held == 0 && !x.busy) { x.prompt = 0; x.used = 0; }
             }
         }
-        cv_.wait(l, [&] { return w.served; });
-        return w.pick;
+        give();
+        return ok;
     }
     void close(int s) {
         {
@@ -295,8 +322,12 @@ public:
     NcEngine& eng;
 
 private:
-    struct Slot { bool busy = false; Phase phase = IDLE; int left = 0, skip = 0, prompt = 0, tokens = 0; uint64_t used = 0; };
-    struct Waiter { const int* ids; NcSlotAsk ask; int turn; NcSlotPick pick; bool served; };
+    struct Slot {
+        bool busy = false; Phase phase = IDLE; int left = 0, skip = 0, prompt = 0, tokens = 0; uint64_t used = 0;
+        Stop stop = nullptr;   // of the request that has it
+        bool stopped() const { return stop && *stop; }
+    };
+    struct Waiter { const int* ids; NcSlotAsk ask; int turn; NcSlotPick pick; bool served; Stop stop; };
 
     // The slots as they are; with `ids`, how much of that prompt each free one holds. The state of a slot that is not busy
     // can be read under the lock.
@@ -324,6 +355,7 @@ private:
             x.phase = READING;   // visible to a long prompt while this one waits for its turn
             x.left = w.ask.n - match;
             x.prompt = w.turn;
+            x.stop = w.stop;
             if (w.pick.from >= 0) slots_[(size_t)w.pick.from].busy = true;
             w.served = true;
             it = waiters_.erase(it);
@@ -333,6 +365,7 @@ private:
         auto& x = slots_[(size_t)s];
         x.busy = false;
         x.phase = IDLE;
+        x.stop = nullptr;
         if (used) x.used = ++clock_;
     }
 
@@ -362,7 +395,8 @@ private:
         std::lock_guard<std::mutex> l(m_);
         const int me = eng.active_slot();
         slots_[(size_t)me].left = left;
-        return other_locked(me);
+        const int other = other_locked(me);
+        return other == 0 && slots_[(size_t)me].stopped() ? 1 : other;   // it ends after this chunk: no work ahead for the next
     }
 
     void gap() {
@@ -406,6 +440,8 @@ private:
 class NcSlotView {
 public:
     explicit NcSlotView(NcTurns& t) : t_(t) {}
+    // Whose requests come from here, and what ends them early.
+    void set_keep(const NcKeepId& who, NcTurns::Stop stop) { who_ = who; stop_ = stop; }
     ~NcSlotView() { close(); }
     NcSlotView(const NcSlotView&) = delete;
     NcSlotView& operator=(const NcSlotView&) = delete;
@@ -427,7 +463,7 @@ public:
     int reuse_prefix(const int* ids, const NcSlotAsk& ask, std::string& err, int turn, const NcTurns::OnWait& on_wait = nullptr) {
         const int n = ask.n;
         const auto t0 = NcTurns::Clock::now();
-        const NcSlotPick p = t_.open(ids, ask, turn, on_wait);
+        const NcSlotPick p = t_.open(ids, ask, turn, on_wait, stop_);
         waited_ms_ = std::chrono::duration<double, std::milli>(NcTurns::Clock::now() - t0).count();
         if (p.slot < 0) return -2;
         slot_ = p.slot;
@@ -437,7 +473,7 @@ public:
             if (!t_.eng.move_slot_here(p.from, e)) std::fprintf(stderr, "[nc] conversation not moved to the larger slot: %s\n", e.c_str());
             t_.emptied(p.from);
         }
-        const int r = t_.eng.reuse_prefix(ids, n, err);
+        const int r = t_.eng.reuse_prefix(ids, n, err, who_);
         from_disk_ = t_.eng.reused_from_disk();
         pos_ = t_.eng.cur_pos();
         t_.holds(slot_, pos_);
@@ -525,6 +561,8 @@ private:
         }
     };
     NcTurns& t_;
+    NcKeepId who_;
+    NcTurns::Stop stop_ = nullptr;
     int slot_ = -1, pos_ = 0, from_disk_ = 0;
     double waited_ms_ = 0.0;
     bool image_rows_ = false;   // set_image_rows gave this slot rows that point into the request

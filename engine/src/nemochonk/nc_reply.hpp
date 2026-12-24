@@ -296,6 +296,15 @@ public:
         erase(it);
         return true;
     }
+    template <class Fn>
+    size_t drop_if(Fn&& which) {
+        std::lock_guard<std::mutex> l(m_);
+        size_t n = 0;
+        for (auto it = items_.begin(); it != items_.end();) {
+            if (which(it->second.item)) { it = erase(it); ++n; } else ++it;
+        }
+        return n;
+    }
     size_t count(Clock::time_point now = Clock::now()) {
         std::lock_guard<std::mutex> l(m_);
         sweep(now);

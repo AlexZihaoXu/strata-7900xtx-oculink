@@ -5,17 +5,21 @@
 // or two threads in the engine at once, ends the program.
 //
 //   nc_pretend_server --model GGUF --port N (--slot-ctx A,B,... | --slots N --ctx N) [--seed-loss 0..100] [--step-us N]
-//                     [--ckpt 0] [--ckpt-chunk N] [--later 0] [--lookup 1]
+//                     [--ckpt 0] [--ckpt-dir DIR] [--ckpt-chunk N] [--ckpt-pool BYTES] [--later 0] [--lookup 1]
 // GGUF is only read for its tokenizer. --seed-loss: so many of 100 save points are lost, as if they had not been written.
-// A save point copies the state at once and the rows some steps later, like the real one: a row that is overwritten before
-// that ends the program. --later 0: a save point at every pause.
+// Save points go through the real writer into the real store (nc_ckpt.cpp), 8 bytes for each row and state: the state is
+// copied at once and the rows some steps later; a row that is another one by then ends the program. --later 0: a save point at
+// every pause. Without --ckpt-dir the store is a folder of its own that goes with the program.
 #include "nc_engine.hpp"
 #include "nc_mmproj.hpp"
 #include "nc_slot_pick.hpp"
+#include "nc_ckpt.hpp"
 
 #include <array>
 #include <atomic>
 #include <cstdio>
+#include <cstring>
+#include <filesystem>
 #include <map>
 #include <mutex>
 #include <thread>
@@ -25,7 +29,9 @@ namespace strata::nemochonk {
 int g_pretend_loss = 0, g_pretend_step_us = 0;
 bool g_pretend_ckpt = true, g_pretend_later = true;
 int g_pretend_chunk = 2048;
-std::atomic<uint64_t> g_pretend_points{0}, g_pretend_files{0};
+uint64_t g_pretend_pool = 1ull << 40;
+std::string g_pretend_dir;
+std::atomic<uint64_t> g_pretend_points{0}, g_pretend_forgotten{0};
 std::array<std::atomic<uint64_t>, 5> g_pretend_passes{};   // by the number of conversations
 std::atomic<uint64_t> g_pretend_moves{0}, g_pretend_loads{0}, g_pretend_read{0};
 
@@ -49,26 +55,69 @@ struct Slot {
     NcStats stats;
     int last_save = 0;
     NcUnsaved unsaved;
+    NcSlotTrace trace;
 };
-struct Saved { std::vector<uint64_t> rows; std::vector<int> toks; };
-struct Job { int slot; uint64_t s; std::vector<int> toks; };   // its rows are still in the slot
+ckpt::Geometry geometry() {
+    ckpt::Geometry g;
+    g.dsa_layers = 1; g.kv_parts = {8};
+    g.gdp_layers = 1; g.gdp_parts = {8};
+    g.last_h_bytes = 8;
+    return g;
+}
+std::vector<uint64_t> states_of(const std::vector<int>& toks) {
+    std::vector<uint64_t> r;
+    uint64_t s = START;
+    for (const int t : toks) r.push_back(s = nc_mix64(s ^ (uint64_t)(uint32_t)t));
+    return r;
+}
 }  // namespace
 
 struct NcEngine::Impl {
     std::vector<Slot> slots;
     int active = 0;
     std::atomic<int> inside{0};
-    std::map<uint64_t, Saved> disk;
-    std::vector<Job> jobs;
+    std::string own_dir;
+    ckpt::Geometry geo = geometry();
+    ckpt::Store store;
+    std::vector<std::vector<uint8_t>> host;
+    std::unique_ptr<ckpt::Saver> saver;   // declared after the store: stops first
     std::mt19937_64 rng{7};
+    ~Impl() {
+        saver.reset();
+        store.close();
+        std::error_code ec;
+        if (!own_dir.empty()) std::filesystem::remove_all(own_dir, ec);
+    }
+    void open_store(int n) {
+        std::string dir = g_pretend_dir, err;
+        if (dir.empty()) {
+            dir = (std::filesystem::temp_directory_path() / "nc-pretend-XXXXXX").string();
+            if (!::mkdtemp(dir.data())) die("no folder for the store");
+            own_dir = dir;
+        }
+        ckpt::IdentityFields f;
+        f.backend = "pretend";
+        f.geometry = geo;
+        ckpt::StoreOptions so;
+        so.min_free_bytes = 0;
+        so.durable = false;
+        so.remove_others = true;
+        if (!store.open(dir, ckpt::make_identity(f), geo, so, err)) die(err.c_str());
+        std::vector<uint8_t*> bufs;
+        host.assign((size_t)n + 2, std::vector<uint8_t>((size_t)geo.state_bytes()));
+        for (auto& h : host) bufs.push_back(h.data());
+        ckpt::SaverOptions o;
+        o.pool_bytes = g_pretend_pool;
+        o.rule.keep_superseded = 1000;   // every state stays until the pool is full
+        o.rule.per_band = 1 << 20;
+        saver = std::make_unique<ckpt::Saver>(store, geo, o, bufs);
+    }
     struct In { std::atomic<int>& n; In(std::atomic<int>& c) : n(c) { if (n++) die("two threads at once"); } ~In() { --n; } };
 
     void read(int slot, int ctx, const int* ids, int T, std::string& err, bool& ok) {
         Slot& x = slots[(size_t)slot];
         ok = x.pos + T <= ctx;
         if (!ok) { err = "context overflow"; return; }
-        for (const auto& j : jobs) if (j.slot == slot && (int)j.toks.size() > x.pos) die("a row that is still to be saved is overwritten");
-        if (rng() % 3 == 0) write_one();
         for (int i = 0; i < T; ++i) {
             const int t = ids[i], p = x.pos;
             if (nc_is_image_token(t)) {
@@ -104,42 +153,78 @@ struct NcEngine::Impl {
         }
         if (s != x.s) die("the state is not what its tokens say");
     }
-    void save(int slot) {
+    void save(int slot, int kind = 4) {
         Slot& x = slots[(size_t)slot];
-        if (!g_pretend_ckpt || x.pos < 16 || x.pos == x.last_save) return;
+        if (!saver || x.pos < 16 || x.pos == x.last_save) return;
         x.last_save = x.pos;
         x.unsaved = {};
         ++g_pretend_points;
-        if ((int)(rng() % 100) >= g_pretend_loss) jobs.push_back({slot, x.s, x.toks});
+        if ((int)(rng() % 100) < g_pretend_loss) return;
+        const int b = saver->take_buffer(5000);
+        if (b < 0) die("no buffer for a save point");
+        const uint64_t both[2] = {x.s, x.s};
+        std::memcpy(saver->buffer(b), both, sizeof both);
+        ckpt::SaveJob j;
+        j.slot = slot;
+        j.kind = (ckpt::NodeKind)kind;
+        j.buf = b;
+        j.tokens.assign(x.toks.begin(), x.toks.end());
+        j.who = {x.trace.owner.lo, x.trace.owner.hi};
+        j.rows = [rows = x.rows.data(), want = states_of(x.toks), wait = (int)(rng() % 200)](int, int, int64_t r0, int64_t n, void* dst, std::string&) {
+            std::this_thread::sleep_for(std::chrono::microseconds(wait));
+            if (std::memcmp(rows + r0, want.data() + r0, (size_t)n * 8) != 0) die("a save point reads rows of another conversation");
+            std::memcpy(dst, rows + r0, (size_t)n * 8);
+            return true;
+        };
+        saver->submit(std::move(j));
     }
     void flush(int slot) {
         Slot& x = slots[(size_t)slot];
         const NcUnsaved u = x.unsaved;
         x.unsaved = {};
-        if (u.at(x.pos)) save(slot);
+        if (u.at(x.pos)) save(slot, u.kind);
     }
-    void write_one() {   // the oldest job: its rows are read from the slot only now
-        if (jobs.empty()) return;
-        const Job j = std::move(jobs.front());
-        jobs.erase(jobs.begin());
-        const auto& rows = slots[(size_t)j.slot].rows;
-        uint64_t s = START;
-        for (size_t i = 0; i < j.toks.size(); ++i) {
-            s = nc_mix64(s ^ (uint64_t)(uint32_t)j.toks[i]);
-            if (rows[i] != s) die("a save point reads rows of another conversation");
-        }
-        if (s != j.s) die("a save point with another state");
-        if (disk.size() > 400) disk.clear();
-        disk[s] = {{rows.begin(), rows.begin() + (long)j.toks.size()}, j.toks};
-        ++g_pretend_files;
-    }
-    void wait(int slot) {
-        while (std::any_of(jobs.begin(), jobs.end(), [&](const Job& j) { return j.slot == slot; })) write_one();
+    void wait(int slot) { if (saver) saver->wait_slot(slot); }
+    // As NcEngine::wipe_slot of the real one.
+    void wipe(int slot, int ctx, bool all) {
+        Slot& x = slots[(size_t)slot];
+        if (saver) { if (all) saver->wait_slot(slot); else saver->wait_slot_rows(slot, x.pos); }
+        if (all) { x.pos = 0; x.s = START; x.toks.clear(); x.images.clear(); x.last_save = 0; x.unsaved = {}; }
+        x.held.resize(std::min(x.held.size(), (size_t)x.pos));
+        x.ring.erase(std::remove_if(x.ring.begin(), x.ring.end(), [&](const Ring& g) { return g.pos > x.pos || g.s != x.rows[(size_t)g.pos - 1]; }), x.ring.end());
+        std::fill(x.rows.begin() + x.pos, x.rows.begin() + ctx, 0);
     }
 };
 
+namespace {
+std::mutex g_all_m;
+std::map<const NcEngine*, void*> g_all;
+}
+
+// For tests, in a turn: every row and state that is anywhere in memory, every token beside them, and the store's folder.
+void nc_pretend_memory(const NcEngine& e, std::vector<uint64_t>& states, std::vector<int>& toks, std::string& dir) {
+    void* p;
+    { std::lock_guard<std::mutex> l(g_all_m); p = g_all.at(&e); }
+    auto& I = *static_cast<std::pair<std::vector<Slot>*, std::pair<std::vector<std::vector<uint8_t>>*, ckpt::Store*>>*>(p);
+    for (const Slot& x : *I.first) {
+        states.insert(states.end(), x.rows.begin(), x.rows.end());
+        states.push_back(x.s);
+        for (const auto& r : x.ring) states.push_back(r.s);
+        toks.insert(toks.end(), x.held.begin(), x.held.end());
+        toks.insert(toks.end(), x.toks.begin(), x.toks.end());
+    }
+    for (const auto& h : *I.second.first) for (size_t i = 0; i + 8 <= h.size(); i += 8) { uint64_t v; std::memcpy(&v, h.data() + i, 8); states.push_back(v); }
+    dir = I.second.second->dir();
+}
+
 NcEngine::NcEngine() : impl_(std::make_unique<Impl>()) {}
-NcEngine::~NcEngine() = default;
+NcEngine::~NcEngine() {
+    std::lock_guard<std::mutex> l(g_all_m);
+    if (auto it = g_all.find(this); it != g_all.end()) {
+        delete static_cast<std::pair<std::vector<Slot>*, std::pair<std::vector<std::vector<uint8_t>>*, ckpt::Store*>>*>(it->second);
+        g_all.erase(it);
+    }
+}
 bool NcEngine::load(const NcEngineOpts& o, std::string&) {
     opts_ = o;
     kv_token_bytes_ = 6400;
@@ -148,6 +233,9 @@ bool NcEngine::load(const NcEngineOpts& o, std::string&) {
         impl_->slots.emplace_back();
         impl_->slots.back().rows.assign((size_t)(o.ctx_of(i) + GUARD), CANARY);
     }
+    if (g_pretend_ckpt) impl_->open_store(std::max(1, o.slots));
+    std::lock_guard<std::mutex> l(g_all_m);
+    g_all[this] = new std::pair<std::vector<Slot>*, std::pair<std::vector<std::vector<uint8_t>>*, ckpt::Store*>>(&impl_->slots, {&impl_->host, &impl_->store});
     return true;
 }
 void NcEngine::reset_state() {
@@ -188,13 +276,15 @@ bool NcEngine::move_slot_here(int from, std::string& err) {
     b.s = a.s; b.pos = a.pos;
     a.held.clear(); a.toks.clear(); a.ring.clear();
     a.s = START; a.pos = 0;
+    b.trace.merge(a.trace);
+    a.trace.begin({});
     cur_pos_ = b.pos;
     std::fprintf(stderr, "[nc] slot %d -> %d: moved %d tokens\n", from, active_slot_, b.pos);
     impl_->check(active_slot_);
     ++g_pretend_moves;
     return true;
 }
-int NcEngine::reuse_prefix(const int* ids, int n, std::string&) {
+int NcEngine::reuse_prefix(const int* ids, int n, std::string& err, const NcKeepId& who) {
     Impl::In in(impl_->inside);
     Slot& x = impl_->slots[(size_t)active_slot_];
     reused_from_disk_ = 0;
@@ -202,34 +292,73 @@ int NcEngine::reuse_prefix(const int* ids, int n, std::string&) {
         impl_->flush(active_slot_);
         impl_->wait(active_slot_);
     }
+    const bool many = x.trace.begin(who);
     int k = 0;
     while (k < (int)x.held.size() && k < n - 1 && x.held[(size_t)k] == ids[k]) ++k;
     int best = x.pos > 0 && x.pos <= k ? x.pos : 0;
     uint64_t bs = best ? x.s : START;
     for (const auto& r : x.ring) if (r.pos <= k && r.pos > best) { best = r.pos; bs = r.s; }
-    uint64_t s = START;
-    const Saved* disk = nullptr;
-    int dn = 0;
-    for (int i = 0; i < n - 1; ++i) {
-        s = nc_mix64(s ^ (uint64_t)(uint32_t)ids[i]);
-        if (auto it = impl_->disk.find(s); it != impl_->disk.end() && i + 1 > best && i + 1 <= opts_.ctx_of(active_slot_)) { disk = &it->second; dn = i + 1; }
-    }
+    ckpt::Match m;
+    const std::vector<int32_t> want(ids, ids + n);
+    // Nothing is pushed out between looking and loading. (The real one looks first, and reads the prompt when that happens.)
+    std::unique_lock<std::mutex> hold;
+    if (impl_->saver) { impl_->wait(active_slot_); hold = impl_->saver->hold(); }
+    if (impl_->saver) m = impl_->store.find(want.data(), n - 1, std::min(n - 1, opts_.ctx_of(active_slot_)));
+    const bool disk = !m.state_node.zero() && m.state_pos > best;
     if (disk) {
-        x.toks = disk->toks; x.held = disk->toks;
-        if ((int)x.toks.size() != dn) die("a saved point of another length");
-        std::copy(disk->rows.begin(), disk->rows.end(), x.rows.begin());
+        const int dn = (int)m.state_pos;
+        k = std::min(k, dn);
         x.ring.clear();
-        best = dn; bs = x.rows[(size_t)dn - 1];
+        const bool ok = ckpt::load_kv_rows(impl_->store, impl_->geo, m.state_node, k, [&](int, int, int64_t r0, int64_t c, const void* src, std::string&) {
+            std::memcpy(x.rows.data() + r0, src, (size_t)c * 8);
+            return true;
+        }, err) && ckpt::load_state(impl_->store, m.state_node, [&](uint64_t off, const void* src, size_t c, std::string&) {
+            if (off == 0 && c >= 8) std::memcpy(&bs, src, 8);
+            return true;
+        }, err);
+        if (!ok) die(err.c_str());
+        x.toks.assign(ids, ids + dn); x.held = x.toks;
+        best = dn;
         reused_from_disk_ = dn;
+        impl_->store.touch(m.state_node);
         ++g_pretend_loads;
     } else {
         x.toks.assign(ids, ids + best);
     }
+    if (hold.owns_lock()) hold.unlock();
     if (x.pos != best || disk) x.last_save = best;
     x.pos = best; x.s = best ? bs : START;
     cur_pos_ = best;
     impl_->check(active_slot_);
+    if (many) { impl_->wipe(active_slot_, opts_.ctx_of(active_slot_), false); x.trace.before.clear(); }
     return best;
+}
+bool NcEngine::wipe_slot(int, bool) { return true; }
+// The same steps in the same order as the real one.
+bool NcEngine::forget(const NcKeepId& who, std::string& err) {
+    Impl::In in(impl_->inside);
+    if (who.zero()) { err = "no conversation"; return false; }
+    const ckpt::Owner o{who.lo, who.hi};
+    if (impl_->saver) {
+        for (auto& x : impl_->slots) if (x.trace.owner == who) x.unsaved = {};
+        impl_->saver->drop(o);
+    }
+    for (int i = 0; i < (int)impl_->slots.size(); ++i) {
+        auto& t = impl_->slots[(size_t)i].trace;
+        const bool all = t.owner == who;
+        if (!all && !t.had(who)) continue;
+        impl_->wipe(i, opts_.ctx_of(i), all);
+        impl_->check(i);
+        if (all) t = {}; else t.before.clear();
+    }
+    cur_pos_ = impl_->slots[(size_t)active_slot_].pos;
+    bool ok = true;
+    if (impl_->saver) {
+        { auto hold = impl_->saver->hold(); ckpt::Forgotten f; ok = impl_->store.forget(o, f, err); }
+        impl_->saver->wipe_buffers();
+    }
+    ++g_pretend_forgotten;
+    return ok;
 }
 bool NcEngine::save_prefix_checkpoint(int) {
     Impl::In in(impl_->inside);
@@ -253,18 +382,19 @@ void NcEngine::ckpt_mark_later(int) {
 void NcEngine::ckpt_save_all() {
     Impl::In in(impl_->inside);
     for (int i = 0; i < (int)impl_->slots.size(); ++i) { impl_->flush(i); impl_->save(i); }
-    while (!impl_->jobs.empty()) impl_->write_one();
-    std::fprintf(stderr, "[nc] all saved: %llu points, %llu files\n", (unsigned long long)g_pretend_points.load(), (unsigned long long)g_pretend_files.load());
+    if (impl_->saver) impl_->saver->wait_idle();
+    std::fprintf(stderr, "[nc] all saved: %llu points, %zu on disk\n", (unsigned long long)g_pretend_points.load(), impl_->store.node_count());
 }
-bool NcEngine::ckpt_idle() const { return impl_->jobs.empty(); }
+bool NcEngine::ckpt_idle() const { return !impl_->saver || impl_->saver->idle(); }
 void NcEngine::ckpt_mark(int) { Impl::In in(impl_->inside); impl_->save(active_slot_); }
 bool NcEngine::ckpt_on() const { return g_pretend_ckpt; }
 std::string NcEngine::ckpt_stats_json() const {
-    return "{\"passes\":[" + std::to_string(g_pretend_passes[2].load()) + "," + std::to_string(g_pretend_passes[3].load()) + "," + std::to_string(g_pretend_passes[4].load()) + "],\"points\":" + std::to_string(g_pretend_points.load()) + ",\"files\":" + std::to_string(g_pretend_files.load()) + ",\"moves\":" + std::to_string(g_pretend_moves.load()) + ",\"loads\":" + std::to_string(g_pretend_loads.load()) + ",\"read\":" + std::to_string(g_pretend_read.load()) + "}";
+    return "{\"passes\":[" + std::to_string(g_pretend_passes[2].load()) + "," + std::to_string(g_pretend_passes[3].load()) + "," + std::to_string(g_pretend_passes[4].load()) + "],\"points\":" + std::to_string(g_pretend_points.load()) + ",\"files\":" + std::to_string(impl_->store.node_count()) + ",\"forgotten\":" + std::to_string(g_pretend_forgotten.load()) + ",\"moves\":" + std::to_string(g_pretend_moves.load()) + ",\"loads\":" + std::to_string(g_pretend_loads.load()) + ",\"read\":" + std::to_string(g_pretend_read.load()) + "}";
 }
 bool NcEngine::forward_tokens(const int* ids, int T, bool, std::vector<float>*, int* out, std::string& err) {
     const int me = active_slot_;
     for (int at = 0; at < T;) {
+        if (at > 0 && stop_ && stop_()) { err = "stopped"; return false; }
         const int n = std::min(T - at, 128);
         {
             Impl::In in(impl_->inside);
@@ -399,6 +529,8 @@ int main(int argc, char** argv) {
         else if (a == "--seed-loss") g_pretend_loss = std::atoi(v.c_str());
         else if (a == "--step-us") g_pretend_step_us = std::atoi(v.c_str());
         else if (a == "--ckpt") g_pretend_ckpt = v != "0";
+        else if (a == "--ckpt-dir") g_pretend_dir = v;
+        else if (a == "--ckpt-pool") g_pretend_pool = std::strtoull(v.c_str(), nullptr, 10);
         else if (a == "--ckpt-chunk") g_pretend_chunk = std::atoi(v.c_str());
         else if (a == "--later") g_pretend_later = v != "0";
         else if (a == "--lookup") o.lookup_min_match = std::atoi(v.c_str());
