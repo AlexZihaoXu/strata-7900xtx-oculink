@@ -6380,12 +6380,16 @@ bool NcEngine::wipe_slot(int slot, bool all) {
     blank(impl_->prefix_kv.kv_tokens, keep);
     if (all) blank(impl_->prefix_kv.mtp_kv_tokens, 0);
     bool ok = true;
+    // STRATA_FORGET_VERIFY=1 (test only): what was overwritten is read back from the card.
+    static const bool verify = nc_env_int("STRATA_FORGET_VERIFY", 0) != 0;
+    std::vector<std::pair<const uint8_t*, size_t>> wiped;
     const size_t kv_row = nc_kv_row_bytes(cfg_.head_dim, opts_.kv_type), idx_row = (size_t)cfg_.dsa_head_dim * sizeof(__nv_bfloat16);
     for (const auto& bw : impl_->blocks) {
         auto& g = impl_->gpus[(size_t)bw.gpu_slot];
         cudaSetDevice(g.dev_id);
         auto zero = [&](void* p, size_t from, size_t n) {
             if (p && n) ok = cudaMemsetAsync(static_cast<uint8_t*>(p) + from, 0, n, g.stream) == cudaSuccess && ok;
+            if (p && n && verify) wiped.push_back({static_cast<const uint8_t*>(p) + from, n});
         };
         if (bw.spec.mixer == MixerKind::GDP) {
             if (!all) continue;
@@ -6412,6 +6416,18 @@ bool NcEngine::wipe_slot(int slot, bool all) {
     for (auto& g : impl_->gpus) {
         cudaSetDevice(g.dev_id);
         ok = cudaStreamSynchronize(g.stream) == cudaSuccess && ok;
+    }
+    if (verify) {
+        std::vector<uint8_t> h(16u << 20);
+        size_t bytes = 0, left = 0;
+        for (const auto& [p, n] : wiped)
+            for (size_t at = 0; at < n; at += h.size()) {
+                const size_t k = std::min(h.size(), n - at);
+                if (cudaMemcpy(h.data(), p + at, k, cudaMemcpyDeviceToHost) != cudaSuccess) { left += k; continue; }
+                left += k - (size_t)std::count(h.begin(), h.begin() + (long)k, 0);
+                bytes += k;
+            }
+        std::fprintf(stderr, "[ckpt] verify wiped slot=%d from=%zu: %.1f MB read back, %zu bytes not empty\n", slot, keep, (double)bytes / 1e6, left);
     }
     select_slot(back);
     return ok;
