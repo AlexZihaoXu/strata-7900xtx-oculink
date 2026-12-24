@@ -94,6 +94,28 @@ class Server:
             body = {"model": "m", "stream": True, "resume_id": rid, "pause_after": slice_, "say_waiting": True}
 
 
+    def leave(self, messages, slice_, parts, free):
+        """A reply that is cut a few times and never finished: freed, or just left behind."""
+        body = {"model": "m", "messages": messages, "max_tokens": 900, "reasoning_effort": "none", "stream": True, "pause_after": slice_}
+        for _ in range(parts):
+            _, finish, rid, _ = self.part(body, [])
+            if finish != "paused":
+                return
+            body = {"model": "m", "stream": True, "resume_id": rid, "pause_after": slice_}
+        if free:
+            c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=30)
+            c.request("DELETE", "/v1/chat/completions/" + rid)
+            c.getresponse().read()
+
+    def end(self):
+        """SIGTERM, as the node stops the engine: (exit status, seconds, the last lines)."""
+        t0 = time.time()
+        self.p.terminate()
+        status = self.p.wait(20)
+        self.log.seek(0)
+        return status, time.time() - t0, [l for l in self.log.read().decode(errors="replace").split("\n") if l][-2:]
+
+
 rng = random.Random(seed)
 WORDS = "alpha beta gamma delta river stone cloud paper seven green light north".split()
 
@@ -151,9 +173,17 @@ for name, args in {"saved points, a third of them lost": ["--seed-loss", "33"], 
         except Exception as e:  # noqa: BLE001
             errors.append((k, repr(e)[:300]))
 
+    def leaver(k):   # others come and never finish
+        try:
+            s.leave([{"role": "user", "content": f"({k}) " + "word " * (20 + 37 * k % 500)}], 1 + 13 * k % 60, 1 + k % 5, k % 2 == 0)
+        except Exception as e:  # noqa: BLE001
+            errors.append((k, repr(e)[:300]))
+
     t0 = time.time()
     with ThreadPoolExecutor(14) as pool:
-        list(pool.map(one, range(count)))
+        jobs = [pool.submit(one if k % 3 else leaver, k // 3 if k % 3 == 0 else k - k // 3 - 1) for k in range(count + count // 2)]
+        for j in jobs:
+            j.result()
     h = s.health()
     same = sum(done.get(k) == alone[k] for k in range(count))
     check(f"{count} conversations at once, {name}: each as alone", same == count and not errors, (same, errors[:3], h["ckpt"], f"{len(seen)} words while waiting, {time.time() - t0:.0f} s"))
@@ -197,6 +227,25 @@ check("short ones go on meanwhile without waiting", len(short) > 5 and all(n == 
 
 alive, bad = s.stop()
 check("  no error in the engine", alive and not bad, bad[:3])
+
+# Save points: replies cut every 40 tokens. With a slot each nothing is saved at the pauses: only the prompt (2), its end and every
+# 320 tokens are.
+def points(later, at_once):
+    s = Server("--slot-ctx", ",".join(map(str, SIZES)), "--step-us", "20", "--ckpt-chunk", "320", "--later", later)
+    turns = [[(f"<{k}> " + "stone " * 30, 400, 40, True)] for k in range(at_once)]
+    with ThreadPoolExecutor(at_once) as pool:
+        out = list(pool.map(lambda t: play(s, t, True), turns))
+    n = s.health()["ckpt"]["points"]
+    # one that is paused when the engine ends
+    s.part({"model": "m", "messages": [{"role": "user", "content": "the end " + "cloud " * 30}], "max_tokens": 900, "reasoning_effort": "none", "stream": True, "pause_after": 30}, [])
+    return n, out, s.end()
+
+
+for at_once in (1, 4, 7):
+    (before, a, _), (after, b, end) = points("0", at_once), points("1", at_once)
+    written = sum(len(t) for c in b for t, _ in c)
+    check(f"{at_once} at once, {written} tokens: {before} save points before, {after} now", a == b and after <= (4 * at_once if at_once <= 4 else before))
+check("SIGTERM saves what is paused and ends the program as before", end[0] == -15 and end[1] < 5 and "all is saved" in end[2][-1], end)
 
 # A client that goes away while it waits.
 s = Server("--slot-ctx", ",".join(map(str, SIZES)), "--step-us", "1500")

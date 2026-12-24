@@ -7,7 +7,7 @@
 
 using namespace strata::nemochonk;
 using namespace std::chrono_literals;
-namespace strata::nemochonk { extern bool g_pretend_ckpt; }
+namespace strata::nemochonk { extern bool g_pretend_ckpt, g_pretend_later; extern int g_pretend_chunk; extern std::atomic<uint64_t> g_pretend_points, g_pretend_loads, g_pretend_moves; }
 
 static std::atomic<int> g_pass{0}, g_fail{0};
 #define CHECK(c) do { if (c) ++g_pass; else { ++g_fail; std::fprintf(stderr, "FAILED line %d: %s\n", __LINE__, #c); } } while (0)
@@ -216,11 +216,130 @@ static void test_move_and_ends() {
     CHECK(!e.move_slot_here(2, err));                           // from the large one into a small one it does not fit
 }
 
+// A reply in parts, written with one view per part like the HTTP server does.
+struct Parts {
+    std::vector<int> ids;   // read by the model
+    int next = 0;           // sampled, not read
+    bool ended = false;
+    void begin(NcTurns& t, std::vector<int> prompt, int room = 40) {
+        ids = std::move(prompt);
+        NcSlotView v(t);
+        std::string e;
+        const int have = v.reuse_prefix(ids.data(), {(int)ids.size(), room, 10}, e, (int)ids.size());
+        CHECK(have >= 0 && v.forward_tokens(ids.data() + have, (int)ids.size() - have, false, nullptr, &next, e));
+        v.save_prefix_checkpoint(1);
+        write(v, 5);
+    }
+    void write(NcSlotView& v, int n) {
+        std::string e;
+        for (int i = 0; i < n; ++i) { ids.push_back(next); CHECK(v.forward_and_sample(&ids.back(), 1, 0, 1, 0, 0, 0, &next, e)); }
+        v.ckpt_mark_later(4);
+    }
+    // Goes on; returns the tokens that were there without reading.
+    int go_on(NcTurns& t, int n, int room = 10, int* slot = nullptr) {
+        auto all = ids;
+        all.push_back(next);
+        NcSlotView v(t);
+        std::string e;
+        const int have = v.reuse_prefix(all.data(), {(int)all.size(), room, 10}, e, (int)ids.size());
+        if (slot) *slot = v.slot();
+        if (have < (int)ids.size()) CHECK(v.forward_tokens(ids.data() + have, (int)ids.size() - have, false, nullptr, nullptr, e));
+        write(v, n);
+        return have;
+    }
+};
+
+static void test_saved_later() {
+    g_pretend_ckpt = true;
+    auto points = [] { return (int)g_pretend_points.load(); };
+    for (const bool later : {true, false}) {
+        g_pretend_later = later;
+        NcEngine e;
+        std::string err;
+        e.load(sizes({1000, 1000, 3000}), err);
+        NcTurns t(e);
+        Parts a, b, c, d;
+        int p0 = points();
+        a.begin(t, prompt(1, 300));
+        CHECK(points() - p0 == (later ? 1 : 2));        // the prompt's end; and the pause
+        p0 = points();
+        for (int i = 0; i < 20; ++i) { const int at = (int)a.ids.size(); CHECK(a.go_on(t, 7) == at); }
+        CHECK(points() - p0 == (later ? 0 : 20));       // resumed in its own slot: nothing
+        // two others take its slot: saved once, where it stopped, and it goes on from there
+        b.begin(t, prompt(2, 300));
+        c.begin(t, prompt(3, 300));                     // the third one is the large slot's or a's
+        d.begin(t, prompt(4, 300));
+        b.go_on(t, 3); c.go_on(t, 3); d.go_on(t, 3);
+        const uint64_t loads = g_pretend_loads;
+        const int at = (int)a.ids.size();
+        CHECK(a.go_on(t, 5) == at);                     // not one token is read again
+        CHECK(g_pretend_loads == loads + 1);
+        // each as if it had been alone
+        NcEngine one;
+        one.load(sizes({3000}), err);
+        for (Parts* x : {&a, &b, &c, &d}) {
+            int want = 0;
+            one.reset_state();
+            CHECK(one.forward_tokens(x->ids.data(), (int)x->ids.size(), false, nullptr, &want, err) && want == x->next);
+        }
+        // a pause and a move to a larger slot; then the small one is taken by others at once
+        Parts m;
+        m.begin(t, prompt(5, 980), 10);
+        int slot = -1;
+        CHECK(m.go_on(t, 5, 10, &slot) == 985 && slot < 2);
+        const uint64_t moves = g_pretend_moves;
+        p0 = points();
+        CHECK(m.go_on(t, 5, 10, &slot) == 990 && slot == 2 && g_pretend_moves == moves + 1);
+        CHECK(points() - p0 == 1);                      // before the move, or at the pause after it
+        for (int k = 0; k < 3; ++k) { Parts x; x.begin(t, prompt(10 + k, 200)); }
+        CHECK(m.go_on(t, 5, 10, &slot) == 995 && slot == 2);
+        // one that is never resumed: its slot is given away like any other, and its last save point is there afterwards
+        Parts gone;
+        gone.begin(t, prompt(7, 200));
+        for (int k = 0; k < 6; ++k) { Parts x; x.begin(t, prompt(20 + k, 150)); }
+        CHECK(t.busy_slots() == 0 && t.waiting() == 0);
+        const int g = (int)gone.ids.size();
+        CHECK(gone.go_on(t, 1) == g);
+        // another prompt with the same start is not that reply: saved first, so the reply can still go on where it was
+        Parts p;
+        p.begin(t, prompt(8, 200));
+        auto longer = p.ids;
+        longer.push_back(p.next);
+        for (int k = 0; k < 40; ++k) longer.push_back(77 + k);
+        p0 = points();
+        Parts q;
+        q.begin(t, longer);
+        CHECK(points() - p0 == 2);                      // later: p's pause and q's prompt; else q's prompt and q's pause
+        const int pp = (int)p.ids.size();
+        CHECK(p.go_on(t, 2) == pp);
+        // the engine ends: all that is paused is on disk
+        t.save_all();
+        CHECK(e.ckpt_idle());
+        p0 = points();
+        t.save_all();
+        CHECK(points() == p0);
+    }
+    g_pretend_later = true;
+    // a long part still gets a save point every so many tokens
+    g_pretend_chunk = 50;
+    NcEngine e;
+    std::string err;
+    e.load(sizes({3000}), err);
+    NcTurns t(e);
+    Parts a;
+    a.begin(t, prompt(9, 100));
+    const int p0 = points();
+    for (int i = 0; i < 30; ++i) a.go_on(t, 10);
+    CHECK(points() - p0 == 6);                          // 300 tokens
+    g_pretend_chunk = 2048;
+}
+
 int main() {
     test_pick();
     test_waiting();
     test_no_starvation();
     test_move_and_ends();
+    test_saved_later();
     std::printf("nc_slots_test: %d passed, %d failed\n", g_pass.load(), g_fail.load());
     return g_fail ? 1 : 0;
 }

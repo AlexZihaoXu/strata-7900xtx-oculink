@@ -733,6 +733,9 @@ static void test_wait_rows(const std::string& root) {
     sv.wait_slot_rows(1, 0);     // another slot: no wait
     std::atomic<bool> done{false};
     std::thread w([&] { sv.wait_slot_rows(0, 299); done = true; });
+    CHECK(!sv.idle() && sv.take_buffer() < 0 && sv.take_buffer(30) < 0);   // the only buffer is in use
+    std::atomic<int> late{-1};
+    std::thread wb([&] { late = sv.take_buffer(20000); });                  // gets it as soon as it is free
     std::this_thread::sleep_for(std::chrono::milliseconds(50));
     CHECK(!done);
     {
@@ -743,7 +746,8 @@ static void test_wait_rows(const std::string& root) {
     w.join();
     CHECK(done);
     sv.wait_slot(0);
-    CHECK(sv.stats().failed == 0 && s.node_count() == 1);
+    wb.join();
+    CHECK(late == b && sv.idle() && sv.stats().failed == 0 && s.node_count() == 1);
 }
 
 // The background writer: save points in order, branches share their prefix, thinning, eviction, buffers.
