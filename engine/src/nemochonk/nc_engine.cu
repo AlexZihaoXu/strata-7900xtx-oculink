@@ -7627,10 +7627,10 @@ bool NcEngine::step_mtp_sample(int last_token, int depth, const NcSamplingParams
     return step_mtp_impl(last_token, depth, &sp, &rng, out_tokens, err);
 }
 
-// One token without guesses. STRATA_SAMPLE_GPU=1: it is drawn on the GPU, as in shared passes, instead of copying all scores to the host.
+// One token without guesses. It is drawn on the GPU, as in shared passes, instead of copying all scores to the host (STRATA_SAMPLE_GPU=0: as before).
 bool NcEngine::step_plain(int last_token, const NcSamplingParams* sp, std::mt19937_64* rng, int* out, std::string& err) {
     if (!sp) return forward_tokens(&last_token, 1, false, nullptr, out, err);
-    static const bool on_gpu = nc_env_int("STRATA_SAMPLE_GPU", 0) != 0;
+    static const bool on_gpu = nc_env_int("STRATA_SAMPLE_GPU", 1) != 0;
     if (on_gpu) return forward_and_sample(&last_token, 1, sp->temp, sp->top_p, sp->min_p, sp->top_k, (*rng)(), out, err);
     std::vector<float> lg;
     if (!forward_tokens(&last_token, 1, true, &lg, nullptr, err)) return false;
