@@ -6,6 +6,23 @@
 
 namespace strata::nemochonk {
 
+// Conversations that can share one writing pass, and the tokens such a pass can have with the guesses (the buffers' size).
+constexpr int NC_MAX_SHARED = 4, NC_SHARED_ROWS = 6;
+
+// Every conversation has one token in the pass, guesses fill what is left: the longest list gives up its last ones first,
+// among equals the last conversation's.
+inline void nc_trim_guesses(std::vector<int> guesses[], int n, int rows) {
+    for (;;) {
+        int sum = n, most = 0;
+        for (int i = 0; i < n; ++i) {
+            sum += (int)guesses[i].size();
+            if (guesses[i].size() >= guesses[most].size()) most = i;
+        }
+        if (sum <= rows || guesses[most].empty()) return;
+        guesses[most].pop_back();
+    }
+}
+
 struct NcSlotNow {
     int ctx = 0;          // tokens it has room for
     bool busy = false;

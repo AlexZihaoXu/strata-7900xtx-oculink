@@ -7,7 +7,7 @@
 
 using namespace strata::nemochonk;
 using namespace std::chrono_literals;
-namespace strata::nemochonk { extern bool g_pretend_ckpt, g_pretend_later; extern int g_pretend_chunk; extern std::atomic<uint64_t> g_pretend_points, g_pretend_loads, g_pretend_moves; }
+namespace strata::nemochonk { extern bool g_pretend_ckpt, g_pretend_later; extern int g_pretend_chunk, g_pretend_step_us; extern std::atomic<uint64_t> g_pretend_points, g_pretend_loads, g_pretend_moves; }
 
 static std::atomic<int> g_pass{0}, g_fail{0};
 #define CHECK(c) do { if (c) ++g_pass; else { ++g_fail; std::fprintf(stderr, "FAILED line %d: %s\n", __LINE__, #c); } } while (0)
@@ -334,12 +334,139 @@ static void test_saved_later() {
     g_pretend_chunk = 2048;
 }
 
+static void test_trim() {
+    // two conversations: as the rule for two always was
+    for (int a = 0; a <= 5; ++a) for (int b = 0; b <= 5; ++b) {
+        std::vector<int> g[2] = {std::vector<int>((size_t)a), std::vector<int>((size_t)b)}, w[2] = {g[0], g[1]};
+        nc_trim_guesses(g, 2, 6);
+        while (w[0].size() + w[1].size() > 4) w[w[1].size() >= w[0].size() ? 1 : 0].pop_back();
+        CHECK(g[0].size() == w[0].size() && g[1].size() == w[1].size());
+    }
+    std::mt19937_64 rng(5);
+    for (int k = 0; k < 3000; ++k) {
+        const int n = 2 + (int)(rng() % 3);
+        std::vector<int> g[4], w[4];
+        int before = n, after = n;
+        for (int i = 0; i < n; ++i) { for (int j = (int)(rng() % 6); j > 0; --j) g[i].push_back((int)rng()); w[i] = g[i]; before += (int)g[i].size(); }
+        nc_trim_guesses(g, n, NC_SHARED_ROWS);
+        bool ok = true;
+        for (int i = 0; i < n; ++i) { after += (int)g[i].size(); ok = ok && std::equal(g[i].begin(), g[i].end(), w[i].begin()); }   // only the last ones go
+        if (!ok || after != std::min(before, NC_SHARED_ROWS)) { CHECK(false); break; }
+    }
+}
+
+// Up to four conversations in a pass: who is in it, one that ends or pauses in the middle, one that is slow, a full slot.
+static void test_shared_passes() {
+    g_pretend_step_us = 300;                                // a pass takes a moment, so that those that write meet
+    for (const int convs : {2, 3, 4}) for (const bool guesses : {false, true}) {
+        auto o = sizes({1200, 1200, 1200, 3000});
+        o.lookup_min_match = guesses ? 6 : 0;
+        NcEngine e;
+        std::string err;
+        e.load(o, err);
+        NcTurns t(e);
+        t.set_pass_convs(convs);
+        const int len[4] = {900, 300, 600, 60};             // they end at different times
+        std::vector<int> got[4];
+        std::atomic<int> ready{0};
+        std::vector<std::thread> w;
+        for (int k = 0; k < 4; ++k) w.emplace_back([&, k] {
+            auto ids = prompt(40 + k, 100 + 30 * k);
+            const size_t start = ids.size();
+            int next = 0;
+            std::string er;
+            std::mt19937_64 rng(k);
+            bool first = true;
+            while (ids.size() < start + (size_t)len[k]) {   // in parts of 50: a pause gives the slot back
+                NcSlotView v(t);
+                auto ask = ids;
+                if (!first) ask.push_back(next);
+                const int have = v.reuse_prefix(ask.data(), {(int)ask.size(), 1000, 10}, er, (int)start);
+                CHECK(have == (first ? 0 : (int)ids.size()));
+                if (first) { CHECK(v.forward_tokens(ids.data(), (int)ids.size(), false, nullptr, &next, er)); ++ready; while (ready < 4) std::this_thread::sleep_for(100us); }
+                first = false;
+                for (size_t part = ids.size() + 50; ids.size() < part;) {
+                    std::vector<int> out;
+                    ids.push_back(next);
+                    const bool ok = guesses ? v.step_mtp_sample(next, 5, NcSamplingParams{}, rng, out, er) : v.forward_and_sample(&next, 1, 0, 1, 0, 0, 0, &next, er);
+                    CHECK(ok);
+                    if (!ok) return;
+                    if (guesses) { ids.insert(ids.end(), out.begin(), out.end() - 1); next = out.back(); }
+                    CHECK(v.cur_pos() == (int)ids.size());
+                }
+                v.ckpt_mark_later(4);
+            }
+            ids.push_back(next);
+            got[k] = std::move(ids);
+        });
+        for (auto& x : w) x.join();
+        CHECK(t.busy_slots() == 0);
+        NcEngine one;
+        one.load(sizes({3000}), err);
+        for (int k = 0; k < 4; ++k) {                       // each as alone, token by token
+            const size_t start = 100 + 30 * (size_t)k;
+            one.reset_state();
+            int next = 0;
+            CHECK(one.forward_tokens(got[k].data(), (int)start, false, nullptr, &next, err));
+            bool same = true;
+            for (size_t i = start; i < got[k].size() && same; ++i) {
+                same = got[k][i] == next;
+                if (i + 1 < got[k].size()) one.forward_tokens(&got[k][i], 1, false, nullptr, &next, err);
+            }
+            CHECK(same);
+        }
+        if (convs > 2) {
+            const auto p = t.passes();
+            std::printf("up to %d in a pass%s: %llu / %llu / %llu / %llu passes with 1 / 2 / 3 / 4\n", convs, guesses ? ", guesses" : "",
+                        (unsigned long long)p[0], (unsigned long long)p[1], (unsigned long long)p[2], (unsigned long long)p[3]);
+            CHECK(convs == 4 || p[3] == 0);
+            CHECK(p[(size_t)convs - 1] > (guesses ? 10 : 50));
+            if (!guesses) CHECK(p[0] + 2 * p[1] + 3 * p[2] + 4 * p[3] == 900 + 300 + 600 + 100);   // 60 are written in two parts
+        }
+    }
+    {   // one whose client is slow: the others wait for it now and then, not at every token; one in a full slot fails alone
+        NcEngine e;
+        std::string err;
+        e.load(sizes({300, 1200, 1200, 3000}), err);
+        NcTurns t(e);
+        t.set_pass_convs(4);
+        std::atomic<int> ready{0}, left{3}, bad{0};
+        std::vector<double> took(4);
+        std::vector<std::thread> w;
+        for (int k = 0; k < 4; ++k) w.emplace_back([&, k] {
+            auto ids = prompt(60 + k, k == 0 ? 200 : 100);
+            NcSlotView v(t);
+            std::string er;
+            int next = 0;
+            CHECK(v.reuse_prefix(ids.data(), {(int)ids.size(), k == 0 ? 50 : 1000, 10}, er, 100) == 0);
+            CHECK(v.forward_tokens(ids.data(), (int)ids.size(), false, nullptr, &next, er));
+            ++ready;
+            while (ready < 4) std::this_thread::sleep_for(100us);
+            const auto t0 = std::chrono::steady_clock::now();
+            for (int i = 0; i < (k == 0 ? 101 : 400); ++i) {
+                const bool ok = v.forward_and_sample(&next, 1, 0, 1, 0, 0, 0, &next, er);
+                if (!ok) { ++bad; CHECK(k == 0 && i == 100); break; }
+                if (k == 3) { std::this_thread::sleep_for(60ms); if (left < 3) break; }
+            }
+            took[(size_t)k] = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            if (k == 1 || k == 2) --left;
+        });
+        for (auto& x : w) x.join();
+        CHECK(bad == 1);
+        CHECK(took[1] < 4.0);                               // 400 passes that each waited 30 ms would be 12 s
+        std::printf("beside a slow one: 400 tokens in %.2f s\n", took[1]);
+    }
+    g_pretend_step_us = 0;
+}
+
 int main() {
     test_pick();
+    test_trim();
     test_waiting();
     test_no_starvation();
     test_move_and_ends();
     test_saved_later();
+    test_shared_passes();
     std::printf("nc_slots_test: %d passed, %d failed\n", g_pass.load(), g_fail.load());
     return g_fail ? 1 : 0;
 }

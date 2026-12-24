@@ -13,6 +13,7 @@
 #include "nc_mmproj.hpp"
 #include "nc_slot_pick.hpp"
 
+#include <array>
 #include <atomic>
 #include <cstdio>
 #include <map>
@@ -25,6 +26,7 @@ int g_pretend_loss = 0, g_pretend_step_us = 0;
 bool g_pretend_ckpt = true, g_pretend_later = true;
 int g_pretend_chunk = 2048;
 std::atomic<uint64_t> g_pretend_points{0}, g_pretend_files{0};
+std::array<std::atomic<uint64_t>, 5> g_pretend_passes{};   // by the number of conversations
 std::atomic<uint64_t> g_pretend_moves{0}, g_pretend_loads{0}, g_pretend_read{0};
 
 namespace {
@@ -258,7 +260,7 @@ bool NcEngine::ckpt_idle() const { return impl_->jobs.empty(); }
 void NcEngine::ckpt_mark(int) { Impl::In in(impl_->inside); impl_->save(active_slot_); }
 bool NcEngine::ckpt_on() const { return g_pretend_ckpt; }
 std::string NcEngine::ckpt_stats_json() const {
-    return "{\"points\":" + std::to_string(g_pretend_points.load()) + ",\"files\":" + std::to_string(g_pretend_files.load()) + ",\"moves\":" + std::to_string(g_pretend_moves.load()) + ",\"loads\":" + std::to_string(g_pretend_loads.load()) + ",\"read\":" + std::to_string(g_pretend_read.load()) + "}";
+    return "{\"passes\":[" + std::to_string(g_pretend_passes[2].load()) + "," + std::to_string(g_pretend_passes[3].load()) + "," + std::to_string(g_pretend_passes[4].load()) + "],\"points\":" + std::to_string(g_pretend_points.load()) + ",\"files\":" + std::to_string(g_pretend_files.load()) + ",\"moves\":" + std::to_string(g_pretend_moves.load()) + ",\"loads\":" + std::to_string(g_pretend_loads.load()) + ",\"read\":" + std::to_string(g_pretend_read.load()) + "}";
 }
 bool NcEngine::forward_tokens(const int* ids, int T, bool, std::vector<float>*, int* out, std::string& err) {
     const int me = active_slot_;
@@ -305,15 +307,51 @@ bool NcEngine::step_mtp_greedy(int last, int, std::vector<int>& out, std::string
 bool NcEngine::step_mtp_sample(int last, int d, const NcSamplingParams&, std::mt19937_64&, std::vector<int>& out, std::string& err) {
     return step_mtp_greedy(last, d, out, err);
 }
-bool NcEngine::step_pair(int b, const int last[2], const NcSamplingParams*, const uint64_t*, const bool*, std::vector<int> out[2], std::string& err) {
+bool NcEngine::step_pair(int b, const int last[2], const NcSamplingParams* sp, const uint64_t* seed, const bool* draft, std::vector<int> out[2], std::string& err) {
+    const int slots[2] = {active_slot_, b};
+    return step_shared(2, slots, last, sp, seed, draft, out, err);
+}
+// Guesses like the real one: some right, some wrong; what follows a wrong one is undone in that conversation only.
+bool NcEngine::step_shared(int n, const int slots[], const int last[], const NcSamplingParams[], const uint64_t[], const bool draft[],
+                           std::vector<int> out[], std::string& err) {
     Impl::In in(impl_->inside);
-    const int s[2] = {active_slot_, b};
-    if (b == active_slot_) die("a pair of one conversation");
-    for (int i = 0; i < 2; ++i) {
+    if (n < 2 || n > NC_MAX_SHARED || slots[0] != active_slot_) die("a pass of too few or too many, or the selected one is not first");
+    for (int i = 0; i < n; ++i) {
+        for (int j = 0; j < i; ++j) if (slots[i] == slots[j]) die("one conversation twice in a pass");
+        if (impl_->slots[(size_t)slots[i]].pos + 1 > opts_.ctx_of(slots[i])) { err = "context overflow"; return false; }   // nothing was changed
+    }
+    std::vector<int> guess[NC_MAX_SHARED];
+    for (int i = 0; i < n; ++i) {   // as many as there is room for, the text goes on from what is said after `last`
+        const Slot& x = impl_->slots[(size_t)slots[i]];
+        const int room = std::min(5, opts_.ctx_of(slots[i]) - x.pos - 2);
+        if (draft[i] && opts_.lookup_min_match > 0 && room > 0) guess[i].assign((size_t)(impl_->rng() % (uint64_t)(room + 1)), 0);
+    }
+    nc_trim_guesses(guess, n, NC_SHARED_ROWS);
+    int rows = n;
+    for (int i = 0; i < n; ++i) rows += (int)guess[i].size();
+    if (rows > NC_SHARED_ROWS) die("too many tokens in a pass");
+    ++g_pretend_passes[(size_t)n];
+    for (int i = 0; i < n; ++i) {
+        Slot& x = impl_->slots[(size_t)slots[i]];
+        const int ctx = opts_.ctx_of(slots[i]);
         bool ok = true;
-        impl_->read(s[i], opts_.ctx_of(s[i]), &last[i], 1, err, ok);
-        if (!ok) return false;
-        out[i].assign(1, Impl::say(impl_->slots[(size_t)s[i]]));
+        out[i].clear();
+        impl_->read(slots[i], ctx, &last[i], 1, err, ok);
+        if (!ok) die("a conversation of the pass has no room");
+        std::pair<int, uint64_t> good{x.pos, x.s};   // after the last right one
+        bool right = true;
+        for (size_t k = 0; k < guess[i].size(); ++k) {
+            const int want = Impl::say(x);
+            const int t = impl_->rng() % 3 ? want : 1000 + 97 + (int)(impl_->rng() % 26);
+            right = right && t == want;
+            impl_->read(slots[i], ctx, &t, 1, err, ok);
+            if (!ok) die("a guess past the end of the slot");
+            if (right) { out[i].push_back(t); good = {x.pos, x.s}; }
+        }
+        if (!right) {   // position, state and tokens go back; the rows that were written stay and are written again
+            x.pos = good.first; x.s = good.second; x.toks.resize((size_t)x.pos);
+        }
+        out[i].push_back(Impl::say(x));
     }
     cur_pos_ = impl_->slots[(size_t)active_slot_].pos;
     return true;

@@ -356,6 +356,10 @@ public:
                             float temp, float top_p, float min_p, int top_k,
                             uint64_t rng_seed, int* out_id, std::string& err);
 
+    // One writing step of n conversations (2 to NC_MAX_SHARED, slots[0] is the selected one) in a single pass, at most
+    // NC_SHARED_ROWS tokens with the guesses. step_pair is this with two.
+    bool step_shared(int n, const int slots[], const int last[], const NcSamplingParams sp[], const uint64_t seed[], const bool draft[],
+                     std::vector<int> out[], std::string& err);
     // One writing step of the selected conversation and of slot_b in a single pass: the large matrix steps and the experts
     // are shared, each conversation keeps its own recurrent state and KV cache. With --lookup and draft[i], guesses from
     // the conversation's own earlier text are checked in the same pass. out[i] = the next tokens (at least one).

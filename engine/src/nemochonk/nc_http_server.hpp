@@ -946,6 +946,8 @@ inline int run_openai_http_server(NcEngine& engine,
                 oss << (i ? "," : "") << "{\"ctx\":" << use[i].ctx << ",\"tokens\":" << use[i].tokens << ",\"busy\":" << (use[i].busy ? "true" : "false") << "}";
             oss << "],\"kv_token_bytes\":" << engine.kv_token_bytes() << ",\"state_bytes\":" << engine.state_bytes()
                 << ",\"waiting\":" << turns.waiting() << ",\"slots_busy\":" << turns.busy_slots() << ",\"steps_shared\":" << shared << ",\"steps_single\":" << single
+                << (turns.pass_convs() > 2 ? ",\"steps_with\":[" + std::to_string(turns.passes()[0]) + "," + std::to_string(turns.passes()[1]) + "," +
+                                             std::to_string(turns.passes()[2]) + "," + std::to_string(turns.passes()[3]) + "]" : std::string())
                 << ",\"paused\":" << paused.count() << ",\"ckpt\":" << engine.ckpt_stats_json() << "}";
             send_json_response(cli, 200, "OK", oss.str(), cors_hdrs);
             nc_close_sock(cli);

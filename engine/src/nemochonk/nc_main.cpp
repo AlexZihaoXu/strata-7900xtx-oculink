@@ -748,6 +748,88 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
 
 }  // namespace
 
+// --bench-shared FILE: up to four prompts, separated by lines of "=====", one for each slot. Each writes an answer alone at
+// temperature 0. Then the same answers are read again token by token, by 1, 2, 3 and 4 conversations in one pass: what a pass
+// costs, and whether the model says the same as alone. Greedy text is not repeatable from run to run, so the text is fixed and
+// the scores of its tokens are compared: the mean of -log p, and how often the best token is the next one of the text.
+static int run_bench_shared(NcEngine& eng, const TekkenTokenizer& tok, const std::string& file, int most, int repeats) {
+    std::ifstream f(file);
+    std::vector<std::string> texts(1);
+    for (std::string line; std::getline(f, line);) {
+        if (line == "=====") texts.emplace_back();
+        else texts.back() += line + "\n";
+    }
+    const int n = std::min({(int)texts.size(), eng.slots(), NC_MAX_SHARED});
+    if (texts[0].empty() || n < 2) { std::fprintf(stderr, "--bench-shared: needs two prompts in %s and two slots\n", file.c_str()); return 1; }
+    const int V = eng.config().vocab_size;
+    std::string err;
+    std::vector<std::vector<int>> prompt((size_t)n), text((size_t)n);
+    std::vector<float> lg((size_t)V * NC_MAX_SHARED);
+    auto fail = [&] { std::fprintf(stderr, "BENCH ERROR: %s\n", err.c_str()); return 1; };
+    auto read = [&](int s, int& next) {
+        eng.select_slot(s);
+        eng.reset_state();
+        return eng.forward_tokens(prompt[(size_t)s].data(), (int)prompt[(size_t)s].size(), false, nullptr, &next, err);
+    };
+    size_t steps = (size_t)most;
+    for (int s = 0; s < n; ++s) {
+        std::vector<TekkenTokenizer::ChatMessage> m(1);
+        m[0].role = "user";
+        m[0].content = texts[(size_t)s];
+        prompt[(size_t)s] = tok.encode_chat_v15_messages(m, "none", "");
+        int next = 0;
+        if (!read(s, next)) return fail();
+        auto& t = text[(size_t)s];
+        while ((int)t.size() < most && next != TekkenTokenizer::ID_EOS) {
+            t.push_back(next);
+            if (!eng.forward_tokens(&t.back(), 1, false, nullptr, &next, err)) return fail();
+        }
+        steps = std::min(steps, t.size());
+        std::printf("[shared] conversation %d: prompt %d tokens, text %d tokens\n", s, (int)prompt[(size_t)s].size(), (int)t.size());
+    }
+    if (steps < 2) { std::fprintf(stderr, "--bench-shared: an answer is too short\n"); return 1; }
+    for (int rep = 0; rep < repeats; ++rep) for (int k = 1; k <= n; ++k) for (int first = 0; first < (k == 1 ? n : 1); ++first) {
+        int next = 0;
+        for (int s = first; s < first + k; ++s) if (!read(s, next)) return fail();
+        double nll[NC_MAX_SHARED] = {}, sum = 0;
+        int same[NC_MAX_SHARED] = {};
+        std::vector<double> ms;
+        eng.select_slot(first);
+        eng.reset_stats();
+        for (size_t i = 0; i + 1 < steps; ++i) {
+            int slot[NC_MAX_SHARED], last[NC_MAX_SHARED];
+            NcSamplingParams sp[NC_MAX_SHARED];
+            const uint64_t seed[NC_MAX_SHARED] = {};
+            const bool draft[NC_MAX_SHARED] = {};
+            std::vector<int> out[NC_MAX_SHARED];
+            for (int c = 0; c < k; ++c) { slot[c] = first + c; last[c] = text[(size_t)(first + c)][i]; sp[c].temp = 0.0f; }
+            eng.select_slot(first);
+            const auto a = std::chrono::steady_clock::now();
+            if (k == 1 ? !eng.forward_tokens(last, 1, false, nullptr, &next, err) : !eng.step_shared(k, slot, last, sp, seed, draft, out, err)) return fail();
+            ms.push_back(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - a).count());
+            if (!eng.logits_rows(0, k, lg.data(), err)) return fail();
+            for (int c = 0; c < k; ++c) {
+                const float* l = lg.data() + (size_t)c * V;
+                const int want = text[(size_t)(first + c)][i + 1];
+                const float top = *std::max_element(l, l + V);
+                double z = 0;
+                for (int v = 0; v < V; ++v) z += std::exp((double)(l[v] - top));
+                nll[c] += std::log(z) - (double)(l[want] - top);
+                same[c] += (k == 1 ? next : out[c].back()) == want;
+            }
+        }
+        for (double m : ms) sum += m;
+        std::sort(ms.begin(), ms.end());
+        const auto& st = eng.stats();
+        std::printf("[shared] %d in a pass: %.2f ms per pass (median %.2f), %.1f tok/s together, %.1f%% of experts in VRAM; score and next tokens as in the text:",
+                    k, sum / (double)ms.size(), ms[ms.size() / 2], 1000.0 * k * (double)ms.size() / sum, 100.0 * (double)st.vram_expert_hits / (double)std::max<uint64_t>(1, st.total_expert_lookups));
+        for (int c = 0; c < k; ++c) std::printf(" [%d] %.4f %d", first + c, nll[c] / (double)ms.size(), same[c]);
+        std::printf(" of %d\n", (int)ms.size());
+        std::fflush(stdout);
+    }
+    return 0;
+}
+
 // --score FILE: how well the model predicts real text, and how far its scores are from a reference run.
 // FILE holds passages separated by byte 0x1E; the first line of each is "name tokens first", tokens = how many are used,
 // first = position of the first scored one. Modes: rN reads in pieces of N tokens (0 = one piece), wN reads up to `first`
@@ -888,7 +970,7 @@ int main(int argc, char** argv) {
     int top_k = 0;
     uint64_t seed = 42;
     bool do_info = false, do_bench = false, do_serve = false;
-    std::string bench_steps_file;
+    std::string bench_steps_file, bench_shared_file;
     std::string score_file, score_modes = "r0,w5", score_ref;
     NcHttpServerConfig http_cfg;
     int http_port = 0;
@@ -904,6 +986,7 @@ int main(int argc, char** argv) {
         else if (a == "--info") do_info = true;
         else if (a == "--bench") do_bench = true;
         else if (a == "--bench-steps") { do_bench = true; bench_steps_file = nx(); }
+        else if (a == "--bench-shared") { do_bench = true; bench_shared_file = nx(); }
         else if (a == "--score") score_file = nx();
         else if (a == "--score-modes") score_modes = nx();
         else if (a == "--score-ref") score_ref = nx();
@@ -1150,6 +1233,8 @@ int main(int argc, char** argv) {
         }
         return 0;
     }
+
+    if (do_bench && !bench_shared_file.empty()) return run_bench_shared(eng, tok, bench_shared_file, bench_tg, bench_repeats);
 
     if (do_bench && !bench_steps_file.empty()) {
         // Cost of several tokens per pass while writing: write a reference answer to a real text one token at a time,

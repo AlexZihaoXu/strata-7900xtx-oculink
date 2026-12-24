@@ -1091,6 +1091,17 @@ struct NcCkptCtx {
     }
 };
 
+// Conversations that share one writing pass: rows [at[i], at[i + 1]) of the pass belong to conversation i, which has its own
+// recurrent state (S = GdpState) or cache (S = DsaCache, with its position in `pos`).
+template <class S>
+struct NcSharedRows {
+    int n = 0;
+    S* of[NC_MAX_SHARED] = {};
+    int pos[NC_MAX_SHARED] = {};
+    int at[NC_MAX_SHARED + 1] = {};
+    int rows(int i) const { return at[i + 1] - at[i]; }
+};
+
 struct NcEngine::Impl {
     ColdPump pump;
     // CPU cost model: each group of up to cpu_grp tokens reads the expert once. cpu_scale follows the measured times.
@@ -1503,8 +1514,21 @@ struct NcEngine::Impl {
         std::vector<NcImageRows> image_rows;
     };
     std::vector<SlotState> parked;
-    int pair_ctx = 0;    // step_pair: how many tokens that conversation's slot has room for
-    int pair_rows = 1;   // step_pair: rows of the selected conversation, the rest belongs to `pair`
+    // step_shared, while its pass runs: the conversations in it. 0 is the selected one (of[0] is null); n = 0: not shared.
+    NcSharedRows<SlotState> share;
+    int share_ctx[NC_MAX_SHARED] = {};   // how many tokens each one's slot has room for
+
+    // The states or caches of one layer for the conversations of the shared pass.
+    template <class S>
+    const NcSharedRows<S>* shared_rows(NcSharedRows<S>& r, std::vector<S>& selected, std::vector<S> SlotState::*part, size_t layer, int pos) const {
+        r.n = share.n;
+        for (int i = 0; i < r.n; ++i) {
+            r.of[i] = i ? &(share.of[i]->*part)[layer] : &selected[layer];
+            r.pos[i] = i ? share.of[i]->cur_pos : pos;
+        }
+        std::copy(share.at, share.at + r.n + 1, r.at);
+        return &r;
+    }
 
     // Puts the recurrent states of one conversation back to row `row` of the recorded history, one launch per GPU.
     bool rollback_gdp(int gi, int slot, const std::vector<GdpState>& states, const NcConfig& cfg, int row, std::string& err) {
@@ -1540,7 +1564,6 @@ struct NcEngine::Impl {
         NC_CUDA_CHECK(cudaGetLastError());
         return true;
     }
-    SlotState* pair = nullptr;   // forward_pair: row 1 of the pass belongs to this conversation
     std::unique_ptr<strata::spec::SuffixDrafter> suffix_drafter;
     size_t suffix_synced_len = 0;
     double mtp_accept_ema = 0.70;
@@ -2676,9 +2699,8 @@ struct NcEngine::Impl {
 
     void run_dsa_mixer(GpuCtx& g, const DsaWeights& d, DsaCache& c, const NcConfig& cfg,
                        const __nv_bfloat16* x_in, __nv_bfloat16* x_out, int pos_start, int T,
-                       const uint8_t* x_q8_pre = nullptr, DsaCache* c2 = nullptr, int pos2 = 0, int r0 = 1) {
-        // c2: rows of two conversations, rows r0.. start at position pos2 of cache c2
-        const int rn[2] = {r0, T - r0}, ro[2] = {0, r0};
+                       const uint8_t* x_q8_pre = nullptr, const NcSharedRows<DsaCache>* sh = nullptr) {
+        // sh: rows of several conversations, each with its own cache and position; `c` and `pos_start` are those of the first
         const int q_dim     = cfg.n_heads * cfg.head_dim;
         const int kv_dim    = cfg.n_kv_heads * cfg.head_dim;
         const int idx_k_dim = cfg.dsa_head_dim;
@@ -2730,19 +2752,21 @@ struct NcEngine::Impl {
             nc_linear(g.cublas, x_in, d.idx_wk, g.d_idx_k, T, g.d_fp8_deq, g.stream, x_q8, g.d_act_q8, g.fp8_deq_elems);
         }
 
-        if (c2) {
-            nc_kv_cache_append(p_k, p_v, c.k_cache, c.v_cache, pos_start, r0, cfg.head_dim, g.stream, c.kv_type);
-            nc_kv_cache_append(p_k + (size_t)r0 * kv_dim, p_v + (size_t)r0 * kv_dim, c2->k_cache, c2->v_cache, pos2, T - r0, cfg.head_dim, g.stream, c2->kv_type);
+        if (sh) {
+            for (int r = 0; r < sh->n; ++r)
+                nc_kv_cache_append(p_k + (size_t)sh->at[r] * kv_dim, p_v + (size_t)sh->at[r] * kv_dim, sh->of[r]->k_cache, sh->of[r]->v_cache,
+                                   sh->pos[r], sh->rows(r), cfg.head_dim, g.stream, sh->of[r]->kv_type);
         } else nc_kv_cache_append(p_k, p_v, c.k_cache, c.v_cache, pos_start, T, cfg.head_dim, g.stream, c.kv_type);
         nc_layernorm_bf16(p_ik, d.idx_k_norm_w, d.idx_k_norm_b, g.d_idx_kn, T, idx_k_dim, cfg.dsa_norm_eps, g.stream);
-        if (c2) {
-            nc_idx_k_cache_append(g.d_idx_kn, c.idx_k_cache, pos_start, r0, idx_k_dim, g.stream);
-            nc_idx_k_cache_append(g.d_idx_kn + (size_t)r0 * idx_k_dim, c2->idx_k_cache, pos2, T - r0, idx_k_dim, g.stream);
+        if (sh) {
+            for (int r = 0; r < sh->n; ++r)
+                nc_idx_k_cache_append(g.d_idx_kn + (size_t)sh->at[r] * idx_k_dim, sh->of[r]->idx_k_cache, sh->pos[r], sh->rows(r), idx_k_dim, g.stream);
         } else nc_idx_k_cache_append(g.d_idx_kn, c.idx_k_cache, pos_start, T, idx_k_dim, g.stream);
 
         const int32_t* sparse_ptr = nullptr;
-        const bool sparse0 = c2 && pos_start + r0 > cfg.dsa_topk, sparse1 = c2 && pos2 + T - r0 > cfg.dsa_topk;
-        if (c2 ? sparse0 || sparse1 : pos_start + T > cfg.dsa_topk) {
+        bool sparse[NC_MAX_SHARED] = {}, any_sparse = !sh && pos_start + T > cfg.dsa_topk;
+        for (int r = 0; sh && r < sh->n; ++r) any_sparse |= sparse[r] = sh->pos[r] + sh->rows(r) > cfg.dsa_topk;
+        if (any_sparse) {
             if (d.fused_in_mode == 0) {
                 nc_linear(g.cublas, x_in, d.idx_w_proj, g.d_idx_w, T, g.d_fp8_deq, g.stream, x_q8, g.d_act_q8, g.fp8_deq_elems);
             }
@@ -2753,11 +2777,11 @@ struct NcEngine::Impl {
             // Shorter contexts fit more rows in the same scratch memory.
             const int fit = (int)std::min<int64_t>(1024, (int64_t)g.idx_score_elems / (pos_start + T) / 64 * 64);
             const int tile = T > GpuCtx::IDX_TILE ? std::max(GpuCtx::IDX_TILE, fit) : GpuCtx::IDX_TILE;
-            for (int r = 0; c2 && r < 2; ++r) if (r ? sparse1 : sparse0)
-                nc_dsa_indexer_topk(g.d_idx_q + (size_t)ro[r] * idx_q_stride, p_iw + (size_t)ro[r] * idx_w_dim, (r ? *c2 : c).idx_k_cache,
-                                    g.d_idx_scores, g.d_idx_topk + (size_t)ro[r] * cfg.dsa_topk, r ? pos2 : pos_start, rn[r],
+            for (int r = 0; sh && r < sh->n; ++r) if (sparse[r])
+                nc_dsa_indexer_topk(g.d_idx_q + (size_t)sh->at[r] * idx_q_stride, p_iw + (size_t)sh->at[r] * idx_w_dim, sh->of[r]->idx_k_cache,
+                                    g.d_idx_scores, g.d_idx_topk + (size_t)sh->at[r] * cfg.dsa_topk, sh->pos[r], sh->rows(r),
                                     cfg.dsa_n_heads, cfg.dsa_head_dim, cfg.dsa_topk, g.stream, g.d_idx_topk_scratch, nc_expert_tc_ok(g.sm_version));
-            for (int t0 = 0; !c2 && t0 < T; t0 += tile) {
+            for (int t0 = 0; !sh && t0 < T; t0 += tile) {
                 const int tc = std::min(tile, T - t0);
                 nc_dsa_indexer_topk(g.d_idx_q + (size_t)t0 * idx_q_stride,
                                     p_iw + (size_t)t0 * idx_w_dim,
@@ -2773,12 +2797,12 @@ struct NcEngine::Impl {
         const int mqa_max_kv = sparse_ptr ? cfg.dsa_topk : (pos_start + T);
         const bool mqa_uses_merge = (cfg.head_dim != 256 || (cfg.n_heads & 15) != 0) || (T == 1 && mqa_max_kv >= 512);
         uint8_t* wo_q8 = (T == 1 && mqa_uses_merge && nc_qtype_is_kquant(d.wo.qtype)) ? g.d_act_q8 : nullptr;
-        if (c2) {
-            for (int r = 0; r < 2; ++r) {
-                DsaCache& cr = r ? *c2 : c;
-                nc_mqa_attention(p_q + (size_t)ro[r] * q_dim, cr.k_cache, cr.v_cache, (r ? sparse1 : sparse0) ? g.d_idx_topk + (size_t)ro[r] * cfg.dsa_topk : nullptr,
-                                 cfg.dsa_topk, g.d_dsa_o + (size_t)ro[r] * q_dim, g.d_attn_split_o, g.d_attn_split_ml,
-                                 r ? pos2 : pos_start, rn[r], cfg.n_heads, cfg.head_dim, g.stream, nullptr, cr.kv_type,
+        if (sh) {
+            for (int r = 0; r < sh->n; ++r) {
+                DsaCache& cr = *sh->of[r];
+                nc_mqa_attention(p_q + (size_t)sh->at[r] * q_dim, cr.k_cache, cr.v_cache, sparse[r] ? g.d_idx_topk + (size_t)sh->at[r] * cfg.dsa_topk : nullptr,
+                                 cfg.dsa_topk, g.d_dsa_o + (size_t)sh->at[r] * q_dim, g.d_attn_split_o, g.d_attn_split_ml,
+                                 sh->pos[r], sh->rows(r), cfg.n_heads, cfg.head_dim, g.stream, nullptr, cr.kv_type,
                                  nc_tc_ok(g.sm_version) || nc_expert_tc_ok(g.sm_version));
             }
         } else nc_mqa_attention(p_q, c.k_cache, c.v_cache, sparse_ptr, cfg.dsa_topk,
@@ -2790,9 +2814,8 @@ struct NcEngine::Impl {
 
     void run_gdp_mixer(GpuCtx& g, const GdpWeights& w, GdpState& st, const NcConfig& cfg,
                        const __nv_bfloat16* x_in, __nv_bfloat16* x_out, int T,
-                       const uint8_t* x_q8_pre = nullptr, GdpState* st2 = nullptr, int r0 = 1) {
-        // st2: rows of two conversations, rows r0.. use state st2
-        const int rn[2] = {r0, T - r0}, ro[2] = {0, r0};
+                       const uint8_t* x_q8_pre = nullptr, const NcSharedRows<GdpState>* sh = nullptr) {
+        // sh: rows of several conversations, each with its own state; `st` is that of the first
         const int dq = cfg.gdp_q_dim();
         const int dk = cfg.gdp_k_dim();
         const int dv = cfg.gdp_v_dim();
@@ -2867,13 +2890,13 @@ struct NcEngine::Impl {
 
         g_prof.mark("GDP: linear in", g.stream);
         if (rows) nc_gdp_conv_rows(p_q, q_c, st.q_conv, w.q_conv1d, dq, sq, p_k, k_c, st.k_conv, w.k_conv1d, dk, sk, p_v, v_c, st.v_conv, w.v_conv1d, dv, sv, T, g.stream);
-        else if (st2) {
-            for (int r = 0; r < 2; ++r) {
-                GdpState& s = r ? *st2 : st;
-                const size_t o = (size_t)ro[r];
+        else if (sh) {
+            for (int r = 0; r < sh->n; ++r) {
+                GdpState& s = *sh->of[r];
+                const size_t o = (size_t)sh->at[r];
                 nc_gdp_conv1d_silu_qkv(p_q + o * dq, g.d_gdp_q_c + o * dq, s.q_conv, w.q_conv1d, dq,
                                        p_k + o * dk, g.d_gdp_k_c + o * dk, s.k_conv, w.k_conv1d, dk,
-                                       p_v + o * dv, g.d_gdp_v_c + o * dv, s.v_conv, w.v_conv1d, dv, rn[r], g.stream,
+                                       p_v + o * dv, g.d_gdp_v_c + o * dv, s.v_conv, w.v_conv1d, dv, sh->rows(r), g.stream,
                                        rec ? s.q_conv_hist + o * dq * 3 : nullptr,
                                        rec ? s.k_conv_hist + o * dk * 3 : nullptr,
                                        rec ? s.v_conv_hist + o * dv * 3 : nullptr);
@@ -2898,15 +2921,15 @@ struct NcEngine::Impl {
         const bool use_wy = (T >= wy_min_t && !rec && g.d_gdp_wy != nullptr &&
                              cfg.gdp_qk_head_dim == 128 && cfg.gdp_v_head_dim == 64 &&
                              cfg.gdp_num_householder == 3);
-        if (st2) {
+        if (sh) {
             const int dout = cfg.gdp_n_v_heads * cfg.gdp_v_head_dim;
             const size_t ssm_n = (size_t)cfg.gdp_n_v_heads * cfg.gdp_v_head_dim * cfg.gdp_qk_head_dim;
-            for (int r = 0; r < 2; ++r) {
-                const size_t o = (size_t)ro[r];
-                GdpState& s = r ? *st2 : st;
+            for (int r = 0; r < sh->n; ++r) {
+                const size_t o = (size_t)sh->at[r];
+                GdpState& s = *sh->of[r];
                 nc_gdp_recurrence(q_c + o * dq, k_c + o * dk, v_c + o * dv, p_d + o * dd, p_b + o * db,
                                   w.A_log, w.dt_bias, s.ssm, g.d_gdp_o + o * dout,
-                                  rn[r], cfg.gdp_n_v_heads, cfg.gdp_qk_head_dim, cfg.gdp_v_head_dim,
+                                  sh->rows(r), cfg.gdp_n_v_heads, cfg.gdp_qk_head_dim, cfg.gdp_v_head_dim,
                                   cfg.gdp_num_householder, cfg.gdp_decay_lower_bound, g.stream, rec ? s.ssm_hist + o * ssm_n : nullptr, cfg.is_gguf, cfg.gdp_hh_outer);
             }
         } else if (!use_wy ||
@@ -6932,55 +6955,79 @@ bool NcEngine::sample_row(int row, const NcSamplingParams& sp, uint64_t rng_seed
 
 bool NcEngine::step_pair(int slot_b, const int last[2], const NcSamplingParams sp[2], const uint64_t seed[2], const bool draft[2],
                          std::vector<int> out[2], std::string& err) {
-    if (slot_b == active_slot_ || slot_b < 0 || slot_b >= (int)impl_->parked.size()) { err = "step_pair: bad slot"; return false; }
-    auto& other = impl_->parked[(size_t)slot_b];
-    if (other.cur_pos + 1 > opts_.ctx_of(slot_b)) { err = "context overflow in the second conversation"; return false; }
-    const int V = cfg_.vocab_size;
-    const int saved[2] = {cur_pos_, other.cur_pos};
-    // Guesses from each conversation's own earlier text, at most 6 rows in all (the size of the small-batch buffers).
-    std::vector<int> dr[2];
-    for (int i = 0; i < 2; ++i) {
-        out[i].clear();
-        auto& sd = i ? other.suffix_drafter : impl_->suffix_drafter;
-        const int room = std::min({5, opts_.lookup_max_t, opts_.ctx_of(i ? slot_b : active_slot_) - saved[i] - 2});
-        if (!draft[i] || !sd || opts_.lookup_min_match <= 0) continue;
-        Impl::sync_drafter(*sd, i ? other.suffix_synced_len : impl_->suffix_synced_len, i ? other.active_tokens : active_tokens_, last[i]);
-        int32_t buf[5] = {};
-        const int n = room > 0 ? sd->propose(room, buf) : 0;
-        dr[i].assign(buf, buf + std::max(0, n));
+    const int slots[2] = {active_slot_, slot_b};
+    return step_shared(2, slots, last, sp, seed, draft, out, err);
+}
+
+bool NcEngine::step_shared(int n, const int slots[], const int last[], const NcSamplingParams sp[], const uint64_t seed[], const bool draft[],
+                           std::vector<int> out[], std::string& err) {
+    if (n < 2 || n > NC_MAX_SHARED || slots[0] != active_slot_) { err = "step_shared: 2 to 4 conversations, the selected one first"; return false; }
+    for (int i = 1; i < n; ++i) {
+        bool ok = slots[i] >= 0 && slots[i] < (int)impl_->parked.size();
+        for (int j = 0; j < i; ++j) ok = ok && slots[i] != slots[j];
+        if (!ok) { err = "step_shared: bad slot"; return false; }
+        if (impl_->parked[(size_t)slots[i]].cur_pos + 1 > opts_.ctx_of(slots[i])) { err = "context overflow in another conversation of the pass"; return false; }
     }
-    while (dr[0].size() + dr[1].size() > 4) dr[dr[1].size() >= dr[0].size() ? 1 : 0].pop_back();
-    const int r0 = 1 + (int)dr[0].size(), rows = r0 + 1 + (int)dr[1].size();
+    // What belongs to conversation i: 0 is the selected one, the others are parked.
+    auto parked = [&](int i) -> Impl::SlotState& { return impl_->parked[(size_t)slots[i]]; };
+    const int V = cfg_.vocab_size;
+    int saved[NC_MAX_SHARED];
+    for (int i = 0; i < n; ++i) saved[i] = i ? parked(i).cur_pos : cur_pos_;
+    // Guesses from each conversation's own earlier text, at most 6 rows in all (the size of the small-batch buffers).
+    std::vector<int> dr[NC_MAX_SHARED];
+    for (int i = 0; i < n; ++i) {
+        out[i].clear();
+        auto& sd = i ? parked(i).suffix_drafter : impl_->suffix_drafter;
+        const int room = std::min({5, opts_.lookup_max_t, opts_.ctx_of(slots[i]) - saved[i] - 2});
+        if (!draft[i] || !sd || opts_.lookup_min_match <= 0) continue;
+        Impl::sync_drafter(*sd, i ? parked(i).suffix_synced_len : impl_->suffix_synced_len, i ? parked(i).active_tokens : active_tokens_, last[i]);
+        int32_t buf[5] = {};
+        const int k = room > 0 ? sd->propose(room, buf) : 0;
+        dr[i].assign(buf, buf + std::max(0, k));
+    }
+    nc_trim_guesses(dr, n, NC_SHARED_ROWS);
     std::vector<int> in;
-    for (int i = 0; i < 2; ++i) { in.push_back(last[i]); in.insert(in.end(), dr[i].begin(), dr[i].end()); }
+    auto& sh = impl_->share;
+    for (int i = 0; i < n; ++i) {
+        sh.at[i] = (int)in.size();
+        sh.of[i] = i ? &parked(i) : nullptr;
+        impl_->share_ctx[i] = opts_.ctx_of(slots[i]);
+        in.push_back(last[i]);
+        in.insert(in.end(), dr[i].begin(), dr[i].end());
+    }
+    const int rows = sh.at[n] = (int)in.size();
 
     const NcStats before = stats_;
-    impl_->pair = &other;
-    impl_->pair_ctx = opts_.ctx_of(slot_b);
-    impl_->pair_rows = r0;
+    sh.n = n;
     impl_->defer_final_sync = true;   // the output scores below go on the same stream and end in one sync
-    impl_->record_gdp_hist = rows > 2;
+    impl_->record_gdp_hist = rows > n;
     const bool ok = forward_input_impl(in.data(), nullptr, rows, false, nullptr, nullptr, err);
     impl_->record_gdp_hist = false;
     impl_->defer_final_sync = false;
-    impl_->pair = nullptr;
+    sh.n = 0;
     if (!ok) return false;
-    auto split = [&](uint64_t NcStats::*f) { const uint64_t d = (stats_.*f - before.*f) * (uint64_t)(rows - r0) / (uint64_t)rows; stats_.*f -= d; other.stats.*f += d; };
+    auto split = [&](uint64_t NcStats::*f) {
+        const uint64_t all = stats_.*f - before.*f;
+        for (int i = 1; i < n; ++i) { const uint64_t d = all * (uint64_t)sh.rows(i) / (uint64_t)rows; stats_.*f -= d; parked(i).stats.*f += d; }
+    };
     split(&NcStats::total_expert_lookups); split(&NcStats::vram_expert_hits); split(&NcStats::cpu_expert_misses);
 
     auto& gl = impl_->gpus.back();
     NC_CUDA_CHECK(cudaSetDevice(gl.dev_id));
     const uint8_t* q8 = impl_->is_gguf && nc_qtype_is_kquant(gl.output_w.qtype) ? gl.d_act_q8 : nullptr;
     nc_linear_f32(gl.cublas, gl.d_final_h, gl.output_w, gl.d_logits, rows, gl.d_fp8_deq, gl.stream, q8, gl.d_act_q8, gl.fp8_deq_elems);
-    int32_t best[6] = {};
-    for (int r = 0; r < rows; ++r) if (sp[r >= r0].temp <= 0.0f)
-        nc_argmax_f32(gl.d_logits + (size_t)r * V, V, gl.d_argmax_id + r, gl.d_argmax_val + r, gl.stream);
-    if (sp[0].temp <= 0.0f || sp[1].temp <= 0.0f)
-        NC_CUDA_CHECK(cudaMemcpyAsync(best, gl.d_argmax_id, (size_t)rows * sizeof(int32_t), cudaMemcpyDeviceToHost, gl.stream));
+    int32_t best[NC_SHARED_ROWS] = {};
+    bool any_greedy = false;
+    for (int i = 0; i < n; ++i) if (sp[i].temp <= 0.0f) {
+        any_greedy = true;
+        for (int r = sh.at[i]; r < sh.at[i + 1]; ++r)
+            nc_argmax_f32(gl.d_logits + (size_t)r * V, V, gl.d_argmax_id + r, gl.d_argmax_val + r, gl.stream);
+    }
+    if (any_greedy) NC_CUDA_CHECK(cudaMemcpyAsync(best, gl.d_argmax_id, (size_t)rows * sizeof(int32_t), cudaMemcpyDeviceToHost, gl.stream));
     NC_CUDA_CHECK(cudaStreamSynchronize(gl.stream));
 
-    for (int i = 0; i < 2; ++i) {
-        const int off = i ? r0 : 0, nd = (int)dr[i].size();
+    for (int i = 0; i < n; ++i) {
+        const int off = sh.at[i], nd = (int)dr[i].size();
         int accepted = 0;
         if (sp[i].temp <= 0.0f) {
             while (accepted < nd && best[off + accepted] == dr[i][(size_t)accepted]) ++accepted;
@@ -7000,18 +7047,18 @@ bool NcEngine::step_pair(int slot_b, const int last[2], const NcSamplingParams s
                 return row.data();
             };
             accepted = nc_spec_verify_drafts(dr[i], V, sp[i], target, rng, out[i]);
-            if (accepted < 0) { err = "step_pair: logits copy failed"; return false; }
+            if (accepted < 0) { err = "step_shared: logits copy failed"; return false; }
         }
         if (nd == 0) continue;
-        (i ? other.suffix_drafter : impl_->suffix_drafter)->observe(nd, accepted);
-        NcStats& st = i ? other.stats : stats_;
+        (i ? parked(i).suffix_drafter : impl_->suffix_drafter)->observe(nd, accepted);
+        NcStats& st = i ? parked(i).stats : stats_;
         st.lookup_drafted += (uint64_t)nd;
         st.lookup_accepted += (uint64_t)accepted;
         st.lookup_steps += 1;
         if (accepted < nd) {   // wrong guesses: back to the state after the last right one
-            if (!impl_->rollback_gdp(0, i ? slot_b : active_slot_, i ? other.gdp_states : impl_->gdp_states, cfg_, off + accepted, err)) return false;
-            (i ? other.cur_pos : cur_pos_) = saved[i] + accepted + 1;
-            (i ? other.active_tokens : active_tokens_).resize((size_t)(saved[i] + accepted + 1));
+            if (!impl_->rollback_gdp(0, slots[i], i ? parked(i).gdp_states : impl_->gdp_states, cfg_, off + accepted, err)) return false;
+            (i ? parked(i).cur_pos : cur_pos_) = saved[i] + accepted + 1;
+            (i ? parked(i).active_tokens : active_tokens_).resize((size_t)(saved[i] + accepted + 1));
         }
     }
     return true;
@@ -7036,8 +7083,8 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
         err = "forward_input_impl: both token_ids and emb_bf16 are null";
         return false;
     }
-    Impl::SlotState* const pr = impl_->pair;   // two conversations: rows [0, r0) and [r0, T)
-    const int r0 = impl_->pair_rows;
+    const auto* const pr = impl_->share.n ? &impl_->share : nullptr;   // several conversations: rows [0, r0) are the selected one's
+    const int r0 = pr ? pr->at[1] : T;
     // every image token of this call has encoder rows (checked before anything changes)
     if (token_ids && !image_rows_cover(token_ids, pr ? r0 : T, cur_pos_, err)) return false;
     if (token_ids && pr)
@@ -7050,7 +7097,8 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
               " > ctx=" + std::to_string(ctx) + " of slot " + std::to_string(active_slot_);
         return false;
     }
-    if (pr && pr->cur_pos + (T - r0) > impl_->pair_ctx) { err = "context overflow in the second conversation"; return false; }
+    for (int i = 1; pr && i < pr->n; ++i)
+        if (pr->of[i]->cur_pos + pr->rows(i) > impl_->share_ctx[i]) { err = "context overflow in another conversation of the pass"; return false; }
 
     // STRATA_ADAPT_ASYNC: between passes, commit finished swaps and start more while writing; a prompt first finishes those in flight.
     // A short pass inside a long prompt's gap (another conversation writing) leaves them alone.
@@ -7111,7 +7159,8 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
         // Update physical DSA KV token map and invalidate any prefix checkpoints whose KV range is overwritten
         impl_->prefix_kv.on_trunk_write(cur_pos_, token_ids ? (token_ids + done) : nullptr,
                                         pr ? r0 : chunk, impl_->checkpoints);
-        if (pr) pr->prefix_kv.on_trunk_write(pr->cur_pos, token_ids + r0, T - r0, pr->checkpoints);
+        for (int i = 1; pr && i < pr->n; ++i)
+            pr->of[i]->prefix_kv.on_trunk_write(pr->of[i]->cur_pos, token_ids + pr->at[i], pr->rows(i), pr->of[i]->checkpoints);
 
         if (token_ids) {
             impl_->stage_token_embeddings(token_ids + done, chunk, H, cfg_.vocab_size, impl_->h_emb_stage);
@@ -7237,14 +7286,16 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
                         for (auto& ev : bw.moe.mix_ev) if (!ev) cudaEventCreateWithFlags(&ev, 0);
                         cudaEventRecord(bw.moe.mix_ev[0], g.stream);
                     }
+                    NcSharedRows<GdpState> gsh;
+                    NcSharedRows<DsaCache> dsh;
                     if (spec.mixer == MixerKind::GDP) {
                         impl_->run_gdp_mixer(g, bw.gdp, impl_->gdp_states[(size_t)spec.gdp_idx],
                                              cfg_, g.d_normed, g.d_mixer_out, chunk, attn_q8,
-                                             pr ? &pr->gdp_states[(size_t)spec.gdp_idx] : nullptr, r0);
+                                             pr ? impl_->shared_rows(gsh, impl_->gdp_states, &Impl::SlotState::gdp_states, (size_t)spec.gdp_idx, cur_pos_) : nullptr);
                     } else {
                         impl_->run_dsa_mixer(g, bw.dsa, impl_->dsa_caches[(size_t)spec.dsa_idx],
                                              cfg_, g.d_normed, g.d_mixer_out, cur_pos_, chunk, attn_q8,
-                                             pr ? &pr->dsa_caches[(size_t)spec.dsa_idx] : nullptr, pr ? pr->cur_pos : 0, r0);
+                                             pr ? impl_->shared_rows(dsh, impl_->dsa_caches, &Impl::SlotState::dsa_caches, (size_t)spec.dsa_idx, cur_pos_) : nullptr);
                     }
                     if (time_mix) { cudaEventRecord(bw.moe.mix_ev[1], g.stream); bw.moe.mix_T = chunk; }
 
@@ -7308,7 +7359,7 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
 
         const bool had_prev = (cur_pos_ > 0);
         cur_pos_ += pr ? r0 : chunk;
-        if (pr) pr->cur_pos += T - r0;
+        for (int i = 1; pr && i < pr->n; ++i) pr->of[i]->cur_pos += pr->rows(i);
         auto& gl = impl_->gpus[(size_t)(n_gpus - 1)];
         NC_CUDA_CHECK(cudaSetDevice(gl.dev_id));
         uint8_t* head_q8 = (chunk <= 6 && is_last_chunk && (!token_ids || !impl_->mtp.loaded) &&
@@ -7351,7 +7402,8 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
         }
         g_prof.lap("swapping experts", gl.stream);
         done += chunk;
-        if (pr) pr->active_tokens.insert(pr->active_tokens.end(), token_ids + r0, token_ids + T);
+        for (int i = 1; pr && i < pr->n; ++i)
+            pr->of[i]->active_tokens.insert(pr->of[i]->active_tokens.end(), token_ids + pr->at[i], token_ids + pr->at[i + 1]);
         for (int ci = 0; ci < (pr ? r0 : chunk); ++ci) {
             active_tokens_.push_back(token_ids ? token_ids[done - chunk + ci] : -1);
         }

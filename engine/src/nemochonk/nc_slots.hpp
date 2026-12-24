@@ -5,6 +5,7 @@
 #include "nc_engine.hpp"
 #include "nc_slot_pick.hpp"
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
@@ -26,6 +27,8 @@ public:
     explicit NcTurns(NcEngine& e) : eng(e), slots_((size_t)e.slots()) {
         if (const char* s = std::getenv("STRATA_GAP_SHARE")) share_ = std::max(0.0, std::atof(s));
         if (const char* s = std::getenv("STRATA_PAIR")) pair_ = std::atoi(s) != 0;
+        if (const char* s = std::getenv("STRATA_PASS_CONVS")) set_pass_convs(std::atoi(s));
+        if (!pair_ || convs_ < 2) { pair_ = false; convs_ = 1; }
         if (e.slots() > 1) e.set_turn_hooks([this](int left) { return other_work(left); }, [this] { gap(); });
     }
     ~NcTurns() { eng.set_turn_hooks(nullptr, nullptr); }
@@ -136,6 +139,7 @@ public:
         NcStats st;
     };
     void write(Step& r) {
+        if (convs_ > 2) return write_shared(r);
         std::unique_lock<std::mutex> l(m_);
         auto& me = slots_[(size_t)r.slot];
         me.phase = WRITING;
@@ -199,6 +203,85 @@ public:
         l.unlock();
         cv_.notify_all();
     }
+    // The same for up to `convs_` conversations (STRATA_PASS_CONVS=3 or 4). Those that write gather here; the pass starts when
+    // it is full or all that write are here, else after 30 ms with those that are. Who came first is taken first.
+    void write_shared(Step& r) {
+        std::unique_lock<std::mutex> l(m_);
+        auto& me = slots_[(size_t)r.slot];
+        me.phase = WRITING;
+        std::vector<Step*> all{&r};
+        if (me.tokens + 1 <= eng.slot_ctx(r.slot)) {   // one without room fails alone, not with the others
+            here_.push_back(&r);
+            auto full = [&] { return (int)here_.size() >= std::min(convs_, writers_locked() - absent_); };
+            for (auto since = Clock::now(); !r.taken && !full();) {   // 30 ms, not counting the time that the others are in a pass
+                if (in_pass_ > 0) { cv_.wait(l); since = Clock::now(); }
+                else if (cv_.wait_until(l, since + std::chrono::milliseconds(30)) == std::cv_status::timeout) break;
+            }
+            if (r.taken) {   // another conversation's thread runs this step too
+                cv_.wait(l, [&] { return r.done; });
+                return;
+            }
+            // Those that did not come are slow (their client is, or a long prompt was read meanwhile): the next 8 passes don't wait for them.
+            if (!full()) { absent_ = writers_locked() - (int)here_.size(); absent_for_ = 8; }
+            else if (absent_ > 0 && --absent_for_ <= 0) absent_ = 0;
+            here_.erase(std::find(here_.begin(), here_.end(), &r));
+            r.taken = true;
+            join_locked(all);
+        }
+        in_pass_ += (int)all.size();
+        take_locked(l, r.slot);
+        if (r.taken) {   // and those that came while it waited for its turn, behind a long prompt
+            const int before = (int)all.size();
+            join_locked(all);
+            in_pass_ += (int)all.size() - before;
+        }
+        for (Step* x : all) if (x->reset) { eng.select_slot(x->slot); eng.reset_stats(); }
+        eng.select_slot(r.slot);
+        l.unlock();
+        const int n = (int)all.size();
+        if (n > 1) {
+            int slot[NC_MAX_SHARED], tok[NC_MAX_SHARED];
+            NcSamplingParams sp[NC_MAX_SHARED];
+            uint64_t seed[NC_MAX_SHARED];
+            bool draft[NC_MAX_SHARED];
+            std::vector<int> out[NC_MAX_SHARED];
+            for (int i = 0; i < n; ++i) { const Step& x = *all[(size_t)i]; slot[i] = x.slot; tok[i] = x.tok; sp[i] = x.sp; seed[i] = x.seed; draft[i] = x.draft; }
+            std::string err;
+            const bool ok = eng.step_shared(n, slot, tok, sp, seed, draft, out, err);
+            for (int i = 0; i < n; ++i) { Step& x = *all[(size_t)i]; x.ok = ok; x.err = err; x.out = std::move(out[i]); }
+        } else if (r.draft) {
+            std::mt19937_64 rng(r.seed);
+            r.ok = r.sp.temp <= 0.0f ? eng.step_mtp_greedy(r.tok, r.depth, r.out, r.err) : eng.step_mtp_sample(r.tok, r.depth, r.sp, rng, r.out, r.err);
+        } else {
+            r.out.assign(1, 0);
+            r.ok = eng.forward_and_sample(&r.tok, 1, r.sp.temp, r.sp.top_p, r.sp.min_p, r.sp.top_k, r.seed, r.out.data(), r.err);
+        }
+        for (Step* x : all) if (x->ok) eng.ckpt_tick(x->slot);
+        l.lock();
+        for (Step* x : all) {
+            eng.select_slot(x->slot);
+            x->st = eng.stats();
+            x->pos = slots_[(size_t)x->slot].tokens = eng.cur_pos();
+            x->done = true;   // from here on its thread may go on; x is not used again
+        }
+        in_pass_ -= n;
+        ++(n > 1 ? shared_steps_ : single_steps_);
+        ++passes_of_[(size_t)n - 1];
+        ++serving_;
+        l.unlock();
+        cv_.notify_all();
+    }
+    void join_locked(std::vector<Step*>& all) {
+        while ((int)all.size() < convs_ && !here_.empty()) {
+            all.push_back(here_.front());
+            here_.erase(here_.begin());
+            all.back()->taken = true;
+        }
+    }
+    int pass_convs() const { return convs_; }
+    void set_pass_convs(int n) { convs_ = std::clamp(n, 1, NC_MAX_SHARED); }   // before the first step
+    // Writing passes with 1, 2, 3 and 4 conversations (only counted with STRATA_PASS_CONVS=3 or 4).
+    std::array<uint64_t, NC_MAX_SHARED> passes() { std::lock_guard<std::mutex> l(m_); return passes_of_; }
     void step_counts(uint64_t& shared, uint64_t& single) { std::lock_guard<std::mutex> l(m_); shared = shared_steps_; single = single_steps_; }
     void set_phase(int s, Phase p) { std::lock_guard<std::mutex> l(m_); slots_[(size_t)s].phase = p; }
     int busy_slots() {
@@ -270,6 +353,11 @@ private:
         }
         return r;
     }
+    int writers_locked() const {
+        int n = 0;
+        for (const auto& x : slots_) n += x.phase == WRITING;
+        return n;
+    }
     int other_work(int left) {
         std::lock_guard<std::mutex> l(m_);
         const int me = eng.active_slot();
@@ -304,6 +392,11 @@ private:
     uint64_t next_ = 0, serving_ = 0, clock_ = 0;
     Clock::time_point turn_start_{};
     bool pair_ = true;                          // STRATA_PAIR=0: writers take turns
+    int convs_ = 2;                             // STRATA_PASS_CONVS: how many may share a pass; above 2: write_shared
+    std::vector<Step*> here_;                   // write_shared: steps that wait for a pass, in the order they came
+    int in_pass_ = 0;                           // conversations whose pass runs or waits for its turn
+    int absent_ = 0, absent_for_ = 0;           // so many of those that write are not waited for, in so many passes
+    std::array<uint64_t, NC_MAX_SHARED> passes_of_{};
     Step* waiting_ = nullptr;
     uint64_t shared_steps_ = 0, single_steps_ = 0;
     double share_ = 0.5;   // time left to the others after a chunk, as a share of that chunk's time
